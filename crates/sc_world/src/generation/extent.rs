@@ -255,18 +255,23 @@ impl ExtentRegistry {
 /// 已注册的 [`FeatureType`] 变体数量。
 ///
 /// Number of registered [`FeatureType`] variants.
-pub const FEATURE_TYPE_COUNT: usize = 5;
+pub const FEATURE_TYPE_COUNT: usize = 13;
 
-/// 内置配置的初始范围集合（覆盖矿石、树木、地面装饰、沙漠水井、沼泽小屋）。
-/// 取值是保守的初始上界，属于描述符 `feature_rules_version` 身份的一部分。
+/// 内置配置的完整范围集合（覆盖全部矿物、树木、地表装饰、地下特征及全套原版结构族）。
+/// 取值是保守上界，属于描述符 `feature_rules_version` 身份的一部分。
 ///
-/// The initial extent set for the built-in profile (ores, trees, ground
-/// decoration, desert well, swamp hut). Values are conservative starting
-/// bounds and part of the descriptor's `feature_rules_version` identity.
+/// The full built-in extent set covering all vanilla feature & structure families.
 pub fn builtin_registry() -> ExtentRegistry {
+    let regional_extent = |feature_type: FeatureType, max_writes: u32, vertical_span: i32| FeatureExtent {
+        feature_type,
+        write_radius_chunks: 2,
+        read_radius_chunks: 2,
+        conflict_radius_chunks: 2,
+        vertical_span,
+        max_candidates_per_cell: 4,
+        max_writes_per_candidate: max_writes,
+    };
     let entries = vec![
-        // Ores are currently in-chunk (write radius 0); if that ever changes,
-        // re-runs must go through the same closure pipeline.
         FeatureExtent {
             feature_type: FeatureType::Ore,
             write_radius_chunks: 0,
@@ -290,7 +295,7 @@ pub fn builtin_registry() -> ExtentRegistry {
             write_radius_chunks: 1,
             read_radius_chunks: 0,
             conflict_radius_chunks: 0,
-            vertical_span: 8,
+            vertical_span: 16,
             max_candidates_per_cell: 256,
             max_writes_per_candidate: 512,
         },
@@ -311,6 +316,22 @@ pub fn builtin_registry() -> ExtentRegistry {
             vertical_span: 48,
             max_candidates_per_cell: 1,
             max_writes_per_candidate: 16384,
+        },
+        regional_extent(FeatureType::Village, 65536, 64),
+        regional_extent(FeatureType::Stronghold, 131072, 128),
+        regional_extent(FeatureType::Monument, 131072, 64),
+        regional_extent(FeatureType::Mansion, 131072, 64),
+        regional_extent(FeatureType::AncientCity, 131072, 80),
+        regional_extent(FeatureType::TrialChambers, 131072, 80),
+        regional_extent(FeatureType::RegionalStructure, 65536, 64),
+        FeatureExtent {
+            feature_type: FeatureType::UndergroundFeature,
+            write_radius_chunks: 1,
+            read_radius_chunks: 1,
+            conflict_radius_chunks: 1,
+            vertical_span: 64,
+            max_candidates_per_cell: 128,
+            max_writes_per_candidate: 8192,
         },
     ];
     ExtentRegistry::new(entries, 1024).expect("builtin extents are valid")

@@ -34,6 +34,17 @@ pub enum SoundCue {
     ///
     /// Item break (tool or weapon ran out of durability).
     ItemBreak,
+    /// 咽下一件食物后的打嗝（`random.burp`）。
+    ///
+    /// The burp after one swallowed food item (`random.burp`).
+    ///
+    /// 咀嚼本身不在这里发：`USING_ITEM` 位让客户端自己演连续进食动作与循环音，
+    /// 服务端再按口补 `random.eat` 只会和它打架。
+    ///
+    /// Chewing is not a cue here: the `USING_ITEM` bit makes the client perform the
+    /// continuous eating action and its looped sound, so per-bite `random.eat` from the
+    /// server would only fight it.
+    Burp,
 }
 
 /// 语义粒子提示。
@@ -80,6 +91,23 @@ pub struct PlaySound {
     pub y: f32,
     pub z: f32,
 }
+
+/// 同步"正在使用物品"actor flag（`ActorFlags.USING_ITEM`）。
+///
+/// Sync the "using item" actor flag (`ActorFlags.USING_ITEM`).
+///
+/// 客户端靠这一位自己播放举食动作与**连续**咀嚼循环音（PNX 的 `setLastUseTick` /
+/// `removeLastUseTick` 正是开关这一位）。因此服务端不需要按口伪造 `random.eat`。
+///
+/// The client renders the held-to-mouth pose and a *continuous* chewing loop from this
+/// bit (PNX toggles exactly this flag in `setLastUseTick`/`removeLastUseTick`), so the
+/// server must not fake per-bite `random.eat` cues.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "state", entity = "entity_id")]
+pub struct SyncUsingItem {
+    pub entity_id: u64,
+}
+
 
 /// 播放粒子特效。
 ///

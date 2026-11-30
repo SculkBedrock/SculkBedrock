@@ -1060,6 +1060,8 @@ pub fn handle_held_slot_changed(world: World, mut reader: EventReader<HeldSlotCh
         if let Some(inventory) = world.get_component::<PlayerInventory>(&event.entity) {
             if inventory.set_selected_slot(slot) {
                 info!("[interaction] 热栏切换: slot={}", slot);
+                // 切槽即中断手上的持续使用（进食等）：不结算、不扣物品。
+                crate::item::cancel_item_use(&world, &event.entity);
             }
         }
     }
@@ -2384,5 +2386,201 @@ mod tests {
                 correct_tool: false
             }
         );
+    }
+
+    /// 注册一个可召唤/可刷怪实体定义并返回运行时管理器。
+    ///
+    /// Registers one summonable/spawnable entity definition and returns the
+    /// runtime manager.
+    fn egg_runtime_manager(identifier: &str) -> sc_packloader::version_control::runtime::MinecraftRuntimeManager {
+        use sc_packloader::entity::MinecraftEntitySpawner;
+        use std::collections::HashMap;
+        let mut manager = sc_packloader::version_control::runtime::MinecraftRuntimeManager::new(Vec::new());
+        let spawner: MinecraftEntitySpawner =
+            serde_json::from_value(serde_json::json!({
+                "description": {
+                    "identifier": identifier,
+                    "is_summonable": true,
+                    "is_spawnable": true
+                },
+                "components": {
+                    "minecraft:collision_box": { "width": 0.9, "height": 1.4 },
+                    "minecraft:health": { "max": 10, "value": 10 }
+                }
+            }))
+            .expect("entity spawner");
+        let mut entities = HashMap::new();
+        entities.insert(identifier.to_string(), spawner);
+        manager.push_entity_map(entities);
+        manager
+    }
+
+    /// 组装刷怪蛋场景：世界 + 玩家（背包里有一组蛋）+ 两张只读表。
+    ///
+    /// Builds the spawn-egg scene: world, player holding eggs, and the tables.
+    fn egg_scene(egg_runtime_id: u16, identifier: &str) -> (World, EntityId, MinecraftWorldId) {
+        use sc_item::ItemStack;
+        use sc_packloader::item::SpawnEggTable;
+        let (world, entity, _column) = mining_world();
+        world.insert_resource(egg_runtime_manager(identifier));
+        world.insert_resource(sc_entity::manager::MinecraftEntitiesManager::new());
+        let table = SpawnEggTable::default();
+        table.insert(egg_runtime_id, identifier);
+        world.insert_resource(table);
+        let inventory = world.get_component::<PlayerInventory>(&entity).expect("inventory");
+        inventory.set(0, ItemStack::new(egg_runtime_id, 3));
+        // 观察者必须真的持有目标区块：介绍事实是定向的，视野为空时一条都不发。
+        // The viewer must actually hold the target chunk: intros are addressed, so an
+        // empty view publishes nothing at all.
+        {
+            use sc_world::chunk_view::AdmittedChunkBaseline;
+            let view = world
+                .get_component::<sc_world::chunk_view::ChunkView>(&entity)
+                .expect("chunk view");
+            view.write().delivery_ledger.insert(
+                ChunkKey::new(0, sc_world::chunk::ChunkPosition::new(0, 0)),
+                AdmittedChunkBaseline {
+                    incarnation: 1,
+                    generation: 1,
+                },
+            );
+        }
+        let world_id = world
+            .get_component::<MinecraftWorldId>(&entity)
+            .expect("world id")
+            .as_ref()
+            .clone();
+        (world, entity, world_id)
+    }
+
+    fn egg_request(entity: EntityId, item_id: i32) -> PlaceBlockRequest {
+        PlaceBlockRequest {
+            entity,
+            position: BlockPosition::new(0, 64, 0),
+            face: 1, // UP
+            hotbar_slot: 0,
+            item_id,
+            click_y: 0.5,
+        }
+    }
+
+    /// 该世界内真正由版本包定义生成的实体数量（`MinecraftEntity` 是标记）。
+    ///
+    /// Number of entities actually spawned from a version-pack definition
+    /// (`MinecraftEntity` is the marker); the hand-built test player is excluded.
+    fn mob_count(world: &World, world_id: &MinecraftWorldId) -> usize {
+        world
+            .entities_with_component::<sc_packloader::entity::MinecraftEntity>()
+            .into_iter()
+            .filter(|entity| world.get_component::<MinecraftClient>(entity).is_none())
+            .filter(|entity| {
+                world
+                    .get_component::<MinecraftWorldId>(entity)
+                    .is_some_and(|id| id.as_ref() == world_id)
+            })
+            .count()
+    }
+
+    /// 生存模式使用刷怪蛋：生成实体、扣 1 个蛋、发一条生成事实。
+    ///
+    /// Survival egg use: spawns the entity, consumes one egg, publishes one fact.
+    #[test]
+    fn spawn_egg_spawns_and_consumes_in_survival() {
+        let (world, entity, world_id) = egg_scene(500, "minecraft:cow");
+        {
+            let mut outbox = world.get_resource_mut::<NetworkOutbox>().expect("outbox");
+            assert!(
+                crate::block::interaction::placing::use_spawn_egg(&world, &egg_request(entity, 500), &mut outbox),
+                "the egg branch owns the request"
+            );
+        }
+        assert_eq!(mob_count(&world, &world_id), 1, "one mob exists");
+        let inventory = world.get_component::<PlayerInventory>(&entity).expect("inventory");
+        assert_eq!(inventory.get(0).expect("slot").count, 2, "one egg consumed");
+        let outbox = world.get_resource::<NetworkOutbox>().expect("outbox");
+        assert_eq!(outbox.pending(), 1, "exactly one spawn fact");
+    }
+
+    /// 创造模式用蛋不扣物品；失败路径把蛋还回槽位并请求背包重同步。
+    ///
+    /// Creative use consumes nothing; a failed spawn restores the egg and asks for
+    /// an authoritative inventory resync.
+    #[test]
+    fn spawn_egg_creative_and_failure_paths() {
+        use sc_item::ItemStack;
+        use sc_utils::game::gamemode::Gamemode;
+
+        // Creative: the egg stays in the slot.
+        let (world, entity, world_id) = egg_scene(500, "minecraft:cow");
+        let mut data = sc_utils::world::client_data::MinecraftClientData::default();
+        data.gamemode = Gamemode::Creative;
+        world.add_component(
+            &entity,
+            sc_utils::game::client::MinecraftClient::new(entity, world.clone(), data),
+        );
+        {
+            let mut outbox = world.get_resource_mut::<NetworkOutbox>().expect("outbox");
+            assert!(crate::block::interaction::placing::use_spawn_egg(
+                &world,
+                &egg_request(entity, 500),
+                &mut outbox
+            ));
+        }
+        assert_eq!(mob_count(&world, &world_id), 1);
+        assert_eq!(
+            world
+                .get_component::<PlayerInventory>(&entity)
+                .expect("inventory")
+                .get(0)
+                .expect("slot")
+                .count,
+            3,
+            "creative never spends the egg"
+        );
+
+        // Failure: the target chunk is not loaded, so nothing spawns and the
+        // reserved egg goes back (plus an authoritative resync fact).
+        let (world, entity, world_id) = egg_scene(500, "minecraft:cow");
+        let mut request = egg_request(entity, 500);
+        request.position = BlockPosition::new(400, 64, 400);
+        {
+            let mut outbox = world.get_resource_mut::<NetworkOutbox>().expect("outbox");
+            assert!(crate::block::interaction::placing::use_spawn_egg(
+                &world, &request, &mut outbox
+            ));
+            let intents = outbox.drain();
+            assert!(
+                intents.iter().any(|intent| matches!(
+                    intent,
+                    crate::net::NetworkIntent::ResyncInventory(_)
+                )),
+                "a refused egg use must roll the client prediction back"
+            );
+        }
+        assert_eq!(mob_count(&world, &world_id), 0, "nothing spawned");
+        assert_eq!(
+            world
+                .get_component::<PlayerInventory>(&entity)
+                .expect("inventory")
+                .get(0)
+                .expect("slot")
+                .count,
+            3,
+            "the reserved egg was restored"
+        );
+    }
+
+    /// 非蛋物品不被本分支处理（继续走方块放置）。
+    ///
+    /// A non-egg item is not handled here (placement keeps owning it).
+    #[test]
+    fn spawn_egg_branch_ignores_plain_items() {
+        let (world, entity, world_id) = egg_scene(500, "minecraft:cow");
+        let mut outbox = world.get_resource_mut::<NetworkOutbox>().expect("outbox");
+        assert!(
+            !crate::block::interaction::placing::use_spawn_egg(&world, &egg_request(entity, 999), &mut outbox),
+            "unknown item runtime id is not an egg"
+        );
+        assert_eq!(mob_count(&world, &world_id), 0);
     }
 }

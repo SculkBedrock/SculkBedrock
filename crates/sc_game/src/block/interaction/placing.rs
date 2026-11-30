@@ -117,6 +117,13 @@ pub fn handle_place_block(
         if request.item_id == 0 {
             continue;
         }
+        // Spawn eggs arrive through the same packet and the same request: the
+        // item carried no block mapping, so the game domain (not the wire layer)
+        // decides which semantics apply. Returns true when this branch owned the
+        // request, success or not.
+        if use_spawn_egg(&world, &request, &mut outbox) {
+            continue;
+        }
         // Item runtime id to block network runtime id (ItemRegistry version-pack driven).
         let Ok(item_runtime_id) = u16::try_from(request.item_id) else {
             warn!(
@@ -127,11 +134,22 @@ pub fn handle_place_block(
             continue;
         };
         let Some(block_runtime_id) = item_registry.block_runtime_id(item_runtime_id) else {
-            warn!(
-                "[interaction] 物品 {} 无对应方块（ItemRegistry），跳过放置并回同步",
+            // 非方块物品右键方块（食物/药水等）：客户端不会预测放置，回同步只会
+            // 打断客户端的进食动画。交给持续使用路径（无对应使用组件时它自然忽略）。
+            //
+            // Non-block item clicked on a block (food, potions, ...): the client
+            // predicts no placement, so a resync would only cancel its eating
+            // animation. Hand it to the sustained-use path, which ignores items with
+            // no use component.
+            world.send_event(crate::item::StartItemUseRequest {
+                entity: request.entity,
+                slot: request.hotbar_slot.max(0) as u8,
+                item_runtime_id,
+            });
+            debug!(
+                "[interaction] 物品 {} 无对应方块，按持续使用处理",
                 request.item_id
             );
-            request_inventory_resync(&world, &mut outbox, &request.entity);
             continue;
         };
 
@@ -247,6 +265,157 @@ pub fn handle_place_block(
             reservations.pending.insert(request_id, reservation);
         }
     }
+}
+
+/// 使用刷怪蛋：校验 → 预留 1 个 → 生成 → 提交或回滚。
+///
+/// 返回 `true` 表示本次请求属于刷怪蛋且已由本分支处理完毕（成功或已给出反馈/回滚）。
+/// 生成语义本体在 [`crate::entity::spawn_entity`]，与 `/summon` 共用同一挂点。
+///
+/// 失败即闭合：生成失败时把预留的蛋放回槽位并触发权威背包重同步，绝不允许
+/// “客户端扣了、服务端没生成” 的漂移；创造模式不预留、不扣。
+///
+/// Uses a spawn egg: validate → reserve one → spawn → commit or roll back.
+///
+/// Returns `true` when the request was an egg and this branch owned it (success or
+/// handled failure). Spawn semantics live in [`crate::entity::spawn_entity`], the
+/// same entry point `/summon` uses.
+///
+/// Fail-closed: a failed spawn restores the reserved egg and triggers the
+/// authoritative inventory resync, so "client consumed it, server spawned nothing"
+/// cannot happen; creative neither reserves nor consumes.
+///
+/// - `world`: 根 World
+/// - `request`: 物品对方块使用的请求
+/// - `outbox`: 出站 intent 队列
+pub(super) fn use_spawn_egg(
+    world: &World,
+    request: &PlaceBlockRequest,
+    outbox: &mut crate::net::NetworkOutbox,
+) -> bool {
+    use crate::entity::{spawn_entity, yaw_towards, SpawnRequest, SpawnSource};
+    use sc_entity::motion::{Position, Rotation};
+    use sc_packloader::item::SpawnEggTable;
+    use sc_utils::game::gamemode::Gamemode;
+
+    // Not an egg (or no egg table): fall through to block placement untouched.
+    let Some(item_runtime_id) = u16::try_from(request.item_id).ok() else {
+        return false;
+    };
+    let Some(entity_identifier) = world
+        .get_resource::<SpawnEggTable>()
+        .and_then(|table| table.resolve(item_runtime_id))
+    else {
+        return false;
+    };
+
+    // Adventure/spectator players cannot place entities (vanilla parity with the
+    // block-placement gate: this item use is a place-like action).
+    let gamemode = world
+        .get_component::<MinecraftClient>(&request.entity)
+        .map(|client| client.data.read().gamemode)
+        .unwrap_or(Gamemode::Survival);
+    if gamemode.is_adventure() || gamemode.is_spectator() {
+        debug!(
+            "[interaction] spawn egg refused for gamemode {:?}: entity={:?}",
+            gamemode, request.entity
+        );
+        request_inventory_resync(world, outbox, &request.entity);
+        return true;
+    }
+
+    // Target cell = clicked block plus face offset, same rule as block placement.
+    let (dx, dy, dz) = face_offset(request.face);
+    let target = BlockPosition::new(
+        request.position.x + dx,
+        request.position.y + dy,
+        request.position.z + dz,
+    );
+    if !in_reach(world, &request.entity, &target) {
+        warn!("[interaction] spawn egg out of reach, ignored: target={target}");
+        request_inventory_resync(world, outbox, &request.entity);
+        return true;
+    }
+    let Some(world_id) = world.get_component::<MinecraftWorldId>(&request.entity) else {
+        return true;
+    };
+    let player_position = world
+        .get_component::<Transform>(&request.entity)
+        .map(|transform| transform.read().position);
+    let spawn_position = Position::new(
+        target.x as f32 + 0.5,
+        target.y as f32,
+        target.z as f32 + 0.5,
+    );
+    let yaw = player_position
+        .map(|from| yaw_towards(from, spawn_position))
+        .unwrap_or(0.0);
+
+    // Held-item check then reserve one egg (survival only). The client already
+    // decremented locally, so a mismatch must be corrected by a resync.
+    let Some(inventory) = world.get_component::<PlayerInventory>(&request.entity) else {
+        return true;
+    };
+    let slot = inventory.selected_slot() as usize;
+    let Some(held) = inventory.get(slot) else {
+        request_inventory_resync(world, outbox, &request.entity);
+        return true;
+    };
+    if held.runtime_id != item_runtime_id || held.is_empty() {
+        warn!(
+            "[interaction] client egg {} does not match server slot {} item {}; skipping",
+            item_runtime_id, slot, held.runtime_id
+        );
+        request_inventory_resync(world, outbox, &request.entity);
+        return true;
+    }
+    let reserved = if gamemode.is_creative() {
+        None
+    } else {
+        match inventory.reserve_one(slot) {
+            Some(stack) => Some(ItemStack {
+                count: 1,
+                ..stack
+            }),
+            None => {
+                request_inventory_resync(world, outbox, &request.entity);
+                return true;
+            }
+        }
+    };
+
+    let mut publisher = crate::net::IntentPublisher::new(outbox).with_world(world);
+    let outcome = spawn_entity(
+        world,
+        &mut publisher,
+        SpawnRequest {
+            world_id: world_id.as_ref().clone(),
+            identifier: entity_identifier.to_string(),
+            position: spawn_position,
+            rotation: Rotation::new(yaw, 0.0, yaw),
+            velocity: Default::default(),
+            name_tag: None,
+            source: SpawnSource::SpawnEgg,
+        },
+    );
+    let Err(error) = outcome else {
+        if reserved.is_some() {
+            crate::inventory::crafting::bump_inventory_revision(world, &request.entity);
+        }
+        // Success: no slot sync on purpose - the client already predicted the
+        // decrement, matching the block-placement commit path.
+        return true;
+    };
+    // Roll the reservation back so server and client agree again.
+    if let Some(item) = reserved.as_ref() {
+        if !inventory.restore_one(slot, item) {
+            warn!("[interaction] spawn egg rollback could not merge: slot={slot}");
+        }
+        crate::inventory::crafting::bump_inventory_revision(world, &request.entity);
+    }
+    request_inventory_resync(world, outbox, &request.entity);
+    warn!("[interaction] spawn egg refused: {error:?}");
+    true
 }
 
 /// Placement orientation: data-driven facing from the player transform

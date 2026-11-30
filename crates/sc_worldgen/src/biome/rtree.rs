@@ -1,0 +1,372 @@
+//! 6D 多噪声气候空间 R-Tree 检索（对齐 Mojang/PumpkinMC `Climate.RTree`）。
+
+use crate::schema::biome_parameters::{BiomeParameterEntry, ClimateHyperCube, ParameterInterval};
+use crate::schema::java_to_bedrock_map::{java_biome_to_bedrock, BiomeIdRegistry};
+
+const QUANTIZE_SCALE: f32 = 10_000.0;
+
+/// 定点量化坐标（与 Java `Climate.quantizeCoord` 对齐）。
+#[inline]
+pub fn quantize_coord(val: f32) -> i64 {
+    (val * QUANTIZE_SCALE) as i64
+}
+
+/// 采样查询点（7 维仅使用前 6 个气候通道 `T, H, C, E, D, W`）。
+#[derive(Clone, Copy, Debug)]
+pub struct TargetPoint {
+    pub coords: [i64; 6],
+}
+
+impl TargetPoint {
+    #[inline]
+    pub fn new(
+        temperature: f32,
+        humidity: f32,
+        continentalness: f32,
+        erosion: f32,
+        depth: f32,
+        weirdness: f32,
+    ) -> Self {
+        Self {
+            coords: [
+                quantize_coord(temperature),
+                quantize_coord(humidity),
+                quantize_coord(continentalness),
+                quantize_coord(erosion),
+                quantize_coord(depth),
+                quantize_coord(weirdness),
+            ],
+        }
+    }
+}
+
+/// 绑定生物群系内部密集表索引、Bedrock 网络 ID 与标准化 Java 名 ID。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedBiome {
+    pub dense_idx: u16,
+    pub bedrock_id: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuantizedBox {
+    min: [i64; 7],
+    max: [i64; 7],
+}
+
+impl QuantizedBox {
+    pub fn from_cube(p: &ClimateHyperCube) -> Self {
+        let q = |iv: ParameterInterval| -> (i64, i64) {
+            let a = (f64::from(iv.min) * f64::from(QUANTIZE_SCALE)).round() as i64;
+            let b = (f64::from(iv.max) * f64::from(QUANTIZE_SCALE)).round() as i64;
+            if a <= b { (a, b) } else { (b, a) }
+        };
+        let (t0, t1) = q(p.temperature);
+        let (h0, h1) = q(p.humidity);
+        let (c0, c1) = q(p.continentalness);
+        let (e0, e1) = q(p.erosion);
+        let (d0, d1) = q(p.depth);
+        let (w0, w1) = q(p.weirdness);
+        let off = (f64::from(p.offset) * f64::from(QUANTIZE_SCALE)).round() as i64;
+        Self {
+            min: [t0, h0, c0, e0, d0, w0, off],
+            max: [t1, h1, c1, e1, d1, w1, off],
+        }
+    }
+
+    fn from_entry(entry: &BiomeParameterEntry) -> Self {
+        Self::from_cube(&entry.parameters)
+    }
+
+    #[inline]
+    fn hull(a: Self, b: Self) -> Self {
+        let mut min = [0i64; 7];
+        let mut max = [0i64; 7];
+        for i in 0..7 {
+            min[i] = a.min[i].min(b.min[i]);
+            max[i] = a.max[i].max(b.max[i]);
+        }
+        Self { min, max }
+    }
+
+    #[inline]
+    pub fn distance_sq(&self, target: &TargetPoint) -> i128 {
+        let mut sum = 0i128;
+        for i in 0..6 {
+            let v = target.coords[i];
+            let d = if v > self.max[i] {
+                v - self.max[i]
+            } else if v < self.min[i] {
+                self.min[i] - v
+            } else {
+                0
+            };
+            let di = i128::from(d);
+            sum += di * di;
+        }
+        // 第 7 维 offset 对目标点视作 0 的距离平方贡献
+        let off_d = if 0 > self.max[6] {
+            -self.max[6]
+        } else if 0 < self.min[6] {
+            self.min[6]
+        } else {
+            0
+        };
+        let oi = i128::from(off_d);
+        sum + oi * oi
+    }
+
+    #[inline]
+    fn size_metric(&self) -> i128 {
+        let mut sum = 0i128;
+        for i in 0..7 {
+            sum += i128::from((self.max[i] - self.min[i]).abs());
+        }
+        sum
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RTreeNode {
+    Leaf {
+        bounds: QuantizedBox,
+        biome: ResolvedBiome,
+    },
+    SubTree {
+        bounds: QuantizedBox,
+        children: Vec<usize>,
+    },
+}
+
+/// 分支因子 10 的 6D 空间生物群系检索树，支持携带最近叶线索实现热点 O(1) 剪枝。
+#[derive(Clone, Debug)]
+pub struct BiomeTree {
+    nodes: Vec<RTreeNode>,
+    root: Option<usize>,
+    pub java_names: Vec<String>,
+    pub bedrock_ids: Vec<u32>,
+}
+
+impl BiomeTree {
+    pub fn build(entries: &[BiomeParameterEntry], registry: &BiomeIdRegistry) -> Self {
+        let mut java_names = Vec::new();
+        let mut bedrock_ids = Vec::new();
+        let mut name_to_idx = std::collections::HashMap::new();
+
+        let mut leaves = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let idx = if let Some(&existing) = name_to_idx.get(&entry.biome) {
+                existing
+            } else {
+                let dense_idx = java_names.len() as u16;
+                let bedrock_id = registry.resolve_id(java_biome_to_bedrock(&entry.biome));
+                java_names.push(entry.biome.clone());
+                bedrock_ids.push(bedrock_id);
+                name_to_idx.insert(entry.biome.clone(), dense_idx);
+                dense_idx
+            };
+            let biome = ResolvedBiome {
+                dense_idx: idx,
+                bedrock_id: bedrock_ids[idx as usize],
+            };
+            leaves.push(RTreeNode::Leaf {
+                bounds: QuantizedBox::from_entry(entry),
+                biome,
+            });
+        }
+
+        if leaves.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                root: None,
+                java_names,
+                bedrock_ids,
+            };
+        }
+
+        let mut nodes = leaves;
+        let mut indices: Vec<usize> = (0..nodes.len()).collect();
+        let root = build_recursive(&mut nodes, &mut indices);
+
+        Self {
+            nodes,
+            root: Some(root),
+            java_names,
+            bedrock_ids,
+        }
+    }
+
+    #[inline]
+    pub fn search(&self, target: &TargetPoint, last_leaf_hint: &mut Option<usize>) -> ResolvedBiome {
+        let Some(root_idx) = self.root else {
+            return ResolvedBiome {
+                dense_idx: 0,
+                bedrock_id: 1,
+            };
+        };
+
+        let mut best_leaf = root_idx;
+        let mut best_dist = i128::MAX;
+
+        if let Some(hint_idx) = *last_leaf_hint {
+            if let Some(RTreeNode::Leaf { bounds, .. }) = self.nodes.get(hint_idx) {
+                best_leaf = hint_idx;
+                best_dist = bounds.distance_sq(target);
+                if best_dist == 0 {
+                    if let RTreeNode::Leaf { biome, .. } = self.nodes[best_leaf] {
+                        return biome;
+                    }
+                }
+            }
+        }
+
+        self.search_node(root_idx, target, &mut best_leaf, &mut best_dist);
+        *last_leaf_hint = Some(best_leaf);
+        match self.nodes[best_leaf] {
+            RTreeNode::Leaf { biome, .. } => biome,
+            _ => ResolvedBiome {
+                dense_idx: 0,
+                bedrock_id: 1,
+            },
+        }
+    }
+
+    fn search_node(
+        &self,
+        idx: usize,
+        target: &TargetPoint,
+        best_leaf: &mut usize,
+        best_dist: &mut i128,
+    ) {
+        match &self.nodes[idx] {
+            RTreeNode::Leaf { bounds, .. } => {
+                let d = bounds.distance_sq(target);
+                if d < *best_dist {
+                    *best_dist = d;
+                    *best_leaf = idx;
+                }
+            }
+            RTreeNode::SubTree { children, .. } => {
+                for &child in children {
+                    let child_bounds = match &self.nodes[child] {
+                        RTreeNode::Leaf { bounds, .. } | RTreeNode::SubTree { bounds, .. } => bounds,
+                    };
+                    if child_bounds.distance_sq(target) < *best_dist {
+                        self.search_node(child, target, best_leaf, best_dist);
+                        if *best_dist == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn node_bounds(nodes: &[RTreeNode], idx: usize) -> QuantizedBox {
+    match &nodes[idx] {
+        RTreeNode::Leaf { bounds, .. } | RTreeNode::SubTree { bounds, .. } => *bounds,
+    }
+}
+
+fn sort_nodes(nodes: &[RTreeNode], slice: &mut [usize], start_dim: usize, absolute: bool) {
+    slice.sort_by(|&ia, &ib| {
+        let a = node_bounds(nodes, ia);
+        let b = node_bounds(nodes, ib);
+        for d in 0..7usize {
+            let dim = (start_dim + d) % 7;
+            let ca = i64::midpoint(a.min[dim], a.max[dim]);
+            let cb = i64::midpoint(b.min[dim], b.max[dim]);
+            let va = if absolute { ca.abs() } else { ca };
+            let vb = if absolute { cb.abs() } else { cb };
+            let ord = va.cmp(&vb);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+}
+
+fn bucketize(slice: &[usize]) -> Vec<Vec<usize>> {
+    let expected = 6.0f64.powf(((slice.len() as f64 - 0.01).ln() / 6.0f64.ln()).floor()) as usize;
+    let chunk_sz = expected.max(1);
+    let mut buckets = Vec::new();
+    let mut cur = Vec::new();
+    for &idx in slice {
+        cur.push(idx);
+        if cur.len() >= chunk_sz {
+            buckets.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        buckets.push(cur);
+    }
+    buckets
+}
+
+fn build_bounds(nodes: &[RTreeNode], slice: &[usize]) -> QuantizedBox {
+    let mut combined = node_bounds(nodes, slice[0]);
+    for &idx in &slice[1..] {
+        combined = QuantizedBox::hull(combined, node_bounds(nodes, idx));
+    }
+    combined
+}
+
+fn build_recursive(nodes: &mut Vec<RTreeNode>, slice: &mut [usize]) -> usize {
+    if slice.len() == 1 {
+        return slice[0];
+    }
+    if slice.len() <= 6 {
+        slice.sort_by_key(|&idx| {
+            let b = node_bounds(nodes, idx);
+            let mut total = 0i64;
+            for dim in 0..7usize {
+                total += i64::midpoint(b.min[dim], b.max[dim]).abs();
+            }
+            total
+        });
+        let combined = build_bounds(nodes, slice);
+        let new_idx = nodes.len();
+        nodes.push(RTreeNode::SubTree {
+            bounds: combined,
+            children: slice.to_vec(),
+        });
+        return new_idx;
+    }
+
+    // 与 Mojang / Pumpkin `RTree::build` 逐位一致的 7D 最小外框周长和划分
+    let mut best_dim = 0usize;
+    let mut best_cost = i128::MAX;
+    let mut best_buckets: Vec<Vec<usize>> = Vec::new();
+    for axis in 0..7usize {
+        sort_nodes(nodes, slice, axis, false);
+        let buckets = bucketize(slice);
+        let mut cost = 0i128;
+        for bucket in &buckets {
+            cost += build_bounds(nodes, bucket).size_metric();
+        }
+        if cost < best_cost {
+            best_cost = cost;
+            best_dim = axis;
+            best_buckets = buckets;
+        }
+    }
+
+    best_buckets.sort_by_key(|bucket| {
+        let space = build_bounds(nodes, bucket);
+        i64::midpoint(space.min[best_dim], space.max[best_dim]).abs()
+    });
+
+    let mut children = Vec::with_capacity(best_buckets.len());
+    for mut bucket in best_buckets {
+        children.push(build_recursive(nodes, &mut bucket));
+    }
+
+    let combined = build_bounds(nodes, &children);
+    let new_idx = nodes.len();
+    nodes.push(RTreeNode::SubTree {
+        bounds: combined,
+        children,
+    });
+    new_idx
+}

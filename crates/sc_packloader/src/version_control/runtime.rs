@@ -341,6 +341,10 @@ impl MinecraftRuntimeManager {
     pub fn push_entity_map(&mut self, map: HashMap<String, MinecraftEntitySpawner>) {
         let entity_content_map = Arc::make_mut(&mut self.entity_content_map);
         for (identifier, mut content) in map {
+            // 分类只在这里算一次：`insert` 之后组件不再变化，运行期只读布尔。
+            // Classification happens here exactly once: components never change
+            // after `insert`, so runtime only reads the booleans.
+            classify_entity(&identifier, &mut content);
             let mut ident = RuntimeIdentifier::String(Arc::from(identifier.as_str()));
             if let Some(runtime_id) = self.runtime_map.get(identifier.as_str()).copied() {
                 if let Some(components) = content.components.as_mut() {
@@ -608,6 +612,43 @@ mod tests {
                 "minecraft:acacia_button",
                 "minecraft:apple",
             ]
+        );
+    }
+}
+
+/// 由版本包 tag 算出实体分类，并把包数据矛盾报出来。
+///
+/// Computes the entity classification from pack tags and reports contradictory
+/// pack data.
+///
+/// 判据只有 `minecraft:type_family`（规则见 [`MobTags::resolve`]）。这里同时做加载期
+/// 诊断：`mob ∧ inanimate` 是包数据自相矛盾（`warn`）；“有血量却没有任何相关 tag”
+/// 通常是家族漏写（`debug` 汇总），它只是线索，**不会**因此把实体升级成生物。
+///
+/// The rule reads `minecraft:type_family` only. Load-time diagnostics here:
+/// `mob ∧ inanimate` is contradictory pack data (`warn`); "health but no creature
+/// family" is usually a missing tag (`debug` summary) and is a clue only — it never
+/// promotes an entity to a creature.
+///
+/// - `identifier`: 实体标识名
+/// - `content`: 实体定义（就地写入 `mob_tags`）
+fn classify_entity(identifier: &str, content: &mut MinecraftEntitySpawner) {
+    use crate::entity::classification::{declares_health, families_of, MobTags};
+
+    let families = families_of(content.components.as_ref(), content.component_groups.as_ref());
+    content.mob_tags = MobTags::resolve(&families);
+    if content.mob_tags.is_mob_inanimate {
+        log::warn!(
+            "[entity-classify] {identifier}: 同时声明了 mob 与 inanimate，按无生命处理（不是生物）"
+        );
+    }
+    if !content.mob_tags.is_mob
+        && !content.mob_tags.is_monster
+        && !content.mob_tags.is_mob_inanimate
+        && declares_health(content.components.as_ref(), content.component_groups.as_ref())
+    {
+        log::debug!(
+            "[entity-classify] {identifier}: 声明了 minecraft:health 但没有 mob/animal/fish/monster 家族，按非生物处理"
         );
     }
 }

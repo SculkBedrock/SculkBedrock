@@ -2,7 +2,8 @@
 //! - `command_request`：CommandRequest 数据包 -> sc_command 中的 RawCommandInput 事件；
 //! - `command_feedback`：来自 sc_command 的 CommandFeedback 事件 -> CommandOutput 数据包；
 //! - `gamemode_command`：/gamemode 执行（玩家游戏模式切换）；
-//! - `give_command`：/give 执行（测试用发放 + 槽位同步）。
+//! - `give_command`：/give 执行（测试用发放 + 槽位同步）；
+//! - `summon_command`：/summon 执行（解析参数 + 调用游戏域生成服务）。
 //!
 //! 命令解析与权限门槛位于 sc_command；/gamemode 的状态变更与协议同步位于网络层，
 //! 因为 sc_command 不得依赖 sc_entity/sc_network（会形成循环依赖）。
@@ -12,6 +13,8 @@
 //! - `command_feedback`: CommandFeedback event from sc_command -> CommandOutput packet;
 //! - `gamemode_command`: /gamemode execution (player game-mode switch).
 //! - `give_command`: /give execution (testing grant + slot sync).
+//! - `summon_command`: /summon execution (argument parsing + the game-domain
+//!   spawn service; the spawn rules themselves live in `sc_game::entity`).
 //!
 //! Command parsing and permission gates live in sc_command; /gamemode state changes
 //! and protocol sync live in the network layer, since sc_command must not depend on
@@ -394,6 +397,276 @@ fn give_to(
     }
 }
 
+/// 执行 /summon：解析参数并调用游戏域生成服务。
+///
+/// 与 `/give` 同一个理由放在宿主侧：生成会触及实体组件，而组件不跨 cdylib 边界
+/// （插件侧 `Any` 向下转型失败）。生成的**语义本体**在
+/// `sc_game::entity::spawn_entity`，刷怪蛋路径共用同一函数，此处只做
+/// “解析参数 + 取发起者位置 + 反馈”。
+///
+/// Runs /summon: parses the arguments and calls the game-domain spawn service.
+///
+/// Host-side for the same reason as /give: spawning touches entity components,
+/// which do not cross the cdylib boundary. The spawn semantics themselves live in
+/// `sc_game::entity::spawn_entity` (shared with the spawn-egg path); this handler
+/// only parses arguments, resolves the invoker position and reports feedback.
+pub(crate) fn summon_command(world: World, mut reader: EventReader<CommandInvocation>) {
+    use sc_entity::motion::Transform;
+    use sc_game::entity::{spawn_entity, SpawnRequest, SpawnSource};
+    use sc_utils::game::client::MinecraftClient;
+
+    for invocation in reader.read() {
+        if invocation.command != "summon" {
+            continue;
+        }
+        // Origin: a player spawns at their own feet, the console uses the default
+        // world spawn (it has no position of its own).
+        let (origin_world, base_position, base_yaw, is_op) = match invocation.origin {
+            CommandOrigin::Player(entity) => {
+                let Some(world_id) = world.get_component::<sc_world::manager::MinecraftWorldId>(&entity)
+                else {
+                    world.send_event(CommandFeedback::error_from(
+                        invocation,
+                        "You are not in a world yet.",
+                    ));
+                    continue;
+                };
+                let Some(transform) = world.get_component::<Transform>(&entity) else {
+                    world.send_event(CommandFeedback::error_from(
+                        invocation,
+                        "Your position is not known yet.",
+                    ));
+                    continue;
+                };
+                let state = transform.read();
+                (
+                    world_id.as_ref().clone(),
+                    state.position,
+                    state.rotation.yaw,
+                    world
+                        .get_component::<MinecraftClient>(&entity)
+                        .is_some_and(|client| client.data.read().is_op),
+                )
+            }
+            CommandOrigin::Console => match console_spawn_point(&world) {
+                Some(point) => (point.0, point.1, 0.0, true),
+                None => {
+                    world.send_event(CommandFeedback::error_from(
+                        invocation,
+                        "No default world is mounted; give explicit coordinates: /summon <entity> <x y z>",
+                    ));
+                    continue;
+                }
+            },
+        };
+        // The command is an operator tool until the player permission component
+        // lands (then tighten the registered level instead of this check).
+        if !is_op {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "You do not have permission to use /summon.",
+            ));
+            continue;
+        }
+        let parsed = match parse_summon_args(&invocation.args, base_position, base_yaw) {
+            Ok(parsed) => parsed,
+            Err(usage) => {
+                world.send_event(CommandFeedback::error_from(invocation, usage));
+                continue;
+            }
+        };
+        let Some(mut outbox) = world.get_resource_mut::<sc_game::net::NetworkOutbox>() else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "summon failed: network outbox missing",
+            ));
+            continue;
+        };
+        let position = parsed.position.unwrap_or(base_position);
+        let yaw = parsed.yaw.unwrap_or(base_yaw);
+        let request = SpawnRequest {
+            world_id: origin_world,
+            identifier: parsed.identifier,
+            position,
+            rotation: sc_entity::motion::Rotation::new(yaw, 0.0, yaw),
+            velocity: sc_entity::motion::Velocity::default(),
+            name_tag: parsed.name_tag,
+            source: SpawnSource::Summon,
+        };
+        let mut publisher = sc_game::net::IntentPublisher::new(&mut outbox).with_world(&world);
+        match spawn_entity(&world, &mut publisher, request) {
+            Ok(spawned) => {
+                log::info!("[Server] summoned entity {}", spawned.runtime_id);
+                world.send_event(CommandFeedback::success_from(
+                    invocation,
+                    format!(
+                        "Summoned {} at {:.1}, {:.1}, {:.1}",
+                        spawned.identifier, position.x, position.y, position.z
+                    ),
+                ));
+            }
+            Err(error) => {
+                world.send_event(CommandFeedback::error_from(invocation, spawn_error_text(&error)));
+            }
+        }
+    }
+}
+
+/// `/summon` 的解析结果（`position`/`yaw` 为 `None` 时取发起者姿态）。
+///
+/// Parsed `/summon` arguments (`None` position/yaw fall back to the invoker).
+#[derive(Clone, Debug, PartialEq)]
+struct SummonArgs {
+    /// 实体标识符（原样；命名空间由生成服务补全）。
+    ///
+    /// Entity identifier as typed (the spawn service completes the namespace).
+    identifier: String,
+    position: Option<sc_entity::motion::Position>,
+    yaw: Option<f32>,
+    name_tag: Option<String>,
+}
+
+/// 解析 `/summon` 参数（纯函数，不访问 World，便于单测）。
+///
+/// Parses `/summon` arguments (pure; no World access, unit-testable).
+///
+/// 语法：`/summon <entityType> [x y z] [yRot] [nameTag]`。
+/// - 坐标支持绝对值与 `~` 相对值，且**必须三个一起出现**（部分坐标是错误，不猜）；
+/// - `^` 局部坐标不支持，显式报错而不是当成名字；
+/// - yaw 是一个可解析为浮点数的 token；其后的剩余 token 用空格拼回显示名
+///   （分发层已做引号分词，因此带空白的名字是一个 token）。
+///
+/// Syntax: `/summon <entityType> [x y z] [yRot] [nameTag]`.
+/// - coordinates accept absolute and `~`-relative values and must appear as all
+///   three (a partial position is an error, never guessed);
+/// - `^` local coordinates are unsupported and reported, not treated as a name;
+/// - yaw is one float-parseable token; the rest is joined with spaces into the
+///   display name (dispatch is quote-aware, so a spaced name arrives as one token).
+///
+/// - `args`: 分发后的参数 token
+/// - `base`: 发起者脚部坐标（`~` 的基准）
+/// - `base_yaw`: 发起者朝向（未给 yRot 时沿用）
+fn parse_summon_args(
+    args: &[String],
+    base: sc_entity::motion::Position,
+    base_yaw: f32,
+) -> Result<SummonArgs, String> {
+    let usage = "Usage: /summon <entity> [x y z] [yRot] [nameTag]";
+    let Some(identifier) = args.first().map(|token| token.trim()).filter(|token| !token.is_empty()) else {
+        return Err(usage.to_string());
+    };
+    let mut index = 1usize;
+    let mut position = None;
+    let mut yaw = None;
+    if let Some(first) = args.get(index) {
+        if first.starts_with('^') {
+            return Err("local coordinates (^) are not supported; use absolute or ~ values".to_string());
+        }
+        let coord_like = args[index..]
+            .iter()
+            .take(3)
+            .all(|token| is_coord_token(token));
+        if coord_like && args.len() >= index + 3 {
+            let x = parse_coord(&args[index], base.x)?;
+            let y = parse_coord(&args[index + 1], base.y)?;
+            let z = parse_coord(&args[index + 2], base.z)?;
+            position = Some(sc_entity::motion::Position::new(x, y, z));
+            index += 3;
+        } else if is_coord_token(first) {
+            return Err("spawnPos needs all three of x, y and z".to_string());
+        }
+    }
+    if let Some(token) = args.get(index) {
+        if let Ok(value) = token.parse::<f32>() {
+            yaw = Some(value);
+            index += 1;
+        }
+    }
+    let name_tag = if index < args.len() {
+        let joined = args[index..].join(" ");
+        let trimmed = joined.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
+    Ok(SummonArgs {
+        identifier: identifier.to_string(),
+        position,
+        yaw: yaw.or(Some(base_yaw)).filter(|value| *value != base_yaw),
+        name_tag,
+    })
+}
+
+/// 该 token 是否像坐标：`~` 前缀或可解析为 `f32`。
+///
+/// Whether a token looks like a coordinate: a `~` prefix or an `f32`.
+fn is_coord_token(token: &str) -> bool {
+    token.starts_with('~') || token.parse::<f32>().is_ok()
+}
+
+/// 解析一个坐标分量（绝对值或 `~` 相对值）。
+///
+/// Parses one coordinate component (absolute or `~`-relative).
+///
+/// - `token`: 待解析 token
+/// - `base`: 相对坐标的基准
+fn parse_coord(token: &str, base: f32) -> Result<f32, String> {
+    if let Some(offset) = token.strip_prefix('~') {
+        if offset.is_empty() {
+            return Ok(base);
+        }
+        return offset
+            .parse::<f32>()
+            .map(|value| base + value)
+            .map_err(|_| format!("invalid relative coordinate '{token}'"));
+    }
+    token
+        .parse::<f32>()
+        .map_err(|_| format!("invalid coordinate '{token}'"))
+}
+
+/// 控制台发起时的默认生成点（主世界安全出生点）。
+///
+/// Default console spawn point (the overworld safe spawn).
+///
+/// - `world`: ECS 世界
+fn console_spawn_point(world: &World) -> Option<(sc_world::manager::MinecraftWorldId, sc_entity::motion::Position)> {
+    use sc_utils::world::r#type::WorldType;
+    let manager = world.get_resource::<sc_world::manager::MinecraftWorldManager>()?;
+    let world_ref = manager
+        .get_worlds_by_type(&WorldType::Overworld)
+        .into_iter()
+        .next()?;
+    let spawn = world_ref.get_safe_spawn_position();
+    Some((
+        world_ref.world_id.clone(),
+        sc_entity::motion::Position::new(spawn.x, spawn.y, spawn.z),
+    ))
+}
+
+/// 把生成失败原因翻译成玩家可读文案。
+///
+/// Turns a spawn failure into player-readable text.
+fn spawn_error_text(error: &sc_game::entity::SpawnError) -> String {
+    use sc_game::entity::SpawnError;
+    match error {
+        SpawnError::UnknownEntity(identifier) => format!("Unknown entity: {identifier}"),
+        SpawnError::NotSummonable(identifier) => {
+            format!("{identifier} cannot be summoned (is_summonable is false)")
+        }
+        SpawnError::WorldNotLoaded => "No world is loaded for this spawn".to_string(),
+        SpawnError::OutOfWorld => "Cannot summon outside of the world".to_string(),
+        SpawnError::ChunkNotLoaded => "Cannot summon here: the chunk is not loaded".to_string(),
+        SpawnError::EntityBudgetExhausted { current, limit } => {
+            format!("Cannot summon: entity limit reached ({current}/{limit})")
+        }
+        SpawnError::OutboxBusy => {
+            "The server is saturated; try again in a moment".to_string()
+        }
+        SpawnError::RegistryUnavailable => "Entity registry unavailable".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +751,317 @@ mod tests {
         let stack = inventory.get(0).expect("given slot");
         assert_eq!(stack.runtime_id, 5);
         assert_eq!(stack.count, 2);
+    }
+
+    /// `/summon` 参数解析：绝对/相对坐标、缺 yaw、带空格的名字、局部坐标拒绝。
+    ///
+    /// Argument parsing: absolute and relative coordinates, missing yaw, spaced
+    /// names, and the rejected `^` local form.
+    #[test]
+    fn parse_summon_arguments() {
+        use sc_entity::motion::Position;
+        let base = Position::new(10.0, 64.0, -3.0);
+        let args = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+
+        let parsed = parse_summon_args(&args(&["zombie"]), base, 30.0).expect("bare form");
+        assert_eq!(parsed.identifier, "zombie");
+        assert_eq!(parsed.position, None);
+        assert_eq!(parsed.yaw, None, "no yRot means the invoker yaw is reused");
+        assert_eq!(parsed.name_tag, None);
+
+        let parsed =
+            parse_summon_args(&args(&["zombie", "1", "2", "3"]), base, 30.0).expect("absolute");
+        assert_eq!(parsed.position, Some(Position::new(1.0, 2.0, 3.0)));
+
+        let parsed =
+            parse_summon_args(&args(&["zombie", "~", "~1", "~-0.5", "-90"]), base, 30.0)
+                .expect("relative plus yaw");
+        assert_eq!(parsed.position, Some(Position::new(10.0, 65.0, -3.5)));
+        assert_eq!(parsed.yaw, Some(-90.0));
+
+        let parsed = parse_summon_args(&args(&["zombie", "Bob"]), base, 0.0).expect("name only");
+        assert_eq!(parsed.name_tag.as_deref(), Some("Bob"));
+        assert_eq!(parsed.position, None);
+
+        let parsed =
+            parse_summon_args(&args(&["zombie", "~", "~", "~", "0", "Mad Bob"]), base, 0.0)
+                .expect("full form");
+        assert_eq!(parsed.name_tag.as_deref(), Some("Mad Bob"));
+
+        // A partial position is an error, never a guess; `^` is reported, not
+        // silently treated as a name.
+        assert!(parse_summon_args(&args(&["zombie", "~", "~"]), base, 0.0).is_err());
+        assert!(parse_summon_args(&args(&["zombie", "^1", "2", "3"]), base, 0.0).is_err());
+        assert!(parse_summon_args(&args(&[]), base, 0.0).is_err());
+    }
+
+    /// 两个可召唤性不同的实体定义。
+    ///
+    /// Two entity definitions with different summonability.
+    fn entity_definitions() -> std::collections::HashMap<String, sc_packloader::entity::MinecraftEntitySpawner>
+    {
+        let mut entities = std::collections::HashMap::new();
+        for (identifier, summonable) in [("minecraft:zombie", true), ("minecraft:phantom", false)] {
+            let spawner: sc_packloader::entity::MinecraftEntitySpawner =
+                serde_json::from_value(serde_json::json!({
+                    "description": {
+                        "identifier": identifier,
+                        "is_summonable": summonable,
+                        "is_spawnable": summonable
+                    },
+                    "components": {
+                        "minecraft:collision_box": { "width": 0.6, "height": 1.9 },
+                        "minecraft:health": { "max": 20, "value": 20 }
+                    }
+                }))
+                .expect("entity spawner");
+            entities.insert(identifier.to_string(), spawner);
+        }
+        entities
+    }
+
+    /// 已挂载且目标区块已加载的世界管理器。
+    ///
+    /// A world manager whose target chunk is loaded.
+    fn loaded_world_manager() -> (
+        sc_world::manager::MinecraftWorldId,
+        sc_world::manager::MinecraftWorldManager,
+    ) {
+        use sc_world::chunk::ChunkPosition;
+        use sc_world::storage::{ChunkKey, EmptyWorldStorage, WorldChunkProvider};
+        let provider = WorldChunkProvider::new(std::sync::Arc::new(EmptyWorldStorage));
+        provider
+            .insert_empty_chunk(ChunkKey::new(0, ChunkPosition::new(0, 0)), -64, 319)
+            .expect("chunk inserted");
+        let mut manager = sc_world::manager::MinecraftWorldManager::new();
+        let world_id = manager.push_world(
+            sc_utils::world::r#type::WorldType::Overworld,
+            sc_world::world::MinecraftWorld::new(
+                sc_world::manager::MinecraftWorldId::random(),
+                "test".into(),
+                std::path::PathBuf::new(),
+                sc_utils::world::data::MinecraftWorldData {
+                    world_type: Some(sc_utils::world::r#type::WorldType::Overworld),
+                    ..Default::default()
+                },
+                provider,
+            ),
+        );
+        (world_id, manager)
+    }
+
+    /// 组装一个最小可用的宿主 World，并返回（玩家实体, 世界 id）。
+    ///
+    /// Builds a minimal host World and returns the (player, world id).
+    fn summon_test_app(is_op: bool) -> (App, sc_ecs::entity::EntityId, sc_world::manager::MinecraftWorldId)
+    {
+        use sc_entity::motion::{Position, Rotation, Transform};
+        use sc_utils::game::client::MinecraftClient;
+
+        let app = App::new();
+        app.add_plugins(sc_utils::schedule::SCSchedulePlugin);
+        app.add_plugins(sc_command::SCCommandPlugin);
+        app.add_systems(sc_utils::schedule::SCEventUpdate, summon_command);
+
+        let mut runtime_manager =
+            sc_packloader::version_control::runtime::MinecraftRuntimeManager::new(Vec::new());
+        runtime_manager.push_entity_map(entity_definitions());
+        app.world().insert_resource(runtime_manager);
+        app.world()
+            .insert_resource(sc_entity::manager::MinecraftEntitiesManager::new());
+        app.world()
+            .insert_resource(sc_game::net::NetworkOutbox::default());
+        let (world_id, manager) = loaded_world_manager();
+        app.world().insert_resource(manager);
+
+        let player = app.world().spawn((
+            Transform::new(Position::new(0.5, 70.0, 0.5), Rotation::new(45.0, 0.0, 45.0)),
+            world_id.clone(),
+        ));
+        // 发起者必须真的持有脚下区块：介绍事实定向发给“看得见的人”。
+        // The invoker must actually hold its own chunk: intros go to those who see it.
+        make_viewer(app.world(), &player, 500);
+        let mut data = sc_utils::world::client_data::MinecraftClientData::default();
+        data.is_op = is_op;
+        app.world()
+            .add_component(&player, MinecraftClient::new(player, app.world().clone(), data));
+        (app, player, world_id)
+    }
+
+    /// 把玩家变成“已收到目标区块”的观察者（可见性收窄后这是发事实的前提）。
+    ///
+    /// Turns a player into a viewer that already holds the target chunk (required for
+    /// any fact to go out once delivery is narrowed to visibility).
+    ///
+    /// - `world`: 根 World
+    /// - `player`: 玩家实体
+    /// - `runtime_id`: 玩家 runtime id
+    fn make_viewer(world: &sc_ecs::world::World, player: &sc_ecs::entity::EntityId, runtime_id: u64) {
+        use sc_world::chunk::ChunkPosition;
+        use sc_world::chunk_view::{AdmittedChunkBaseline, ChunkView};
+        use sc_world::storage::ChunkKey;
+        let world_id = world
+            .get_component::<sc_world::manager::MinecraftWorldId>(player)
+            .expect("world id")
+            .as_ref()
+            .clone();
+        let view = ChunkView::new(world_id, 0, 2, ChunkPosition::new(0, 0));
+        view.write().delivery_ledger.insert(
+            ChunkKey::new(0, ChunkPosition::new(0, 0)),
+            AdmittedChunkBaseline {
+                incarnation: 1,
+                generation: 1,
+            },
+        );
+        world.add_component(player, view);
+        world.add_component(player, sc_entity::MinecraftEntityId(runtime_id));
+    }
+
+    /// 读走全部反馈文案。
+    ///
+    /// Drains every feedback message.
+    fn feedback_messages(app: &App) -> Vec<String> {
+        use sc_ecs::event::reader::ManualEventReader;
+        use sc_ecs::event::Events;
+        let feedback = app.world().get_resource::<Events<CommandFeedback>>().expect("events");
+        let mut reader = ManualEventReader::default();
+        reader.read(&feedback).flat_map(|event| event.messages.clone()).collect()
+    }
+
+    /// 宿主链路：RawCommandInput -> dispatch -> summon_command -> 实体 + 反馈。
+    ///
+    /// Host chain: RawCommandInput -> dispatch -> summon_command -> entity + feedback.
+    #[test]
+    fn summon_flows_from_raw_input_to_entity_and_feedback() {
+        use sc_command::events::RawCommandInput;
+        use sc_entity::motion::Transform;
+        use sc_entity::{MinecraftEntityId, EntityNameTag};
+        use sc_utils::game::client::MinecraftClient;
+
+        let (app, player, _world_id) = summon_test_app(true);
+        app.finish();
+        app.cleanup();
+        app.update();
+        app.world().send_event(RawCommandInput {
+            origin: sc_command::events::CommandOrigin::Player(player),
+            raw: "/summon zombie ~ ~ ~ 90 Bob".to_string(),
+            request: None,
+        });
+        app.update();
+        app.update();
+
+        let messages = feedback_messages(&app);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.starts_with("Summoned minecraft:zombie")),
+            "summon must report success, got {messages:?}"
+        );
+
+        let mobs: Vec<sc_ecs::entity::EntityId> = app
+            .world()
+            .entities_with_component::<MinecraftEntityId>()
+            .into_iter()
+            .filter(|entity| app.world().get_component::<MinecraftClient>(entity).is_none())
+            .collect();
+        assert_eq!(mobs.len(), 1, "exactly one summoned mob");
+        let transform = app
+            .world()
+            .get_component::<Transform>(&mobs[0])
+            .expect("transform");
+        let state = transform.read();
+        assert_eq!(state.position, sc_entity::motion::Position::new(0.5, 70.0, 0.5));
+        assert_eq!(
+            state.rotation.yaw, 90.0,
+            "an explicit yRot wins over the invoker yaw"
+        );
+        drop(state);
+        assert_eq!(
+            app.world()
+                .get_component::<EntityNameTag>(&mobs[0])
+                .expect("name tag")
+                .text,
+            "Bob"
+        );
+        assert_eq!(
+            app.world()
+                .get_resource::<sc_game::net::NetworkOutbox>()
+                .expect("outbox")
+                .pending(),
+            1,
+            "one spawn fact is queued"
+        );
+    }
+
+    /// 非 OP 玩家被拒绝，且不生成任何实体。
+    ///
+    /// A non-OP player is refused and nothing is spawned.
+    #[test]
+    fn summon_requires_operator_permission() {
+        use sc_command::events::RawCommandInput;
+        use sc_entity::MinecraftEntityId;
+
+        let (app, player, _world_id) = summon_test_app(false);
+        app.finish();
+        app.cleanup();
+        app.update();
+        app.world().send_event(RawCommandInput {
+            origin: sc_command::events::CommandOrigin::Player(player),
+            raw: "/summon zombie".to_string(),
+            request: None,
+        });
+        app.update();
+        app.update();
+
+        let messages = feedback_messages(&app);
+        assert!(
+            messages.iter().any(|message| message.contains("permission")),
+            "the operator gate must answer, got {messages:?}"
+        );
+        // 只数“被生成的实体”：测试玩家自己带 MinecraftEntityId（观察者身份需要）。
+        // Count summoned entities only: the test player carries a MinecraftEntityId
+        // itself, since being a viewer requires one.
+        assert_eq!(
+            app.world()
+                .entities_with_component::<sc_packloader::entity::MinecraftEntity>()
+                .len(),
+            0,
+            "a refused /summon must leave no entity behind"
+        );
+        assert_eq!(
+            app.world()
+                .get_resource::<sc_game::net::NetworkOutbox>()
+                .expect("outbox")
+                .pending(),
+            0
+        );
+    }
+
+    /// 不可召唤实体给出明确原因，且不生成实体。
+    ///
+    /// A non-summonable entity yields an explicit reason and spawns nothing.
+    #[test]
+    fn summon_reports_non_summonable_entities() {
+        use sc_command::events::RawCommandInput;
+        let (app, player, _world_id) = summon_test_app(true);
+        app.finish();
+        app.cleanup();
+        app.update();
+        app.world().send_event(RawCommandInput {
+            origin: sc_command::events::CommandOrigin::Player(player),
+            raw: "/summon phantom".to_string(),
+            request: None,
+        });
+        app.update();
+        app.update();
+        let messages = feedback_messages(&app);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("is_summonable is false")),
+            "got {messages:?}"
+        );
     }
 }

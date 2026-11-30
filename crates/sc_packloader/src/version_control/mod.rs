@@ -100,6 +100,72 @@ pub struct WorldgenDataBundle {
     ///
     /// Relative path (e.g. "overworld") to JSON bytes (under definitions/worldgen/noise_settings/).
     pub noise_settings: HashMap<String, Vec<u8>>,
+    /// Java material-rule resources, keyed by namespace/path.
+    pub material_rules: HashMap<String, Vec<u8>>,
+    /// Java 数据包 `definitions/worldgen/surface_rule/` 表面规则（预留接口）。
+    ///
+    /// Java datapack surface rules under `definitions/worldgen/surface_rule/` (reserved interface).
+    pub surface_rules: HashMap<String, Vec<u8>>,
+    /// 多噪声生物群系参数列表（`multi_noise_biome_source_parameter_list/` 与 `biome_parameters/`）。
+    ///
+    /// Multi-noise biome parameter lists (`multi_noise_biome_source_parameter_list/` and `biome_parameters/`).
+    pub biome_parameters: HashMap<String, Vec<u8>>,
+    /// Java 数据包 `definitions/worldgen/biome/` 生物群系定义（预留接口）。
+    ///
+    /// Java datapack biome definitions under `definitions/worldgen/biome/` (reserved interface).
+    pub worldgen_biomes: HashMap<String, Vec<u8>>,
+    /// Java 数据包 `definitions/worldgen/configured_feature/` 特性定义（预留接口）。
+    ///
+    /// Java datapack configured features under `definitions/worldgen/configured_feature/` (reserved interface).
+    pub configured_features: HashMap<String, Vec<u8>>,
+    /// Java 数据包 `definitions/worldgen/placed_feature/` 放置特性定义（预留接口）。
+    ///
+    /// Java datapack placed features under `definitions/worldgen/placed_feature/` (reserved interface).
+    pub placed_features: HashMap<String, Vec<u8>>,
+    /// Java 数据包 `definitions/worldgen/block_tags/` 方块标签原始 JSON（`{values: [...]}`）。
+    ///
+    /// Raw vanilla block tag JSONs under `definitions/worldgen/block_tags/`.
+    pub worldgen_block_tags: HashMap<String, Vec<u8>>,
+    /// Java 数据包 `definitions/worldgen/block_state_provider/` 命名方块状态 provider。
+    ///
+    /// Named block state providers under `definitions/worldgen/block_state_provider/`.
+    pub worldgen_block_state_providers: HashMap<String, Vec<u8>>,
+    /// `definitions/biome_ids.json` 原始字节（若存在）。
+    ///
+    /// Raw bytes of `definitions/biome_ids.json` (if present).
+    pub biome_ids_json: Option<Vec<u8>>,
+    /// 合并后的生物群系定义（`definitions/biomes/` + 按版本有序叠层的 `behavior_packs/*/biomes/`）。
+    ///
+    /// Merged biome definitions (`definitions/biomes/` layered with version-ordered `behavior_packs/*/biomes/`).
+    pub biomes: HashMap<String, Vec<u8>>,
+    /// 合并后的特性调度规则（`definitions/feature_rules/` + `behavior_packs/*/feature_rules/`）。
+    ///
+    /// Merged feature rules (`definitions/feature_rules/` + `behavior_packs/*/feature_rules/`).
+    pub feature_rules: HashMap<String, Vec<u8>>,
+    /// 合并后的特性定义（`definitions/features/` + `behavior_packs/*/features/`）。
+    ///
+    /// Merged feature definitions (`definitions/features/` + `behavior_packs/*/features/`).
+    pub features: HashMap<String, Vec<u8>>,
+    /// 世界生成 Jigsaw 结构配置（`behavior_packs/*/worldgen/structures/*.json`）。
+    ///
+    /// Worldgen jigsaw structure configs (`behavior_packs/*/worldgen/structures/*.json`).
+    pub worldgen_structures: HashMap<String, Vec<u8>>,
+    /// 世界生成结构集配置（`behavior_packs/*/worldgen/structure_sets/*.json`）。
+    ///
+    /// Worldgen structure set configs (`behavior_packs/*/worldgen/structure_sets/*.json`).
+    pub worldgen_structure_sets: HashMap<String, Vec<u8>>,
+    /// 世界生成模板池（`behavior_packs/*/worldgen/template_pools/**/*.json`）。
+    ///
+    /// Worldgen template pools (`behavior_packs/*/worldgen/template_pools/**/*.json`).
+    pub worldgen_template_pools: HashMap<String, Vec<u8>>,
+    /// 世界生成处理器列表（`behavior_packs/*/worldgen/processors/*.json`）。
+    ///
+    /// Worldgen processor lists (`behavior_packs/*/worldgen/processors/*.json`).
+    pub worldgen_processors: HashMap<String, Vec<u8>>,
+    /// 原始结构模板二进制（`behavior_packs/*/structures/**/*.{mcstructure,nbt}`，去扩展名键）。
+    ///
+    /// Raw structure template binaries (`behavior_packs/*/structures/**/*.{mcstructure,nbt}`, extension-stripped key).
+    pub structures: HashMap<String, Vec<u8>>,
 }
 
 /// 版本包（ECS 资源）：清单 + 各段原始数据，字段多为加载后取走（take）式消费。

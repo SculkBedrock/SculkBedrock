@@ -54,6 +54,7 @@ enum CoalesceKey {
     HeldItem(u64),
     FurnaceProgress(u64, u8),
     PlayerSwimming(u64),
+    UsingItem(u64),
     AirSupply(u64),
 }
 
@@ -429,6 +430,7 @@ fn coalesce_key(intent: &NetworkIntent) -> Option<CoalesceKey> {
         NetworkIntent::SyncPlayerSwimming(payload) => {
             Some(CoalesceKey::PlayerSwimming(payload.entity_id))
         }
+        NetworkIntent::SyncUsingItem(payload) => Some(CoalesceKey::UsingItem(payload.entity_id)),
         NetworkIntent::SyncAirSupply(payload) => {
             Some(CoalesceKey::AirSupply(payload.entity_id))
         }
@@ -448,6 +450,8 @@ fn is_coalescing_barrier(intent: &NetworkIntent) -> bool {
         }
         NetworkIntent::RemoveEntity(_)
         | NetworkIntent::SpawnItemEntity(_)
+        | NetworkIntent::SpawnLivingEntity(_)
+        | NetworkIntent::HideEntityFromViewers(_)
         | NetworkIntent::DespawnItemEntity(_)
         | NetworkIntent::TakeItemEntity(_)
         | NetworkIntent::ResyncInventory(_)

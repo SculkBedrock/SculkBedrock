@@ -2,9 +2,10 @@
 //!
 //! Target chunk dependency tracking and assembly barrier.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
-use crate::generation::assemble::assemble_final_candidate;
+use crate::generation::assemble::assemble_final_candidate_with_counter;
 use crate::generation::error::GenerationContractError;
 use crate::generation::owner::{
     ChunkFragmentPayload, FinalCandidatePayload, FragmentBlockWrite, SubmissionTicket,
@@ -146,6 +147,15 @@ impl TargetChunkTracker {
         &mut self,
         ticket: SubmissionTicket,
     ) -> Result<(FinalCandidatePayload, ReadyCertificate), GenerationContractError> {
+        self.assemble_with_counter(ticket, None)
+    }
+
+    /// 与 [`Self::assemble`] 相同，但携带可选的内存计数器用于缓存配额会计。
+    pub fn assemble_with_counter(
+        &mut self,
+        ticket: SubmissionTicket,
+        memory_counter: Option<Arc<AtomicUsize>>,
+    ) -> Result<(FinalCandidatePayload, ReadyCertificate), GenerationContractError> {
         let base = self.base.as_ref().ok_or_else(|| {
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
@@ -155,7 +165,13 @@ impl TargetChunkTracker {
             }
         })?;
 
-        assemble_final_candidate(ticket, base, &self.buffered_fragments, None)
+        assemble_final_candidate_with_counter(
+            ticket,
+            base,
+            &self.buffered_fragments,
+            None,
+            memory_counter,
+        )
     }
 }
 

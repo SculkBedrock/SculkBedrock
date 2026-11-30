@@ -304,7 +304,8 @@ mod tests {
             &[
                 1, 0, 84, 1, 1, 1, // 1 entry, ok, zigzag 42 (= 84), true, true, 1 container
                 7, 0, 1, // container 7 (LEVEL_ENTITY) + dynamic(false) + 1 slot
-                5, 5, 3, 1, 1, 30, 0, 0, 0, // slot 5, hotbar 5, count 3, bools, net_id 15 (zigzag 30), custom, durability
+                5, 5, 3, 1, 1, 30, 0, 0,
+                0, // slot 5, hotbar 5, count 3, bools, net_id 15 (zigzag 30), custom, durability
             ]
         );
     }

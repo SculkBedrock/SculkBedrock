@@ -40,6 +40,22 @@ impl DefaultEntityAttributes {
     pub fn default(&self) -> EntityAttributes {
         EntityAttributes::from_map(self.map.clone())
     }
+
+    /// 按名字取一份默认属性定义（边界与 `should_send` 的权威来源）。
+    ///
+    /// Reads one default attribute definition by name — the authoritative source of
+    /// bounds and `should_send`.
+    ///
+    /// 生物只借用**默认表的边界**，数值仍来自实体 JSON；不复制整张表，避免把玩家专属
+    /// 属性（饥饿、饱和度、`sc:flight` 等）发给生物。
+    /// Mobs borrow only the bounds from this table; values come from the entity JSON.
+    /// The table is never cloned wholesale, so player-only attributes (hunger,
+    /// saturation, `sc:flight`, ...) are not sent on a mob.
+    ///
+    /// - `key`: 属性名（如 `minecraft:health`）
+    pub fn get(&self, key: &str) -> Option<EntityAttribute> {
+        self.map.get(key).copied()
+    }
 }
 
 /// 每实体属性组件：属性名 → 可写锁包裹的属性值。

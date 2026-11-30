@@ -12,11 +12,12 @@ pub mod error;
 pub mod extent;
 pub mod identity;
 pub mod owner;
+pub mod pipeline;
 pub mod record;
 pub mod tracker;
 pub mod view;
 
-pub use assemble::assemble_final_candidate;
+pub use assemble::{assemble_final_candidate, assemble_final_candidate_with_counter};
 pub use descriptor::GeneratorDescriptor;
 pub use error::GenerationContractError;
 pub use extent::{ExtentRegistry, FeatureExtent};
@@ -25,6 +26,10 @@ pub use owner::{
     ChunkFragmentPayload, FinalCandidatePayload, FragmentBlockWrite, OwnerEpoch,
     RegionOwner, RegionOwnerKey, RegionPublishEvent, RegionSubmissionMailbox,
     SubmissionTicket, WorkerSubmission, DEFAULT_REGION_SIZE_CHUNKS,
+};
+pub use pipeline::{
+    OccupancyAabb, RegionColumnOutput, RegionGenerationCoordinator, StageOriginOutput,
+    ThreeLayerRegionDriver,
 };
 pub use record::{
     ChunkGenerationRecord, GenerationControlState, PersistedGenerationRecord, ReadyCertificate,

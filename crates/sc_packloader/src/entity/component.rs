@@ -645,6 +645,34 @@ pub struct CelebrateHunt {
     pub sound_interval: MinecraftRangeType<f64>,
 }
 
+/// 实体组件：碰撞盒——定义实体的宽度与高度（格），实体包围盒的唯一数据源。
+///
+/// 生成实体时它同时决定 `PhysicsBody` 的碰撞盒与客户端的
+/// `BOUNDING_BOX_WIDTH/HEIGHT` 元数据。缺省取玩家尺寸而不是 0：缺失碰撞盒不应
+/// 让实体塌成不可见的点（消费方在缺失时记 debug 日志，不静默）。
+///
+/// Entity component: collision_box — the entity's width and height in blocks,
+/// the single source of truth for its bounding box.
+///
+/// On spawn it drives both the `PhysicsBody` collision box and the client's
+/// `BOUNDING_BOX_WIDTH/HEIGHT` metadata. Defaults are the player size rather
+/// than 0: a missing box must not collapse the entity into an invisible point
+/// (consumers log at debug when it is absent, never silently).
+#[serde_inline_default]
+#[derive(Clone, Component, Deserialize, Debug)]
+pub struct CollisionBox {
+    /// 宽度（X/Z 全宽，格）。
+    ///
+    /// Width (full X/Z extent, blocks).
+    #[serde_inline_default(0.6)]
+    pub width: f32,
+    /// 高度（格）。
+    ///
+    /// Height (blocks).
+    #[serde_inline_default(1.8)]
+    pub height: f32,
+}
+
 /// 实体组件：颜色——定义实体的颜色值（如羊、狼的毛色索引）。
 ///
 /// Entity component: color — defines the entity's color value (e.g. sheep

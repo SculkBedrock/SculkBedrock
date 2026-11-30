@@ -126,6 +126,7 @@ fn on_exit_flush_chunks(world: World, mut reader: EventReader<SCExit>) {
     let mut scan_failed = false;
     let mut key_samples_truncated = false;
     for provider in providers {
+        provider.shutdown_generation();
         let report = provider.flush_dirty_report();
         attempted += report.attempted;
         saved += report.saved;

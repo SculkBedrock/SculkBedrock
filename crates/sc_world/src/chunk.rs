@@ -232,6 +232,24 @@ pub fn write_packed_word(words: &mut [u32], bits: u8, index: usize, value: u32) 
     *word = (*word & !(mask << shift)) | ((value & mask) << shift);
 }
 
+#[inline]
+fn pack_indices_to_words(bits: u8, indices: &[u16]) -> Box<[u32]> {
+    let vpw = values_per_word(bits);
+    let mask = (1u32 << bits) - 1;
+    let slice = &indices[..indices.len().min(SUBCHUNK_VOLUME)];
+    let mut words = Vec::with_capacity((slice.len() + vpw - 1) / vpw);
+    for chunk in slice.chunks(vpw) {
+        let mut word = 0u32;
+        let mut shift = 0u32;
+        for &idx in chunk {
+            word |= (u32::from(idx) & mask) << shift;
+            shift += u32::from(bits);
+        }
+        words.push(word);
+    }
+    words.into_boxed_slice()
+}
+
 /// 位宽迁移：把 `from_bits` 的打包字整体转为 `to_bits`（全部 4096 条目）。
 /// 仅在调色板增长跨过宽度档位或磁盘/规范宽度分歧时调用（罕见路径）。
 ///
@@ -292,14 +310,8 @@ impl PalettedBlockStorage {
             return Self::Single(palette[0]);
         }
         let bits = palette_bits(palette.len());
-        let mut words = vec![0u32; packed_word_count(bits)];
-        for (index, palette_index) in indices.iter().enumerate().take(SUBCHUNK_VOLUME) {
-            write_packed_word(&mut words, bits, index, u32::from(*palette_index));
-        }
-        Self::Paletted {
-            palette,
-            words: words.into_boxed_slice(),
-        }
+        let words = pack_indices_to_words(bits, indices);
+        Self::Paletted { palette, words }
     }
 
     /// 由磁盘宽度的打包字构造（LevelDB 读路径）：宽度与规范不一致时
@@ -519,14 +531,8 @@ impl PalettedBiomeStorage {
             return Self::Single(palette[0]);
         }
         let bits = palette_bits(palette.len());
-        let mut words = vec![0u32; packed_word_count(bits)];
-        for (index, palette_index) in indices.iter().enumerate().take(SUBCHUNK_VOLUME) {
-            write_packed_word(&mut words, bits, index, u32::from(*palette_index));
-        }
-        Self::Paletted {
-            palette,
-            words: words.into_boxed_slice(),
-        }
+        let words = pack_indices_to_words(bits, indices);
+        Self::Paletted { palette, words }
     }
 
     /// 由磁盘宽度的打包字构造（LevelDB 读路径）：宽度不符时重打包。

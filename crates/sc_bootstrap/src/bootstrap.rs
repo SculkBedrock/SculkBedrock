@@ -233,6 +233,7 @@ impl Plugin for SCBootStrapPlugin {
             .insert_resource(WorldgenPreparedData::default())
             .insert_resource(sc_packloader::item::ItemComponentTable::default())
             .insert_resource(sc_packloader::item::WearTable::default())
+            .insert_resource(sc_packloader::item::SpawnEggTable::default())
             // SCExit event registration (read by region-thread shutdown after the stop command).
             .add_event::<sc_utils::event::SCExit>()
             .add_systems(PreStartup, (init_log, init_properties))
@@ -334,6 +335,7 @@ fn load_item_registry(
     registry: ResMut<sc_item::ItemRegistry>,
     mut item_components: ResMut<sc_packloader::item::ItemComponentTable>,
     mut wear_table: ResMut<sc_packloader::item::WearTable>,
+    mut spawn_egg_table: ResMut<sc_packloader::item::SpawnEggTable>,
     json_registry: Res<sc_block::block_json::BlockJsonRegistry>,
 ) {
     // Empty-item wire values are always `ItemData.AIR` (runtime 0 / block 0 / no net id), never taken from the
@@ -408,6 +410,18 @@ fn load_item_registry(
     info!(
         "item wear table: {} items declare durability (dense runtime_id table)",
         wear_table.count()
+    );
+    // Spawn-egg table: compiles the explicit `sc:spawn_egg` declarations into a
+    // runtime_id-indexed read-only table for the item-use path. The server never
+    // infers an egg's target from the item name, so an undeclared egg stays a
+    // plain item (see docs/entity_spawn_design_2026-10-25.md §3.4).
+    // 刷怪蛋表：把 `sc:spawn_egg` 的显式声明编译成按 runtime id 索引的只读表，供
+    // 物品使用路径查询。服务端不从物品名推断目标，因此未声明的蛋仍是普通物品
+    // （见 docs/entity_spawn_design_2026-10-25.md §3.4）。
+    spawn_egg_table.build(&runtime_manager);
+    info!(
+        "spawn egg table: {} eggs declare a target entity (dense runtime_id table)",
+        spawn_egg_table.count()
     );
     let _ = world; // Keeps the World param to match the system signature convention.
 }
@@ -854,6 +868,8 @@ pub struct WorldgenPreparedData {
     pub sources: Option<Arc<sc_worldgen::WorldgenSources>>,
     pub prepared: Option<Arc<sc_worldgen::PreparedWorldgen>>,
     pub compiled: Option<Arc<sc_worldgen::CompiledWorldgen>>,
+    pub nether_compiled: Option<Arc<sc_worldgen::CompiledWorldgen>>,
+    pub end_compiled: Option<Arc<sc_worldgen::CompiledWorldgen>>,
 }
 
 impl WorldgenPreparedData {
@@ -890,6 +906,25 @@ fn prepare_worldgen(
         density_functions: to_btree(bundle.density_functions),
         noises: to_btree(bundle.noises),
         noise_settings: to_btree(bundle.noise_settings),
+        material_rules: to_btree(bundle.material_rules),
+        surface_rules: to_btree(bundle.surface_rules),
+        biome_parameters: to_btree(bundle.biome_parameters),
+    };
+    let pack_sources = sc_worldgen::WorldgenPackSources {
+        biome_ids_json: bundle.biome_ids_json,
+        biomes: to_btree(bundle.biomes),
+        feature_rules: to_btree(bundle.feature_rules),
+        features: to_btree(bundle.features),
+        worldgen_biomes: to_btree(bundle.worldgen_biomes),
+        configured_features: to_btree(bundle.configured_features),
+        placed_features: to_btree(bundle.placed_features),
+        block_tags: to_btree(bundle.worldgen_block_tags),
+        block_state_providers: to_btree(bundle.worldgen_block_state_providers),
+        worldgen_structures: to_btree(bundle.worldgen_structures),
+        worldgen_structure_sets: to_btree(bundle.worldgen_structure_sets),
+        worldgen_template_pools: to_btree(bundle.worldgen_template_pools),
+        worldgen_processors: to_btree(bundle.worldgen_processors),
+        structure_templates: to_btree(bundle.structures),
     };
     if sources.is_empty() {
         error!(
@@ -901,27 +936,68 @@ fn prepare_worldgen(
     // Selected root and data version are pinned by the descriptor contract
     // (`sc_world::generation::descriptor::DATA_VERSION`).
     let start = std::time::Instant::now();
+    let pack_assets = if !pack_sources.is_empty() {
+        let compiled_assets = Arc::new(sc_worldgen::CompiledPackAssets::compile(&pack_sources));
+        if !compiled_assets.warnings.is_empty() {
+            warn!(
+                "worldgen pack asset compiler emitted {} warning(s); first: {}",
+                compiled_assets.warnings.len(),
+                compiled_assets.warnings[0]
+            );
+        }
+        Some(compiled_assets)
+    } else {
+        None
+    };
+
+    let attach_assets = |mut compiled: sc_worldgen::CompiledWorldgen| {
+        if let Some(ref assets) = pack_assets {
+            compiled = compiled.with_pack_assets(Arc::clone(assets));
+        }
+        Arc::new(compiled)
+    };
+
     match sc_worldgen::CompiledWorldgen::compile(&sources, "minecraft:overworld") {
-        Ok(compiled) => {
+        Ok(compiled_raw) => {
+            let compiled = attach_assets(compiled_raw);
+            let nether_compiled = sc_worldgen::CompiledWorldgen::compile(&sources, "minecraft:nether")
+                .ok()
+                .map(&attach_assets);
+            let end_compiled = sc_worldgen::CompiledWorldgen::compile(&sources, "minecraft:end")
+                .ok()
+                .map(&attach_assets);
+
             let elapsed = start.elapsed();
             let closure = compiled.prepared();
             info!(
-                "worldgen prepared & compiled in {:.2?}: {} source files, closure {} nodes / {} edges, \
-                 {} router roots, {} noise tables, {} plan nodes, \
-                 content fingerprint {:016x}, closure fingerprint {:016x}",
+                "worldgen prepared & compiled in {:.2?}: {} source files, {} pack assets (biomes={}, feature_rules={}, features={}, structures={}), \
+                 closure {} nodes / {} edges, {} router roots, {} noise tables, {} plan nodes, \
+                 content fingerprint {:016x}, closure fingerprint {:016x}, nether={}, end={}",
                 elapsed,
                 sources.len(),
+                pack_sources.biomes.len()
+                    + pack_sources.feature_rules.len()
+                    + pack_sources.features.len()
+                    + pack_sources.structure_templates.len(),
+                pack_sources.biomes.len(),
+                pack_sources.feature_rules.len(),
+                pack_sources.features.len(),
+                pack_sources.structure_templates.len(),
                 closure.closure.len(),
                 closure.edges.len(),
                 compiled.settings().router.len(),
                 compiled.settings().noises.len(),
                 compiled.plan().node_count(),
                 closure.content_fingerprint,
-                closure.closure_fingerprint
+                closure.closure_fingerprint,
+                nether_compiled.is_some(),
+                end_compiled.is_some()
             );
             *prepared = WorldgenPreparedData {
                 prepared: Some(Arc::new(closure.clone())),
-                compiled: Some(Arc::new(compiled)),
+                compiled: Some(compiled),
+                nether_compiled,
+                end_compiled,
                 sources: Some(Arc::new(sources)),
             };
         }
@@ -931,46 +1007,69 @@ fn prepare_worldgen(
     }
 }
 
-/// 把编译后的世界生成资源绑定到已加载的主世界实例。
+/// 把编译后的世界生成资源绑定到已加载的主世界/下界/末地实例。
 ///
-/// Binds compiled worldgen assets to loaded Overworld instances.
+/// Binds compiled worldgen assets to loaded Overworld / Nether / End instances.
 fn bind_worldgen(
     mut manager: ResMut<MinecraftWorldManager>,
     prepared: Res<WorldgenPreparedData>,
 ) {
-    let Some(compiled) = prepared.compiled.as_ref() else {
+    let bindings = [
+        (WorldType::Overworld, 0i32, prepared.compiled.as_ref(), true),
+        (WorldType::TheNether, 1i32, prepared.nether_compiled.as_ref(), false),
+        (WorldType::TheEnd, 2i32, prepared.end_compiled.as_ref(), false),
+    ];
+
+    if prepared.compiled.is_none() {
         log::error!("worldgen: compiled worldgen missing; generation stays refused");
         return;
-    };
+    }
 
-    let world_infos: Vec<(MinecraftWorldId, i64)> = manager
-        .get_worlds_by_type(&WorldType::Overworld)
-        .iter()
-        .map(|w| (w.world_id.clone(), w.world_data.world_seed))
-        .collect();
+    for (world_ty, dimension_id, compiled_opt, calibrate_spawn) in bindings {
+        let Some(compiled) = compiled_opt else {
+            continue;
+        };
+        let world_infos: Vec<(MinecraftWorldId, i64)> = manager
+            .get_worlds_by_type(&world_ty)
+            .iter()
+            .map(|w| (w.world_id.clone(), w.world_data.world_seed))
+            .collect();
 
-    for (world_id, seed) in world_infos {
-        let generator = Arc::new(sc_worldgen::BuiltinWorldGenerator::new(compiled, seed));
-        let descriptor = generator.descriptor().clone();
-        let land_spawn = generator.find_land_spawn();
+        for (world_id, seed) in world_infos {
+            let generator = Arc::new(sc_worldgen::BuiltinWorldGenerator::new(compiled, seed));
+            let descriptor = generator.descriptor().clone();
+            let land_spawn = if calibrate_spawn {
+                generator.find_land_spawn()
+            } else {
+                None
+            };
 
-        match manager.set_world_generator_with_descriptor(&world_id, generator, descriptor, 0) {
-            Ok(true) => {
-                log::info!("worldgen >> 已为世界装配内置三层生成器 (seed={seed})");
-                if let Some((x, y, z)) = land_spawn {
-                    if let Some(world) = manager.get_world_mut(&world_id) {
-                        world.world_data.spawn_x = x;
-                        world.world_data.spawn_y = y;
-                        world.world_data.spawn_z = z;
-                        log::info!("worldgen >> 出生点已校准: ({x}, {y}, {z})");
+            match manager.set_world_generator_with_descriptor(
+                &world_id,
+                generator,
+                descriptor,
+                dimension_id,
+            ) {
+                Ok(true) => {
+                    log::info!(
+                        "worldgen >> 已为世界 {:?} (dim={dimension_id}) 装配原生 3-Layer + RegionOwner 生成器 (seed={seed})",
+                        world_ty
+                    );
+                    if let Some((x, y, z)) = land_spawn {
+                        if let Some(world) = manager.get_world_mut(&world_id) {
+                            world.world_data.spawn_x = x;
+                            world.world_data.spawn_y = y;
+                            world.world_data.spawn_z = z;
+                            log::info!("worldgen >> 出生点已校准: ({x}, {y}, {z})");
+                        }
                     }
                 }
-            }
-            Ok(false) => {
-                log::warn!("worldgen >> 未找到世界实例: {world_id:?}");
-            }
-            Err(error) => {
-                log::error!("worldgen >> 世界装配生成器失败: {error}");
+                Ok(false) => {
+                    log::warn!("worldgen >> 未找到世界实例: {world_id:?}");
+                }
+                Err(error) => {
+                    log::error!("worldgen >> 世界装配生成器失败: {error}");
+                }
             }
         }
     }

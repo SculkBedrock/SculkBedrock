@@ -143,6 +143,77 @@ pub fn add_exhaustion(world: &World, entity: &EntityId, amount: f32) -> bool {
     ) != before
 }
 
+/// 进食恢复饥饿与饱和度（原版结算语义）。
+///
+/// Restore hunger and saturation on eating (vanilla settlement semantics).
+///
+/// - `nutrition`：饥饿增量（可为 0，如生鳕鱼之外的极端数据）；
+/// - `saturation_ratio`：饱和度倍率，实际增量 = `nutrition * ratio * 2`；
+/// - 饱和度上限同时受属性 `max` 与**结算后的饥饿值**约束（原版：饱和度不超过食物条）；
+/// - 只对存活的生存/冒险玩家生效；返回 `true` 表示值发生变化（调用方据此发 `SyncHunger`）。
+///
+/// - `nutrition`: hunger restored (may be 0 for degenerate data);
+/// - `saturation_ratio`: saturation multiplier, actual gain is `nutrition * ratio * 2`;
+/// - saturation is capped by both the attribute max and the **post-meal hunger**
+///   (vanilla: saturation never exceeds the food bar);
+/// - only affects living survival/adventure players; `true` means values changed
+///   (callers publish `SyncHunger` accordingly).
+pub fn feed_player(world: &World, entity: &EntityId, nutrition: i32, saturation_ratio: f32) -> bool {
+    if world.get_component::<Dead>(entity).is_some_and(|dead| dead.0) {
+        return false;
+    }
+    if !eats_here(world, entity) {
+        return false;
+    }
+    let Some(attributes) = world.get_component::<EntityAttributes>(entity) else {
+        return false;
+    };
+    let (Some(mut hunger), Some(mut saturation)) = (
+        attributes.get_mut(EntityAttributes::MAX_HUNGER),
+        attributes.get_mut(EntityAttributes::SATURATION),
+    ) else {
+        return false;
+    };
+    let before = (hunger.current_value, saturation.current_value);
+    let food = nutrition.max(0) as f32;
+    hunger.current_value = (hunger.current_value + food).min(hunger.max_value);
+    let cap = hunger.current_value.min(saturation.max_value);
+    saturation.current_value =
+        (saturation.current_value + food * saturation_ratio * 2.0).min(cap);
+    (hunger.current_value, saturation.current_value) != before
+}
+
+/// 玩家能否在此世界吃东西：生存/冒险模式（创造与旁观不参与进食）。
+///
+/// Whether this player eats here: survival/adventure only (creative and
+/// spectator never start an eating cycle).
+pub fn eats_here(world: &World, entity: &EntityId) -> bool {
+    use sc_utils::game::gamemode::Gamemode;
+    matches!(
+        world
+            .get_component::<sc_utils::game::client::MinecraftClient>(entity)
+            .map(|client| client.data.read().gamemode),
+        Some(Gamemode::Survival | Gamemode::Adventure)
+    )
+}
+
+/// 饥饿值是否还能被填满（`can_always_eat` 的食物在满饥饿时仍可食用）。
+///
+/// Whether hunger still accepts food (`can_always_eat` items stay edible at full
+/// hunger).
+pub fn can_eat(world: &World, entity: &EntityId, can_always_eat: bool) -> bool {
+    if can_always_eat {
+        return true;
+    }
+    let Some(hunger) = world
+        .get_component::<EntityAttributes>(entity)
+        .and_then(|attributes| attributes.get(EntityAttributes::MAX_HUNGER))
+    else {
+        return false;
+    };
+    hunger.current_value < hunger.max_value
+}
+
 /// Whether exhaustion may accrue here: survival/adventure, non-flying,
 /// difficulty above Peaceful. Mirrors the reference enable gates minus
 /// systems that do not exist yet (status effects, level hunger flag).

@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::RandomState;
@@ -127,18 +128,27 @@ pub fn air_runtime_id() -> u32 {
 /// with "hash not in bootstrap dictionary".
 ///
 /// - `name`: 方块标识符
+fn bedrock_block_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "minecraft:dead_bush" => Some("minecraft:deadbush"),
+        "minecraft:snow_block" => Some("minecraft:snow"),
+        "minecraft:terracotta" => Some("minecraft:hardened_clay"),
+        "minecraft:sugar_cane" => Some("minecraft:reeds"),
+        "minecraft:rooted_dirt" => Some("minecraft:dirt_with_roots"),
+        "minecraft:dirt_path" => Some("minecraft:grass_path"),
+        "minecraft:flowering_azalea_leaves" => Some("minecraft:azalea_leaves_flowered"),
+        "minecraft:lily_pad" => Some("minecraft:waterlily"),
+        "minecraft:nether_quartz_ore" => Some("minecraft:quartz_ore"),
+        _ => None,
+    }
+}
+
 pub fn resolve_or_register_default(name: &str) -> u32 {
     let dict = BlockStateDictionary::global();
     if let Some(hash) = dict.first_hash_of(name) {
         return hash;
     }
-    let alias = match name {
-        "minecraft:dead_bush" => Some("minecraft:deadbush"),
-        "minecraft:snow_block" => Some("minecraft:snow"),
-        "minecraft:terracotta" => Some("minecraft:hardened_clay"),
-        _ => None,
-    };
-    if let Some(alias) = alias {
+    if let Some(alias) = bedrock_block_alias(name) {
         if let Some(hash) = dict.first_hash_of(alias) {
             return hash;
         }
@@ -147,6 +157,86 @@ pub fn resolve_or_register_default(name: &str) -> u32 {
     dict.record_with(hash, || BlockStateEntry {
         name: name.to_string(),
         states: None,
+    });
+    hash
+}
+
+/// 按单个状态属性查找已加载的 Bedrock 调色板哈希；若当前处于无调色板测试环境则回退默认哈希。
+pub fn resolve_or_register_with_state(name: &str, state_key: &str, state_value: &str) -> u32 {
+    let dict = BlockStateDictionary::global();
+    if let Some(hash) = dict.find_hash_by_state(name, state_key, state_value) {
+        return hash;
+    }
+    if let Some(alias) = bedrock_block_alias(name) {
+        if let Some(hash) = dict.find_hash_by_state(alias, state_key, state_value) {
+            return hash;
+        }
+    }
+    resolve_or_register_default(name)
+}
+
+/// 按多属性查找已加载的 Bedrock 调色板哈希：
+/// - 生产环境（已加载 `block_palette.nbt`，存在带 `network_id` 的条目）：优先精确匹配，
+///   再尝试 Java→Bedrock 常见属性名映射（`axis`→`pillar_axis`、`half`→`upper_block_bit`、
+///   `persistent`→`persistent_bit`），仍未命中则安全回退到默认态（绝不捏造非法网络哈希）；
+/// - 无调色板测试环境（无 `network_id`）：按确定性属性表注册并保留完整属性，便于与
+///   PumpkinMC 逐状态对拍。
+pub fn resolve_or_register_with_properties(name: &str, pairs: &[(&str, &str)]) -> u32 {
+    if pairs.is_empty() {
+        return resolve_or_register_default(name);
+    }
+    let dict = BlockStateDictionary::global();
+    if let Some(hash) = dict.find_hash_by_states(name, pairs) {
+        return hash;
+    }
+    let alias = bedrock_block_alias(name);
+    if let Some(a) = alias {
+        if let Some(hash) = dict.find_hash_by_states(a, pairs) {
+            return hash;
+        }
+    }
+    let palette_loaded = dict
+        .entries_for(name)
+        .iter()
+        .any(|(h, _)| dict.network_id(*h).is_some())
+        || alias.is_some_and(|a| {
+            dict.entries_for(a)
+                .iter()
+                .any(|(h, _)| dict.network_id(*h).is_some())
+        });
+    if palette_loaded {
+        let mut translated: Vec<(&str, &str)> = Vec::with_capacity(pairs.len());
+        for &(k, v) in pairs {
+            match k {
+                "axis" => translated.push(("pillar_axis", v)),
+                "half" => translated.push(("upper_block_bit", if v == "upper" { "1" } else { "0" })),
+                "persistent" => {
+                    translated.push(("persistent_bit", if v == "true" { "1" } else { "0" }))
+                }
+                "distance" | "waterlogged" => {}
+                other => translated.push((other, v)),
+            }
+        }
+        if !translated.is_empty() {
+            if let Some(hash) = dict.find_hash_by_states(name, &translated) {
+                return hash;
+            }
+            if let Some(a) = alias {
+                if let Some(hash) = dict.find_hash_by_states(a, &translated) {
+                    return hash;
+                }
+            }
+        }
+        return resolve_or_register_default(name);
+    }
+    let mut compound = CompoundNbt::new(None);
+    for &(k, v) in pairs {
+        compound.insert(k, NbtValue::String(v.to_string()));
+    }
+    let hash = block_state_hash(name, Some(&compound));
+    dict.record_with(hash, || BlockStateEntry {
+        name: name.to_string(),
+        states: Some(compound),
     });
     hash
 }
@@ -190,6 +280,8 @@ pub struct BlockStateDictionary {
     /// identifier to first-seen hash. Before defaults land, name-based lookups (e.g. /setblock)
     /// use the first-seen state of a block as its default.
     by_name: RwLock<HashMap<String, u32, RandomState>>,
+    /// 调色板网络状态变更代际号：供线程本地缓存做零锁失效检验。
+    palette_generation: AtomicU64,
 }
 
 impl BlockStateDictionary {
@@ -204,6 +296,7 @@ impl BlockStateDictionary {
             entries: RwLock::new(HashMap::with_hasher(RandomState::new())),
             network_ids: RwLock::new(HashMap::with_hasher(RandomState::new())),
             by_name: RwLock::new(HashMap::with_hasher(RandomState::new())),
+            palette_generation: AtomicU64::new(1),
         };
         // Only pre-register internal sentinels. Network runtime ids must come from the version palette,
         // because even the air-state id is version-dependent data.
@@ -277,6 +370,11 @@ impl BlockStateDictionary {
     /// - `hash`: 状态哈希
     /// - `network_id`: 版本包网络 id
     /// - `make_entry`: 条目构造闭包（仅哈希未命中时调用）
+    #[inline]
+    pub fn palette_generation(&self) -> u64 {
+        self.palette_generation.load(Ordering::Relaxed)
+    }
+
     pub fn record_with_network_id(
         &self,
         hash: u32,
@@ -285,7 +383,9 @@ impl BlockStateDictionary {
     ) {
         self.record_with(hash, make_entry);
         if let Ok(mut network_ids) = self.network_ids.write() {
-            network_ids.entry(hash).or_insert(network_id);
+            if network_ids.entry(hash).or_insert(network_id) == &network_id {
+                self.palette_generation.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -434,6 +534,29 @@ mod tests {
         assert_eq!(
             entry.to_string(),
             "minecraft:oak_door{direction=2, open_bit=true}"
+        );
+    }
+
+    #[test]
+    fn bedrock_aliases_resolve_seeded_palette_hashes_and_states() {
+        let dictionary = BlockStateDictionary::new_seeded();
+        let reeds_hash = block_state_hash("minecraft:reeds", None);
+        dictionary.record_with_network_id(reeds_hash, 42, || BlockStateEntry {
+            name: "minecraft:reeds".to_string(),
+            states: None,
+        });
+        assert_eq!(dictionary.first_hash_of("minecraft:reeds"), Some(reeds_hash));
+
+        // 测试全局别名映射表将 Java 名称重定向到已加载的 Bedrock 命名空间
+        let global = BlockStateDictionary::global();
+        let seeded_grass_path = block_state_hash("minecraft:grass_path", None);
+        global.record_with(seeded_grass_path, || BlockStateEntry {
+            name: "minecraft:grass_path".to_string(),
+            states: None,
+        });
+        assert_eq!(
+            resolve_or_register_default("minecraft:dirt_path"),
+            global.first_hash_of("minecraft:grass_path").unwrap()
         );
     }
 }

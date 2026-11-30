@@ -145,8 +145,25 @@ pub fn apply_fall_damage(
         fatal,
     });
     if fatal {
-        // Gamerule opt-in skips the death screen through the same path.
-        crate::respawn::maybe_immediate_respawn(world, entity, runtime_id, publisher);
+        // G7：判据是“是不是生物”，不是“有没有连接”。修好生物血量之后，若这里继续无条件
+        // 走重生路径，`doImmediateRespawn=true` 的世界会把摔死的生物传回出生点并回满血
+        // （`immediate_respawn_enabled` 只看世界规则，不看发起者）。
+        // 生物只留下死亡表现，到期由唯一移除挂点 `entity::remove_entity` 收尾。
+        // The test is "is this a creature", not "does it have a connection": with mob
+        // health fixed, unconditionally respawning here would teleport a dead mob back
+        // to the world spawn and refill it whenever `doImmediateRespawn` is on.
+        if world
+            .get_component::<sc_packloader::entity::MinecraftMob>(entity)
+            .is_some()
+        {
+            world.add_component(
+                entity,
+                crate::entity::DespawnAfter(crate::entity::DEATH_LINGER_TICKS),
+            );
+        } else {
+            // Gamerule opt-in skips the death screen through the same path.
+            crate::respawn::maybe_immediate_respawn(world, entity, runtime_id, publisher);
+        }
     }
     // Keep the runtime-id index usable for the network mapping layer.
     let _ = world.get_component::<MinecraftEntityId>(entity);

@@ -28,13 +28,14 @@ use crate::player_connection::{PacketSendOutcome, PlayerConnection, PlayerConnec
 use crate::protocol::client::container::ContainerClose;
 use crate::protocol::client::transaction::ItemData;
 use crate::protocol::server::block::{BlockEvent, UpdateBlock};
-use crate::protocol::server::effects::{LevelEvent, LevelSoundEvent};
+use crate::protocol::server::effects::{LevelEvent, LevelSoundEvent, PlaySound};
 use crate::protocol::server::entity::{actor_event, EntityEvent};
+use crate::protocol::server::entity_metadata::{EntityFlags, EntityKeys, EntityMetadataExt};
 use crate::protocol::server::inventory::{
     ContainerOpen, ContainerSetData, InventoryContent, InventorySlot, MobEquipment,
 };
+use crate::protocol::server::entity::AddEntity;
 use crate::protocol::server::item_entity::{AddItemEntity, TakeItemEntity};
-use crate::protocol::server::entity_metadata::{EntityFlags, EntityKeys, EntityMetadataExt};
 use crate::protocol::server::misc::{EntityMetadataEntry, Respawn, SetEntityData};
 use crate::protocol::server::movement::{
     MoveEntityAbsolute, MovePlayer, MovePlayerMode, RemoveEntity, SetEntityMotion,
@@ -53,6 +54,7 @@ enum OutPacket {
     MoveEntityAbsolute(MoveEntityAbsolute),
     SetEntityMotion(SetEntityMotion),
     RemoveEntity(RemoveEntity),
+    AddEntity(AddEntity),
     AddItemEntity(AddItemEntity),
     TakeItemEntity(TakeItemEntity),
     EntityEvent(EntityEvent),
@@ -60,6 +62,10 @@ enum OutPacket {
     UpdateAttributes(crate::protocol::server::entity::UpdateAttributes),
     LevelEvent(LevelEvent),
     LevelSoundEvent(LevelSoundEvent),
+    /// 具名音效（0x56）：进食/打嗝走这条通道。
+    ///
+    /// Named sound (0x56): eating and burping use this channel.
+    NamedSound(PlaySound),
     UpdateBlock(UpdateBlock, Option<BlockDeliveryTicket>),
     BlockEvent(BlockEvent),
     ContainerOpen(ContainerOpen),
@@ -394,6 +400,12 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     continue;
                 };
                 for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
+                    // 只发给看得见它的人：视野外的实体不需要持续收状态（规则 11 的带宽侧）。
+                    // Only those who see it: off-view entities must not keep streaming
+                    // state.
+                    if !sees_entity(&world, &runtime_routes, entity_id, player) {
+                        continue;
+                    }
                     sends.push((
                         *player,
                         OutPacket::MoveEntityAbsolute(MoveEntityAbsolute {
@@ -412,7 +424,12 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     ));
                 }
             }
-            NetworkIntent::SetEntityMotion(sc_game::net::SetEntityMotion { entity_id, x, y, z }) => {
+            NetworkIntent::SetEntityMotion(sc_game::net::SetEntityMotion {
+                entity_id,
+                x,
+                y,
+                z,
+            }) => {
                 let Some(world_id) = runtime_world(&runtime_routes, entity_id) else {
                     continue;
                 };
@@ -434,6 +451,9 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     continue;
                 };
                 for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
+                    if !sees_entity(&world, &runtime_routes, entity_id, player) {
+                        continue;
+                    }
                     sends.push((*player, OutPacket::RemoveEntity(RemoveEntity { entity_id })));
                 }
             }
@@ -519,6 +539,26 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 y,
                 z,
             }) => {
+                // 具名音效（进食/打嗝）走 0x56：客户端按 `sounds.json` 名字解析，
+                // 而 0x7b 是"世界音效事件"通道，名字要命中事件表才发声。
+                //
+                // Named sounds (eating, burping) ride 0x56, where the client resolves
+                // the `sounds.json` name; 0x7b is the level-sound-event channel whose
+                // names must hit the event table to make any noise.
+                if sound_is_named(cue) {
+                    let packet = PlaySound {
+                        name: sound_name(cue).to_owned(),
+                        x,
+                        y,
+                        z,
+                        volume: 1.0,
+                        pitch: 1.0,
+                    };
+                    for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
+                        sends.push((*player, OutPacket::NamedSound(packet.clone())));
+                    }
+                    continue;
+                }
                 let packet = LevelSoundEvent {
                     sound: sound_name(cue).to_owned(),
                     x,
@@ -596,6 +636,68 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 };
                 for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
                     sends.push((*player, OutPacket::BlockEvent(packet.clone())));
+                }
+            }
+            NetworkIntent::SpawnLivingEntity(sc_game::net::SpawnLivingEntity {
+                world_id,
+                runtime_id,
+                identifier,
+                x,
+                y,
+                z,
+                motion_x,
+                motion_y,
+                motion_z,
+                yaw,
+                pitch,
+                head_yaw,
+                width,
+                height,
+                health,
+                scale,
+                has_gravity,
+                name_tag,
+                name_tag_always_visible,
+                viewers,
+            }) => {
+                // Living entities use the raw feet y (like MoveEntityAbsolute);
+                // the item actor's +0.125 is that actor's own render origin only.
+                let packet = AddEntity {
+                    entity_unique_id: runtime_id as i64,
+                    entity_runtime_id: runtime_id,
+                    identifier: identifier.to_string(),
+                    x,
+                    y,
+                    z,
+                    motion_x,
+                    motion_y,
+                    motion_z,
+                    pitch,
+                    yaw,
+                    head_yaw,
+                    body_yaw: yaw,
+                    metadata: mob_actor_metadata(health, scale, has_gravity, width, height, name_tag.as_deref(), name_tag_always_visible),
+                };
+                // 介绍事实是定向的：收件人来自游戏域算好的可见集，而不是本层的世界广播。
+                // 这样“客户端还没这个区块就先收到实体”的情况不可能发生。
+                // Intros are addressed by the game domain's viewer set, which makes
+                // "an entity introduced into a chunk the client lacks" impossible.
+                for player in resolved_viewers(&runtime_routes, &viewers) {
+                    sends.push((player, OutPacket::AddEntity(packet.clone())));
+                }
+                let _ = world_id;
+            }
+            NetworkIntent::HideEntityFromViewers(sc_game::net::HideEntityFromViewers {
+                runtime_id, viewers, ..
+            }) => {
+                // 撤销可见性：同一个 RemoveEntity 包，收件人是这批失去视野的玩家。
+                // Revoking visibility: the same RemoveEntity packet, addressed to the
+                // players who just lost it.
+                let packet = RemoveEntity {
+                    entity_id: runtime_id,
+                };
+                for player in resolved_viewers(&runtime_routes, &viewers) {
+                    sends.push((player, OutPacket::RemoveEntity(packet.clone())));
                 }
             }
             NetworkIntent::SpawnItemEntity(sc_game::net::SpawnItemEntity {
@@ -685,6 +787,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     entity_runtime_id: runtime_id,
                     event_type: actor_event::UPDATE_STACK_SIZE,
                     data: count as i32,
+                    fire_at_position: None,
                 };
                 for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
                     sends.push((*player, OutPacket::EntityEvent(packet.clone())));
@@ -886,15 +989,9 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 };
                 let conn = world.get_component::<PlayerConnection>(&player);
                 for (property, value) in [
-                    (
-                        ContainerSetData::FURNACE_TICK_COUNT,
-                        cook_ticks as i32,
-                    ),
+                    (ContainerSetData::FURNACE_TICK_COUNT, cook_ticks as i32),
                     (ContainerSetData::FURNACE_LIT_TIME, lit_ticks as i32),
-                    (
-                        ContainerSetData::FURNACE_LIT_DURATION,
-                        lit_duration as i32,
-                    ),
+                    (ContainerSetData::FURNACE_LIT_DURATION, lit_duration as i32),
                 ] {
                     let should_send = conn
                         .as_ref()
@@ -1091,15 +1188,16 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                         actor_event::HURT
                     },
                     data: 0,
+                    fire_at_position: None,
                 };
                 for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
                     sends.push((*player, OutPacket::EntityEvent(packet.clone())));
                 }
                 // Self also needs the animation when it is a player viewer.
                 if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
-                    let already = players.iter().any(|p| {
-                        *p == player && same_world(&world, p, &world_id)
-                    });
+                    let already = players
+                        .iter()
+                        .any(|p| *p == player && same_world(&world, p, &world_id));
                     if !already {
                         sends.push((player, OutPacket::EntityEvent(packet)));
                     }
@@ -1132,28 +1230,48 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 // Key 0 (FLAGS) replaces the entire 64-bit mask on the client:
                 // zeroing flags clears GRAVITY (causing continuous upward flight/floating)
                 // and clears BREATHING (causing false underwater bubble HUD).
-                metadata.set_flag(EntityFlags::CAN_SHOW_NAMETAG, true);
-                metadata.set_flag(EntityFlags::CAN_CLIMB, true);
-                metadata.set_flag(EntityFlags::HAS_COLLISION, true);
-                metadata.set_flag(EntityFlags::GRAVITY, true);
-                let is_breathing = runtime_entity(&runtime_routes, entity_id)
-                    .and_then(|player| world.get_component::<sc_game::oxygen::OxygenClock>(&player))
-                    .map(|clock| clock.inner.read().is_breathing)
-                    .unwrap_or(!is_swimming);
-                metadata.set_flag(EntityFlags::BREATHING, is_breathing);
-                metadata.set_flag(EntityFlags::SWIMMING, is_swimming);
-                metadata.set_float(
-                    EntityKeys::BOUNDING_BOX_HEIGHT,
-                    if is_swimming { 0.6 } else { 1.8 },
-                );
+                write_player_state_flags(&mut metadata, &world, &runtime_routes, entity_id, is_swimming);
                 if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
-                    if let Some(attrs) = world.get_component::<sc_packloader::definitions::attribute::EntityAttributes>(&player) {
-                        if let Some(air) = attrs.get(sc_packloader::definitions::attribute::EntityAttributes::AIR) {
+                    if let Some(attrs) = world
+                        .get_component::<sc_packloader::definitions::attribute::EntityAttributes>(
+                        &player,
+                    ) {
+                        if let Some(air) =
+                            attrs.get(sc_packloader::definitions::attribute::EntityAttributes::AIR)
+                        {
                             metadata.set_short(EntityKeys::AIR, air.current_value as i16);
                             metadata.set_short(EntityKeys::MAX_AIR, air.max_value as i16);
                         }
                     }
                 }
+                let packet = SetEntityData {
+                    entity_runtime_id: entity_id,
+                    metadata,
+                    frame: 0,
+                };
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    sends.push((player, OutPacket::SetEntityData(packet.clone())));
+                }
+                for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
+                    let is_self = world
+                        .get_component::<MinecraftEntityId>(player)
+                        .map(|id| id.0 == entity_id)
+                        .unwrap_or(false);
+                    if !is_self {
+                        sends.push((*player, OutPacket::SetEntityData(packet.clone())));
+                    }
+                }
+            }
+            NetworkIntent::SyncUsingItem(sc_game::net::SyncUsingItem { entity_id }) => {
+                // 只翻 USING_ITEM 一位，但掩码必须整张重写，故与游泳通道共用构建器。
+                let Some(world_id) = runtime_world(&runtime_routes, entity_id) else {
+                    continue;
+                };
+                let is_swimming = runtime_entity(&runtime_routes, entity_id)
+                    .and_then(|player| world.get_component::<sc_game::movement::Swimming>(&player))
+                    .is_some_and(|swimming| swimming.is_swimming());
+                let mut metadata: Vec<EntityMetadataEntry> = Vec::new();
+                write_player_state_flags(&mut metadata, &world, &runtime_routes, entity_id, is_swimming);
                 let packet = SetEntityData {
                     entity_runtime_id: entity_id,
                     metadata,
@@ -1239,6 +1357,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             OutPacket::MoveEntityAbsolute(p) => connection.send_packet(p, true).await,
             OutPacket::SetEntityMotion(p) => connection.send_packet(p, true).await,
             OutPacket::RemoveEntity(p) => connection.send_packet(p, true).await,
+            OutPacket::AddEntity(p) => connection.send_packet(p, true).await,
             OutPacket::AddItemEntity(p) => connection.send_packet(p, true).await,
             OutPacket::TakeItemEntity(p) => connection.send_packet(p, true).await,
             OutPacket::EntityEvent(p) => connection.send_packet(p, true).await,
@@ -1246,6 +1365,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             OutPacket::UpdateAttributes(p) => connection.send_packet(p, true).await,
             OutPacket::LevelEvent(p) => connection.send_packet(p, true).await,
             OutPacket::LevelSoundEvent(p) => connection.send_packet(p, true).await,
+            OutPacket::NamedSound(p) => connection.send_packet(p, true).await,
             OutPacket::UpdateBlock(p, Some(ticket)) => connection
                 .send_packet_with_checked_outcome(p, true, |plain, permit, trace| {
                     let mut data = ticket.view.write();
@@ -1316,6 +1436,10 @@ fn build_runtime_routes(
         if let Some(runtime_id) = runtime_route_id(intent) {
             requested.insert(runtime_id);
         }
+        // 定向事实的收件人也要走同一份快照：介绍/撤销是按玩家 runtime id 寻址的。
+        // Addressed facts resolve their recipients through the same snapshot: intros
+        // and outros are addressed by viewer runtime id.
+        requested.extend(intent_viewer_ids(intent));
     }
     if requested.is_empty() {
         return HashMap::new();
@@ -1346,29 +1470,125 @@ fn build_runtime_routes(
     routes
 }
 
+/// 本条 intent 需要解析的玩家 runtime id（介绍/撤销事实的收件人列表）。
+///
+/// The player runtime ids this intent must resolve (recipients of an intro/outro fact).
+///
+/// - `intent`: 待翻译的 intent
+fn intent_viewer_ids(intent: &NetworkIntent) -> Vec<u64> {
+    match intent {
+        NetworkIntent::SpawnLivingEntity(sc_game::net::SpawnLivingEntity { viewers, .. })
+        | NetworkIntent::HideEntityFromViewers(sc_game::net::HideEntityFromViewers {
+            viewers, ..
+        }) => viewers.iter().copied().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 定向收件人 → 玩家实体（解析不到的 id 直接丢弃，不猜测）。
+///
+/// Maps addressed recipients to player entities; unresolvable ids are dropped, never
+/// guessed.
+///
+/// - `routes`: 本批 runtime id 路由快照
+/// - `viewers`: intent 里携带的收件人 runtime id
+fn resolved_viewers(routes: &HashMap<u64, RuntimeEntityRoute>, viewers: &[u64]) -> Vec<EntityId> {
+    viewers
+        .iter()
+        .filter_map(|runtime_id| routes.get(runtime_id).map(|route| route.entity))
+        .collect()
+}
+
+/// 该实体是否已纳入可见集管理，若是则返回它的可见者集合。
+///
+/// Whether an entity is viewer-managed, and its viewer set when it is.
+///
+/// `None` 表示未纳管（掉落物、方块实体、玩家、旧行为路径）：调用方必须保持
+/// “同世界广播”的既有行为，绝不能因为查不到集合就不发——那会让实体凭空消失。
+/// `None` means "not managed" (drops, block entities, players, legacy paths): callers
+/// must keep the same-world broadcast, since dropping facts would make entities vanish.
+fn viewers_of_entity(
+    world: &World,
+    routes: &HashMap<u64, RuntimeEntityRoute>,
+    runtime_id: u64,
+) -> Option<HashSet<EntityId>> {
+    let route = routes.get(&runtime_id)?;
+    world
+        .get_component::<sc_entity::viewer::SpawnedFor>(&route.entity)
+        .map(|set| set.players.clone())
+}
+
+/// 该玩家当前是否看得见这个实体（未纳管的实体一律视为看得见）。
+///
+/// Whether a player currently sees this entity (unmanaged entities always count as
+/// visible, so nothing regresses for drops, block entities or players).
+///
+/// - `world`: 根 World
+/// - `routes`: 本批路由快照
+/// - `runtime_id`: 实体 runtime id
+/// - `player`: 候选收件人
+fn sees_entity(
+    world: &World,
+    routes: &HashMap<u64, RuntimeEntityRoute>,
+    runtime_id: u64,
+    player: &EntityId,
+) -> bool {
+    match viewers_of_entity(world, routes, runtime_id) {
+        Some(viewers) => viewers.contains(player),
+        None => true,
+    }
+}
+
 fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
     match intent {
+        // 生物实体类事实的主体字段叫 runtime_id（与掉落物同形），不是 entity_id。
+        // Living-entity facts name their subject `runtime_id` (like item actors), not
+        // `entity_id`.
+        NetworkIntent::SpawnLivingEntity(sc_game::net::SpawnLivingEntity { runtime_id, .. })
+        | NetworkIntent::HideEntityFromViewers(sc_game::net::HideEntityFromViewers {
+            runtime_id,
+            ..
+        }) => Some(*runtime_id),
         NetworkIntent::MovePlayer(sc_game::net::MovePlayer { entity_id, .. })
-        | NetworkIntent::MoveEntityAbsolute(sc_game::net::MoveEntityAbsolute { entity_id, .. })
+        | NetworkIntent::MoveEntityAbsolute(sc_game::net::MoveEntityAbsolute {
+            entity_id, ..
+        })
         | NetworkIntent::SetEntityMotion(sc_game::net::SetEntityMotion { entity_id, .. })
         | NetworkIntent::RemoveEntity(sc_game::net::RemoveEntity { entity_id })
-        | NetworkIntent::UpdateInventorySlot(sc_game::net::UpdateInventorySlot { entity_id, .. })
+        | NetworkIntent::UpdateInventorySlot(sc_game::net::UpdateInventorySlot {
+            entity_id, ..
+        })
         | NetworkIntent::ResyncInventory(sc_game::net::ResyncInventory { entity_id })
         | NetworkIntent::CraftResponse(sc_game::net::CraftResponse { entity_id, .. })
-        | NetworkIntent::CorrectBlockPrediction(sc_game::net::CorrectBlockPrediction { entity_id, .. })
-        | NetworkIntent::OpenCraftingStation(sc_game::net::OpenCraftingStation { entity_id, .. })
+        | NetworkIntent::CorrectBlockPrediction(sc_game::net::CorrectBlockPrediction {
+            entity_id,
+            ..
+        })
+        | NetworkIntent::OpenCraftingStation(sc_game::net::OpenCraftingStation {
+            entity_id, ..
+        })
         | NetworkIntent::OpenPlayerInventory(sc_game::net::OpenPlayerInventory { entity_id })
         | NetworkIntent::SyncHealth(sc_game::net::SyncHealth { entity_id })
         | NetworkIntent::SyncHunger(sc_game::net::SyncHunger { entity_id })
         | NetworkIntent::RespawnPlayer(sc_game::net::RespawnPlayer { entity_id, .. })
         | NetworkIntent::HurtEntity(sc_game::net::HurtEntity { entity_id, .. })
-        | NetworkIntent::OpenContainerWindow(sc_game::net::OpenContainerWindow { entity_id, .. })
+        | NetworkIntent::OpenContainerWindow(sc_game::net::OpenContainerWindow {
+            entity_id, ..
+        })
         | NetworkIntent::SyncChestWindow(sc_game::net::SyncChestWindow { entity_id, .. })
         | NetworkIntent::SyncFurnaceWindow(sc_game::net::SyncFurnaceWindow { entity_id, .. })
-        | NetworkIntent::SyncFurnaceProgress(sc_game::net::SyncFurnaceProgress { entity_id, .. })
-        | NetworkIntent::SyncPlayerSwimming(sc_game::net::SyncPlayerSwimming { entity_id, .. })
+        | NetworkIntent::SyncFurnaceProgress(sc_game::net::SyncFurnaceProgress {
+            entity_id, ..
+        })
+        | NetworkIntent::SyncPlayerSwimming(sc_game::net::SyncPlayerSwimming {
+            entity_id, ..
+        })
+        | NetworkIntent::SyncUsingItem(sc_game::net::SyncUsingItem { entity_id })
         | NetworkIntent::SyncAirSupply(sc_game::net::SyncAirSupply { entity_id, .. })
-        | NetworkIntent::ClosePlayerInventory(sc_game::net::ClosePlayerInventory { entity_id, .. }) => Some(*entity_id),
+        | NetworkIntent::ClosePlayerInventory(sc_game::net::ClosePlayerInventory {
+            entity_id,
+            ..
+        }) => Some(*entity_id),
         _ => None,
     }
 }
@@ -1508,6 +1728,50 @@ const ITEM_ACTOR_BASE_OFFSET: f32 = 0.125;
 /// 0.25/0.25 size, Health 5, GRAVITY flag).
 ///
 /// Empty metadata leaves the client entity state incomplete (no pickup animation/sound).
+/// 生物实体的 `AddEntity` 元数据（尺寸与血量来自 intent，从不读组件或协议常量）。
+///
+/// `AddEntity` metadata for a living entity (size and health come from the intent;
+/// nothing is read from components or hardcoded protocol layouts).
+///
+/// `LEAD_HOLDER_EID = -1` 与 `AIR/MAX_AIR = 300` 与 `item_actor_metadata`、玩家
+/// `SetEntityData` 保持同一套键，避免同类 actor 在客户端出现两种“缺省姿态”。
+///
+/// - `health`: 显示血量（`HEALTH`）
+/// - `scale`: 模型缩放（`SCALE`）
+/// - `has_gravity`: 是否受重力（`GRAVITY` 标志）
+/// - `width` / `height`: 碰撞盒（`BOUNDING_BOX_WIDTH/HEIGHT`）
+/// - `name_tag`: 显示名（`NAMETAG`；`None` 发空串）
+/// - `name_tag_always_visible`: 是否常驻显示（`ALWAYS_SHOW_NAMETAG`）
+#[allow(clippy::too_many_arguments)]
+fn mob_actor_metadata(
+    health: i32,
+    scale: f32,
+    has_gravity: bool,
+    width: f32,
+    height: f32,
+    name_tag: Option<&str>,
+    name_tag_always_visible: bool,
+) -> Vec<EntityMetadataEntry> {
+    use crate::protocol::server::entity_metadata::{
+        EntityFlags as F, EntityKeys as K, EntityMetadataExt as _,
+    };
+    let mut metadata: Vec<EntityMetadataEntry> = Vec::new();
+    metadata.set_flag(F::CAN_SHOW_NAMETAG, true);
+    metadata.set_flag(F::HAS_COLLISION, true);
+    metadata.set_flag(F::GRAVITY, has_gravity);
+    metadata.set_flag(F::BREATHING, true);
+    metadata.set_flag(F::ALWAYS_SHOW_NAMETAG, name_tag_always_visible);
+    metadata.set_int(K::HEALTH, health);
+    metadata.set_string(K::NAMETAG, name_tag.unwrap_or_default().to_string());
+    metadata.set_short(K::AIR, 300);
+    metadata.set_short(K::MAX_AIR, 300);
+    metadata.set_long(K::LEAD_HOLDER_EID, -1);
+    metadata.set_float(K::SCALE, scale);
+    metadata.set_float(K::BOUNDING_BOX_WIDTH, width);
+    metadata.set_float(K::BOUNDING_BOX_HEIGHT, height);
+    metadata
+}
+
 fn item_actor_metadata() -> Vec<EntityMetadataEntry> {
     use crate::protocol::server::entity_metadata::{
         EntityFlags as F, EntityKeys as K, EntityMetadataExt as _,
@@ -1525,6 +1789,47 @@ fn item_actor_metadata() -> Vec<EntityMetadataEntry> {
     metadata
 }
 
+/// 该提示是否应当走具名音效通道（0x56）而不是世界音效事件（0x7b）。
+///
+/// Whether a cue belongs to the named-sound channel (0x56) rather than the
+/// level-sound-event channel (0x7b).
+fn sound_is_named(cue: SoundCue) -> bool {
+    matches!(cue, SoundCue::Burp)
+}
+
+/// 写玩家"状态类" actor flags。key 0 是整张 64 位掩码：任何一次 `SetEntityData`
+/// 都会整体覆盖客户端的 flag，所以每条 flags 通道都必须把默认位与所有状态位一次写全
+/// （漏写 GRAVITY 会让玩家漂浮，漏写 USING_ITEM 会打断咀嚼循环）。
+///
+/// Write the player's state actor flags. Key 0 is the whole 64-bit mask, so every
+/// `SetEntityData` replaces the client's flags wholesale: each flag channel must write
+/// the defaults plus every state bit in one go (dropping GRAVITY makes players float,
+/// dropping USING_ITEM cuts the chewing loop off).
+fn write_player_state_flags(
+    metadata: &mut Vec<EntityMetadataEntry>,
+    world: &World,
+    runtime_routes: &HashMap<u64, RuntimeEntityRoute>,
+    entity_id: u64,
+    is_swimming: bool,
+) {
+    metadata.set_flag(EntityFlags::CAN_SHOW_NAMETAG, true);
+    metadata.set_flag(EntityFlags::CAN_CLIMB, true);
+    metadata.set_flag(EntityFlags::HAS_COLLISION, true);
+    metadata.set_flag(EntityFlags::GRAVITY, true);
+    let is_breathing = runtime_entity(runtime_routes, entity_id)
+        .and_then(|player| world.get_component::<sc_game::oxygen::OxygenClock>(&player))
+        .map(|clock| clock.inner.read().is_breathing)
+        .unwrap_or(!is_swimming);
+    metadata.set_flag(EntityFlags::BREATHING, is_breathing);
+    metadata.set_flag(EntityFlags::SWIMMING, is_swimming);
+    metadata.set_flag(
+        EntityFlags::USING_ITEM,
+        runtime_entity(runtime_routes, entity_id)
+            .is_some_and(|player| world.get_component::<sc_game::item::UsingItemState>(&player).is_some()),
+    );
+    metadata.set_float(EntityKeys::BOUNDING_BOX_HEIGHT, if is_swimming { 0.6 } else { 1.8 });
+}
+
 fn sound_name(cue: SoundCue) -> &'static str {
     match cue {
         SoundCue::BlockBreak => "break",
@@ -1533,6 +1838,7 @@ fn sound_name(cue: SoundCue) -> &'static str {
         SoundCue::ChestOpen => "random.chestopen",
         SoundCue::ChestClose => "random.chestclosed",
         SoundCue::ItemBreak => "random.break",
+        SoundCue::Burp => "random.burp",
     }
 }
 
@@ -1631,8 +1937,12 @@ mod tests {
                     .is_some_and(|id| id.0 == 42)
             })
             .expect("first matching entity from ECS query");
-        let routes =
-            build_runtime_routes(&world, &[NetworkIntent::ResyncInventory(sc_game::net::ResyncInventory { entity_id: 42 })]);
+        let routes = build_runtime_routes(
+            &world,
+            &[NetworkIntent::ResyncInventory(
+                sc_game::net::ResyncInventory { entity_id: 42 },
+            )],
+        );
 
         let route = routes.get(&42).expect("runtime id route");
         assert_eq!(route.entity, expected_first);
@@ -1746,12 +2056,24 @@ mod tests {
         assert!(tracker.track(3, ContainerSetData::FURNACE_LIT_DURATION, 1600));
 
         // Next tick: only lit_time decrements from 1600 to 1599; cook (0) and duration (1600) do not change
-        assert!(!tracker.track(3, ContainerSetData::FURNACE_TICK_COUNT, 0), "cook 0 unchanged");
-        assert!(tracker.track(3, ContainerSetData::FURNACE_LIT_TIME, 1599), "lit 1599 changed");
-        assert!(!tracker.track(3, ContainerSetData::FURNACE_LIT_DURATION, 1600), "duration 1600 unchanged");
+        assert!(
+            !tracker.track(3, ContainerSetData::FURNACE_TICK_COUNT, 0),
+            "cook 0 unchanged"
+        );
+        assert!(
+            tracker.track(3, ContainerSetData::FURNACE_LIT_TIME, 1599),
+            "lit 1599 changed"
+        );
+        assert!(
+            !tracker.track(3, ContainerSetData::FURNACE_LIT_DURATION, 1600),
+            "duration 1600 unchanged"
+        );
 
         // Window close / reopen resets tracking for window 3
         tracker.clear_window(3);
-        assert!(tracker.track(3, ContainerSetData::FURNACE_LIT_DURATION, 1600), "after clear, duration sends again");
+        assert!(
+            tracker.track(3, ContainerSetData::FURNACE_LIT_DURATION, 1600),
+            "after clear, duration sends again"
+        );
     }
 }

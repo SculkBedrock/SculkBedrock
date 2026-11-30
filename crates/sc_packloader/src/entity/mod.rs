@@ -5,11 +5,13 @@
 
 pub mod behavior_component;
 pub mod builtin_event;
+pub mod classification;
 pub mod component;
 pub mod property;
 
 use crate::components_export;
 use crate::entity::behavior_component::*;
+use crate::entity::classification::MobTags;
 use crate::entity::component::*;
 use sc_ecs::component::Component;
 use sc_ecs::entity::EntityId;
@@ -92,7 +94,48 @@ pub struct MinecraftEntitySpawner {
     ///
     /// Component groups: named reusable component sets.
     pub component_groups: Option<Map<String, Value>>,
+    /// 生物/敌对/无生命分类（加载期由 `type_family` 算出，运行期只读）。
+    ///
+    /// Mob/hostile/inanimate classification (computed at load from `type_family`,
+    /// read-only at runtime).
+    #[serde(skip)]
+    pub mob_tags: MobTags,
 }
+
+/// 生物标记：该实体是生物（`mob ∪ animal ∪ fish` 家族，或 `monster` 蕴含），
+/// 由版本包 tag 在加载期算出，服务端从不按名字或血量推断。
+///
+/// Mob marker: a creature by the pack's own family tags; never inferred from the
+/// identifier or from health.
+///
+/// 语义：参与可见集、挂权威生命值、死亡后走移除路径（`docs/entity_visibility_and_health_design_2026-10-25.md` §3.3）。
+/// Semantics: joins the viewer sets, receives authoritative health, and takes the
+/// removal path on death.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinecraftMob;
+
+/// 敌对生物标记：`type_family` 含 `monster`。
+///
+/// Hostile marker: the pack declares the `monster` family.
+///
+/// **必须与 [`MinecraftMob`] 一起使用**：`mob && monster` 才是“敌对生物”，
+/// 单看任一都不完整（数据里 `monster` 会蕴含 `MinecraftMob`，见 [`MobTags::resolve`]）。
+/// **Always use it together with [`MinecraftMob`]**: only `mob && monster` means a
+/// hostile creature.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinecraftMonster;
+
+/// 否决标记：版本包同时声明了 `mob` 与 `inanimate`（本包为盔甲架与三脚架）。
+///
+/// Veto marker: the pack claims both `mob` and `inanimate`.
+///
+/// 挂本标记的实体**不会**挂 [`MinecraftMob`]：无生命实体不能因为写了 `mob` 就
+/// 参与生命值/坠落死亡/可见集。它把“包数据自相矛盾”变成可观察状态
+/// （加载期 `warn` + 运行时诊断），而不是靠注释解释。
+/// Such an entity never receives [`MinecraftMob`]: an inanimate object must not gain
+/// health, fall damage or viewer management just because the pack also wrote `mob`.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MinecraftMobInanimate;
 
 impl MinecraftEntitySpawner {
     /// 在世界中生成实体，并挂载其组件。
@@ -111,6 +154,7 @@ impl MinecraftEntitySpawner {
         if let Some(components) = self.components.clone() {
             components.insert(world, &entity);
         }
+        self.attach_classification(world, &entity);
         entity
     }
 
@@ -131,6 +175,40 @@ impl MinecraftEntitySpawner {
         if let Some(components) = self.components.clone() {
             components.insert(world, entity);
         }
+        self.attach_classification(world, entity);
+    }
+
+    /// 按加载期分类挂上生物/敌对/否决标记（三个标记互斥关系已由 [`MobTags::resolve`] 保证）。
+    ///
+    /// Attaches the mob/hostile/veto markers from the load-time classification
+    /// (mutual exclusion is guaranteed by [`MobTags::resolve`]).
+    ///
+    /// - `world`: 目标世界
+    /// - `entity`: 目标实体 id
+    fn attach_classification(&self, world: &World, entity: &EntityId) {
+        if self.mob_tags.is_mob {
+            world.add_component(entity, MinecraftMob);
+        }
+        if self.mob_tags.is_monster {
+            world.add_component(entity, MinecraftMonster);
+        }
+        if self.mob_tags.is_mob_inanimate {
+            world.add_component(entity, MinecraftMobInanimate);
+        }
+    }
+
+    /// 该实体是否生物（分类结果）。
+    ///
+    /// Whether the entity is a creature.
+    pub fn is_mob(&self) -> bool {
+        self.mob_tags.is_mob
+    }
+
+    /// 该实体是否敌对生物。
+    ///
+    /// Whether the entity is a hostile creature.
+    pub fn is_monster(&self) -> bool {
+        self.mob_tags.is_monster
     }
 }
 
@@ -191,6 +269,7 @@ components_export![
     CanJoinRaid = "minecraft:can_join_raid",
     CanPowerJump = "minecraft:can_power_jump",
     CelebrateHunt = "minecraft:celebrate_hunt",
+    CollisionBox = "minecraft:collision_box",
     Color = "minecraft:color",
     Color2 = "minecraft:color2",
     CombatRegeneration = "minecraft:combat_regeneration",

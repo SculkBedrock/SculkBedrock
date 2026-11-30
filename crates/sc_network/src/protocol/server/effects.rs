@@ -72,6 +72,83 @@ impl Reader<LevelEvent> for LevelEvent {
     }
 }
 
+/// PlaySound（0x56）：按**音效名**播放声音。
+///
+/// PlaySound (0x56): play a sound by its registry name.
+///
+/// 与 0x7b 的分工：0x7b 是"世界音效事件"（带实体类型、全局标记与可选发射点，
+/// 客户端按 sound event 解析）；0x56 直接按 `sounds.json` 里的名字定位音源。
+/// 玩家进食/打嗝这类具名音效走 0x56（与参考实现 PNX 的 `Level.addSound` 同一
+/// 通道）；方块破坏/放置等表现事件走 0x7b。
+///
+/// Split with 0x7b: that one is a "level sound event" (actor type, global flag,
+/// optional fire position, resolved as a sound event); 0x56 addresses the sound by
+/// its `sounds.json` name. Named player sounds such as eating and burping use 0x56
+/// (the same channel the reference implementation uses via `Level.addSound`), while
+/// block break/place presentation events stay on 0x7b.
+#[derive(Clone, Debug, MinecraftPacket)]
+pub struct PlaySound {
+    /// 音效名（如 `random.eat`）。
+    ///
+    /// Sound name (e.g. `random.eat`).
+    pub name: String,
+    /// 音源世界坐标。协议以"1/8 方块"定点书写（官方序列化器为 `mul(8).toInt()`），
+    /// 换算留给写入方，所以这里保持浮点世界坐标。
+    ///
+    /// Sound position in world units. The protocol writes it as eighth-block fixed
+    /// point (the official serializer does `mul(8).toInt()`), so the conversion
+    /// belongs to the writer and this stays a world-space float.
+    pub x: f32,
+    /// 音源 Y 坐标。
+    pub y: f32,
+    /// 音源 Z 坐标。
+    pub z: f32,
+    /// 音量。
+    pub volume: f32,
+    /// 音调。
+    pub pitch: f32,
+}
+
+impl Writer for PlaySound {
+    /// 写入 PlaySound 包体（v2168 序列化器布局）。
+    ///
+    /// Writes the PlaySound body (v2168 serializer layout).
+    ///
+    /// - `buf`: 输出字节写入器
+    ///
+    /// # Errors
+    /// 写入失败时返回 IO 错误。
+    fn write(&self, buf: &mut ByteWriter) -> Result<(), Error> {
+        buf.write_string(&self.name)?;
+        // Eighth-block fixed point, truncated toward zero (Java's (int) cast): the
+        // client divides back by 8, so writing raw block coords parks the sound
+        // eight times closer to the origin - audible nowhere.
+        buf.write_var_i32((self.x * 8.0) as i32)?;
+        buf.write_var_i32((self.y * 8.0) as i32)?;
+        buf.write_var_i32((self.z * 8.0) as i32)?;
+        buf.write_f32_le(self.volume)?;
+        buf.write_f32_le(self.pitch)?;
+        // loopCount, then the absent optional server sound handle.
+        buf.write_var_i32(0)?;
+        buf.write_bool(false)
+    }
+}
+
+impl Reader<PlaySound> for PlaySound {
+    /// 不支持解码：该包仅由服务端下发。
+    ///
+    /// Decoding is unsupported: this packet is server-issued only.
+    ///
+    /// # Errors
+    /// 始终返回 [`std::io::ErrorKind::Unsupported`] 错误。
+    fn read(_buf: &mut ByteReader) -> Result<Self, Error> {
+        Err(Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PlaySound decode is unsupported",
+        ))
+    }
+}
+
 /// LevelSoundEventPacket (0x7b)：世界音效事件。
 ///
 /// LevelSoundEventPacket (0x7b): world sound event.
@@ -213,7 +290,7 @@ mod tests {
         assert_eq!(bytes[bytes.len() - 1], 0);
     }
 
-    #[test]
+        #[test]
     fn level_sound_event_packet_id_is_0x7b() {
         use crate::protocol::MinecraftPackets;
 
@@ -233,6 +310,55 @@ mod tests {
             .write_to_bytes()
             .unwrap();
         // BinaryIo enum discriminants are u16 BE; string sound packets use 0x7b.
-        assert_eq!(&bytes.as_slice()[..2], &[0x00, 0x7b]);
+        assert_eq!(&bytes.as_slice()[..2], &0x7bu16.to_be_bytes());
+    }
+
+    #[test]
+    fn play_sound_packet_id_is_0x56() {
+        use crate::protocol::MinecraftPackets;
+
+        let bytes = MinecraftPackets::PlaySound(PlaySound {
+            name: "random.burp".to_owned(),
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            volume: 1.0,
+            pitch: 1.0,
+        })
+        .write_to_bytes()
+        .unwrap();
+        // The named-sound channel is 0x56; 0x7b stays the level sound event.
+        assert_eq!(&bytes.as_slice()[..2], &0x56u16.to_be_bytes());
+    }
+
+    /// 金标：与官方 Cloudburst v2168 序列化 `random.eat @ (8,70,-3)` 的输出逐字节相同。
+    ///
+    /// Golden vector: byte-identical to what the official Cloudburst v2168 codec
+    /// serializes for `random.eat` at (8, 70, -3).
+    #[test]
+    fn play_sound_matches_the_official_codec_bytes() {
+        let packet = PlaySound {
+            name: "random.eat".to_owned(),
+            x: 8.0,
+            y: 70.0,
+            z: -3.0,
+            volume: 1.0,
+            pitch: 1.0,
+        };
+        let mut writer = ByteWriter::new();
+        packet.write(&mut writer).unwrap();
+        assert_eq!(
+            writer.as_slice(),
+            &[
+                0x0A, b'r', b'a', b'n', b'd', b'o', b'm', b'.', b'e', b'a', b't', // name
+                0x80, 0x01, // x * 8 = 64 -> zigzag varint
+                0xE0, 0x08, // y * 8 = 560 -> zigzag varint
+                0x2F, // z * 8 = -24 -> zigzag varint
+                0x00, 0x00, 0x80, 0x3F, // volume 1.0f
+                0x00, 0x00, 0x80, 0x3F, // pitch 1.0f
+                0x00, // loopCount
+                0x00, // server sound handle absent
+            ]
+        );
     }
 }

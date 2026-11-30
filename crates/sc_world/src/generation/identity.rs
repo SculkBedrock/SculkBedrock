@@ -67,6 +67,38 @@ pub enum FeatureType {
     ///
     /// Swamp hut structure.
     SwampHut,
+    /// 村庄（Jigsaw 群组）。
+    ///
+    /// Village (Jigsaw structure set).
+    Village,
+    /// 要塞（同心环 + 拼块）。
+    ///
+    /// Stronghold (concentric rings + pieces).
+    Stronghold,
+    /// 海底神殿。
+    ///
+    /// Ocean monument.
+    Monument,
+    /// 林地府邸。
+    ///
+    /// Woodland mansion.
+    Mansion,
+    /// 远古城市。
+    ///
+    /// Ancient city.
+    AncientCity,
+    /// 试炼密室。
+    ///
+    /// Trial chambers.
+    TrialChambers,
+    /// 其余区域性原版结构（金字塔/神庙/雪屋/废墟传送门/沉船/海底废墟/藏宝图/矿井/古迹/下界要塞/猪灵堡垒/下界化石/末地城）。
+    ///
+    /// Remaining regional vanilla structures.
+    RegionalStructure,
+    /// 地下与世界特征（湖泊、岩浆泉/水泉、晶洞、钟乳石、玄武岩柱、刷怪笼地牢）。
+    ///
+    /// Underground and world features (lakes, springs, geodes, dripstone, basalt columns, dungeons).
+    UndergroundFeature,
 }
 
 impl FeatureType {
@@ -81,6 +113,14 @@ impl FeatureType {
             Self::GroundDecoration => 3,
             Self::DesertWell => 4,
             Self::SwampHut => 5,
+            Self::Village => 6,
+            Self::Stronghold => 7,
+            Self::Monument => 8,
+            Self::Mansion => 9,
+            Self::AncientCity => 10,
+            Self::TrialChambers => 11,
+            Self::RegionalStructure => 12,
+            Self::UndergroundFeature => 13,
         }
     }
 }
@@ -230,6 +270,20 @@ impl FragmentId {
         out[16..20].copy_from_slice(&self.part_index.to_le_bytes());
         out[20..24].copy_from_slice(&self.feature.candidate_ordinal.to_le_bytes());
         out
+    }
+
+    /// 最终区块装配时的确定性应用全序键：按「生成层 → 候选序号（编码 step 与特征序）→
+    /// 特征类型 → 起源坐标 → 分片序号」排序，确保后置阶段/步骤严格覆盖前置步骤，
+    /// 不被哈希顺序打乱（例如铜矿覆盖安山岩、树木不被早期阶段反覆盖）。
+    pub fn apply_order_key(&self) -> (GenerationStage, u32, u16, i32, i32, u32) {
+        (
+            self.feature.stage,
+            self.feature.candidate_ordinal,
+            self.feature.feature_type.discriminator(),
+            self.feature.origin.x,
+            self.feature.origin.z,
+            self.part_index,
+        )
     }
 }
 

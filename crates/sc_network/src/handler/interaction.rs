@@ -9,6 +9,8 @@
 //! - `Respawn`（0x2d）客户端请求 -> 游戏侧 `RespawnRequest`（当前客户端的死亡界面
 //!   按钮：零坐标 + 出生进度 state）
 //! - `InventoryTransaction`（0x1e）USE_ITEM ClickBlock -> [`PlaceBlockRequest`]
+//! - `InventoryTransaction`（0x1e）USE_ITEM ClickAir -> [`StartItemUseRequest`]（手持物品持续使用）
+//! - `InventoryTransaction`（0x1e）RELEASE_ITEM -> [`ReleaseItemUseRequest`]（吃完/提前松手）
 //! - `MobEquipment`（0x1f）快捷栏切换 -> [`HeldSlotChanged`]
 //!
 //! 边界事件位于 sc_game::interaction（游戏域）；本处理器只负责解码；游戏域的
@@ -26,6 +28,10 @@
 //! - `Respawn` (0x2d) client request -> game `RespawnRequest` (death-screen
 //!   button on current clients: zero position + spawn-progress state)
 //! - `InventoryTransaction` (0x1e) USE_ITEM ClickBlock -> [`PlaceBlockRequest`]
+//! - `InventoryTransaction` (0x1e) USE_ITEM ClickAir -> [`StartItemUseRequest`] (sustained
+//!   held-item use)
+//! - `InventoryTransaction` (0x1e) RELEASE_ITEM -> [`ReleaseItemUseRequest`] (finished or
+//!   released early)
 //! - `MobEquipment` (0x1f) hotbar switch -> [`HeldSlotChanged`]
 //!
 //! Boundary events live in sc_game::interaction (game domain); this handler only decodes;
@@ -40,7 +46,10 @@ use sc_utils::schedule::SCEventUpdate;
 
 use crate::protocol::client::container::ContainerClose;
 use crate::protocol::client::interact::{Interact, InteractAction};
-use crate::protocol::client::transaction::{InventoryTransaction, ItemUseAction, TransactionType};
+use crate::protocol::client::transaction::{
+    InventoryTransaction, ItemUseAction, TransactionType,
+};
+use crate::protocol::server::entity::{actor_event, feed_item_id, EntityEvent};
 use crate::protocol::recv::MinecraftPacketReceiver;
 
 pub struct SCInteractionHandlerPlugin;
@@ -51,6 +60,7 @@ impl Plugin for SCInteractionHandlerPlugin {
             SCEventUpdate,
             (
                 handle_inventory_transaction,
+                handle_entity_event,
                 handle_interact,
                 handle_container_close,
                 handle_player_action_respawn,
@@ -326,6 +336,14 @@ fn handle_inventory_transaction(
         );
         if packet.transaction_type == TransactionType::ITEM_USE {
             match packet.action_type {
+                // 右键空气：手持物品的持续使用（首版=食物）由此开始。
+                ItemUseAction::CLICK_AIR => {
+                    world.send_event(sc_game::item::StartItemUseRequest {
+                        entity: event.entity,
+                        slot: packet.slot.max(0) as u8,
+                        item_runtime_id: packet.item.runtime_id,
+                    });
+                }
                 ItemUseAction::CLICK_BLOCK => {
                     world.send_event(sc_game::interaction::PlaceBlockRequest {
                         entity: event.entity,
@@ -344,6 +362,57 @@ fn handle_inventory_transaction(
                 _ => {}
             }
         }
+        // 使用结束。客户端只发"停止使用"，不区分吃完/提前松手（PNX 同样只把它
+        // 当作停止信号）：判定权交给游戏层按服务端计时裁决，这里只透传动作类型。
+        if packet.transaction_type == TransactionType::ITEM_RELEASE {
+            log::debug!("[interaction] ITEM_RELEASE: releaseAction={}", packet.release_action_type);
+            world.send_event(sc_game::item::ReleaseItemUseRequest {
+                entity: event.entity,
+                slot: packet.slot.max(0) as u8,
+                item_runtime_id: packet.item.runtime_id,
+            });
+        }
+    }
+}
+
+/// `EntityEvent`（0x1b）FEED -> [`sc_game::item::ItemBiteEvent`]。
+///
+/// `EntityEvent` (0x1b) FEED -> [`sc_game::item::ItemBiteEvent`].
+///
+/// FEED 是客户端吃完一口的权威信号（`data = (物品数值 id << 16)`）。只接受
+/// **目标即本人**的自喂事件：把 FEED 打进别人身上不该让自己长饱食度。
+///
+/// FEED is the client's authoritative "one bite swallowed" signal
+/// (`data = (numeric item id << 16)`). Only self-feeding is accepted: a FEED aimed
+/// at another entity must not restore the sender's hunger.
+fn handle_entity_event(
+    world: World,
+    mut reader: EventReader<MinecraftPacketReceiver<EntityEvent>>,
+) {
+    for event in reader.read() {
+        let packet = &event.packet;
+        if packet.event_type != actor_event::FEED {
+            continue;
+        }
+        let runtime_id = world
+            .get_component::<sc_entity::MinecraftEntityId>(&event.entity)
+            .map(|id| id.0);
+        if runtime_id != Some(packet.entity_runtime_id) {
+            log::debug!(
+                "[interaction] FEED 目标与本玩家不符: target={} self={runtime_id:?}",
+                packet.entity_runtime_id
+            );
+            continue;
+        }
+        let item_runtime_id = feed_item_id(packet.data);
+        if item_runtime_id == 0 {
+            log::debug!("[interaction] FEED 缺少物品 id: data={}", packet.data);
+            continue;
+        }
+        world.send_event(sc_game::item::ItemBiteEvent {
+            entity: event.entity,
+            item_runtime_id,
+        });
     }
 }
 

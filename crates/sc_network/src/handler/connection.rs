@@ -87,6 +87,14 @@ fn drop_connection(
             entity_manager.remove_entity(mc_entity_id.0);
         }
 
+        // 1.5 Drop the player from every entity's viewer set BEFORE despawning:
+        //     `ViewersOf` is the only index into those sets, so it must still exist.
+        //     Leaving stale entries would make the game domain keep broadcasting
+        //     entity state to a connection that is gone.
+        //     在 despawn 之前把该玩家从所有实体的可见集里摘掉：`ViewersOf` 是唯一入口，
+        //     组件一消失就再也找不回这些引用；不清理会把已断开的玩家一直留在广播目标里。
+        sc_game::entity::forget_player_visibility(&world, &event.entity);
+
         // 2. Remove from Server's online client list (future-proofing: even
         //    though push_client is not yet called, when it is added this
         //    cleanup will prevent the HashMap from growing unbounded).

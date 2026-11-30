@@ -289,6 +289,19 @@ pub struct ChunkViewData {
 }
 
 impl ChunkViewData {
+    /// 判断相对偏移 `(dx, dz)` 是否落在圆形视距内（对齐基岩版 `NetworkChunkPublisherUpdate` 圆形裁剪与 PowerNukkitX `PlayerChunkManager`）。
+    ///
+    /// Returns whether relative offset `(dx, dz)` lies within the circular chunk view radius,
+    /// matching Bedrock's circular `NetworkChunkPublisherUpdate` boundary so corner chunks are
+    /// never discarded by the client while marked sent on the server.
+    #[inline]
+    pub fn is_in_chunk_view_radius(dx: i32, dz: i32, radius: i32) -> bool {
+        let r = i64::from(radius.max(0));
+        let x = i64::from(dx);
+        let z = i64::from(dz);
+        x * x + z * z <= r * r
+    }
+
     /// 请求刷新一个区块：已在投递/期望集合中则标记重发，
     /// 仍在期望集合中则按距离重新入队。
     ///
@@ -359,12 +372,20 @@ impl ChunkViewData {
         let mut desired = HashSet::with_capacity(((radius * 2 + 1) as usize).pow(2));
         for x in -radius..=radius {
             for z in -radius..=radius {
+                if !Self::is_in_chunk_view_radius(x, z, radius) {
+                    continue;
+                }
                 desired.insert(ChunkKey::new(
                     self.dimension,
                     ChunkPosition::new(center.x + x, center.z + z),
                 ));
             }
         }
+        // 基岩版客户端收到新的 NetworkChunkPublisherUpdate 会立即卸载圆外区块，
+        // 因此服务端必须同步从 used_chunks / delivery_ledger 移除已出圆区块，防止折返时不重发。
+        self.used_chunks.retain(|key| desired.contains(key));
+        self.delivery_ledger.retain(|key, _| desired.contains(key));
+        self.refresh_required.retain(|key| desired.contains(key));
         self.desired_chunks = desired;
         true
     }
@@ -1127,7 +1148,9 @@ mod tests {
         assert_eq!(data.epoch, epoch);
         assert_eq!(data.view_revision, revision + 1);
         assert_eq!(data.used_chunks.len(), 1);
-        assert_eq!(data.desired_chunks.len(), 25);
+        // 圆形视距 radius=2: dx^2 + dz^2 <= 4 共 13 个区块（不含 4 个角落）
+        assert_eq!(data.desired_chunks.len(), 13);
+        assert!(!data.desired_chunks.contains(&ChunkKey::new(0, ChunkPosition::new(2, 2))));
         assert!(data.desired_chunks.contains(&overlap));
         assert!(data.in_flight.contains_key(&overlap));
         assert!(data.publisher_pending);

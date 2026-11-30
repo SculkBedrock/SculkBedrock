@@ -106,18 +106,90 @@ pub struct EntityPlacer {
     pub use_on: Vec<MinecraftBlockIdent>,
 }
 
+/// 饱和度修饰符：官方命名档位或自定义倍率（`minecraft:food.saturation_modifier`）。
+///
+/// Saturation modifier: an official named tier or a custom ratio.
+///
+/// 官方数据两种写法并存（如 `"low"` 与 `0.3`），因此以 untagged 枚举统一承载；
+/// 倍率语义统一由 [`SaturationModifier::ratio`] 归一。
+///
+/// Both authoring forms occur in official data (`"low"` and `0.3`), so an
+/// untagged enum carries either; [`SaturationModifier::ratio`] normalizes the
+/// multiplier.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum SaturationModifier {
+    /// 命名档位（`poor` / `low` / `normal` / `good` / `max` / `supernatural`）。
+    ///
+    /// Named tier.
+    Name(String),
+    /// 自定义倍率。
+    ///
+    /// Custom ratio.
+    Ratio(f32),
+}
+
+impl Default for SaturationModifier {
+    /// 缺省为 `normal`（0.6），与官方默认一致。
+    ///
+    /// Defaults to `normal` (0.6), matching the official default.
+    fn default() -> Self {
+        Self::Name("normal".to_string())
+    }
+}
+
+impl SaturationModifier {
+    /// 归一化为饱和度倍率。
+    ///
+    /// Normalizes to the saturation multiplier.
+    pub fn ratio(&self) -> f32 {
+        match self {
+            Self::Name(name) => saturation_modifier_value(name),
+            Self::Ratio(ratio) => *ratio,
+        }
+    }
+}
+
+/// 将饱和度修饰符名称映射为数值倍率。
+///
+/// Maps a saturation modifier name to its numeric multiplier.
+///
+/// - `value`: 修饰符名称或已是数值的字符串
+pub fn saturation_modifier_value(value: &str) -> f32 {
+    match value {
+        "poor" => 0.1,
+        "low" => 0.3,
+        "normal" => 0.6,
+        "good" => 0.8,
+        "max" | "supernatural" => 1.2,
+        _ => value.parse::<f32>().unwrap_or(0.6),
+    }
+}
+
 /// 食物：营养值、饱和度修正值及食用后的转换物品。
 ///
 /// Food: nutrition, saturation modifier and the item it converts to when eaten.
+///
+/// 官方数据里 `can_always_eat` 与 `saturation_modifier` 都可能缺省
+/// （如 `apple.json` 只写 `nutrition` + `saturation_modifier`），因此两者
+/// 都必须可缺省，否则整条 `minecraft:food` 解析失败、物品静默失去可食用性。
+///
+/// Official data may omit `can_always_eat` and `saturation_modifier` (e.g.
+/// `apple.json` writes only `nutrition` + `saturation_modifier`), so both must
+/// be optional; otherwise the whole `minecraft:food` component fails to parse
+/// and the item silently loses edibility.
 #[derive(Clone, Component, Deserialize, Debug)]
 #[serde_inline_default]
 pub struct Food {
+    #[serde(default)]
     pub can_always_eat: bool,
     #[serde(default)]
     pub nutrition: i32,
-    pub saturation_modifier: String,
+    #[serde(default)]
+    pub saturation_modifier: SaturationModifier,
     pub using_converts_to: Option<MinecraftItemIdent>,
 }
+
 /// 燃料：作为熔炉燃料时的燃烧时长。
 ///
 /// Fuel: burn duration when used as furnace fuel.
@@ -381,4 +453,29 @@ fn default_mine_incorrect_cost() -> u32 {
 
 fn default_unit_cost() -> u32 {
     1
+}
+
+/// 刷怪蛋目标：SC 自定义组件，BDS 不可用。
+///
+/// Spawn-egg target: SC custom component, not usable in BDS.
+///
+/// 显式声明该刷怪蛋生成哪个实体。**服务端不从物品名推断**（例如
+/// `minecraft:evoker_spawn_egg` 的实体标识符是 `minecraft:evocation_illager`，
+/// 命名约定会猜错），因此每个刷怪蛋都必须声明；未声明的蛋在服务端只是普通物品。
+///
+/// Declares which entity this spawn egg creates. The server **never infers it
+/// from the item name** (e.g. `minecraft:evoker_spawn_egg` targets
+/// `minecraft:evocation_illager`, which the naming convention would get wrong),
+/// so every egg must declare it; an undeclared egg is just a plain item.
+///
+/// ```json
+/// "sc:spawn_egg": { "entity": "minecraft:zombie" }
+/// ```
+#[derive(Clone, Component, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnEgg {
+    /// 目标实体标识符（必须已在版本包实体注册表中）。
+    ///
+    /// Target entity identifier (must exist in the version-pack entity registry).
+    pub entity: String,
 }

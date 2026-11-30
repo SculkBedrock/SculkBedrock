@@ -742,6 +742,40 @@ mod tests {
         }
     }
 
+    /// 进食结束依赖 `ITEM_RELEASE` 的槽位、物品与动作类型三者；锁定其往返。
+    ///
+    /// Meal settlement depends on slot, item and action type of `ITEM_RELEASE`;
+    /// lock the round trip.
+    #[test]
+    fn release_transaction_round_trips_slot_item_and_action() {
+        let mut packet = minimal_use_transaction();
+        packet.transaction_type = TransactionType::ITEM_RELEASE;
+        packet.release_action_type = ItemReleaseAction::CONSUME;
+        packet.slot = 4;
+        packet.item = ItemData {
+            runtime_id: 257,
+            count: 2,
+            damage: 0,
+            has_net_id: true,
+            net_id: 9,
+            block_runtime_id: 0,
+            user_data: None,
+        };
+        packet.head_x = 1.5;
+        packet.head_y = 66.0;
+        packet.head_z = -3.25;
+        let mut writer = ByteWriter::new();
+        packet.write(&mut writer).unwrap();
+        let mut reader = ByteReader::from(writer.as_slice());
+        let decoded = InventoryTransaction::read(&mut reader).unwrap();
+        assert_eq!(decoded.transaction_type, TransactionType::ITEM_RELEASE);
+        assert_eq!(decoded.release_action_type, ItemReleaseAction::CONSUME);
+        assert_eq!(decoded.slot, 4);
+        assert_eq!(decoded.item.runtime_id, 257);
+        assert_eq!(decoded.item.count, 2);
+        assert_eq!(decoded.head_y, 66.0);
+    }
+
     /// 手字节仅在协议 2193 及之后（ITEM_USE）或 2225 及之后（其它变体）出现，
     /// 位于 slot 与 item 之间。旧编码在将 hand 置零后可往返。
     ///
@@ -795,7 +829,7 @@ mod user_data_tests {
         assert!(bytes.len() > 28);
         assert_eq!(&bytes[..2], &0xFFFFu16.to_le_bytes()); // has_nbt
         assert_eq!(bytes[2], 1); // nbt version
-        // Contains "Damage" and "Legendary Pickaxe"
+                                 // Contains "Damage" and "Legendary Pickaxe"
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.contains("Damage"));
         assert!(s.contains("Legendary Pickaxe"));

@@ -166,15 +166,22 @@ pub enum MinecraftPackets {
     MovePlayer(MovePlayer) = 0x13,
     MoveEntityAbsolute(MoveEntityAbsolute) = 0x12,
     SetEntityMotion(SetEntityMotion) = 0x28,
+    /// AddEntity (0x0d)：生成一个非玩家实体（`/summon`、刷怪蛋）。
+    ///
+    /// AddEntity (0x0d): spawns a non-player entity (`/summon`, spawn eggs).
+    AddEntity(AddEntity) = 0x0d,
     RemoveEntity(RemoveEntity) = 0x0e,
     AddItemEntity(AddItemEntity) = 0x0f,
     // 0x10 is a deprecated slot in 2168; TakeItemEntity is 0x11.
     TakeItemEntity(TakeItemEntity) = 0x11,
-    // ActorEvent (0x1b): syncs the stack count after dropped items merge.
+    // EntityEvent (0x1b): server syncs HURT/DEATH/stack size; the client reports
+    // FEED (a swallowed bite) through the same packet.
     EntityEvent(EntityEvent) = 0x1b,
     LevelEvent(LevelEvent) = 0x19,
     // 0x3d is ChangeDimensionPacket in 2168; the string-sound LevelSoundEvent is 0x7b.
     LevelSoundEvent(LevelSoundEvent) = 0x7b,
+    // Named sound (`sounds.json` lookup): eating/burping ride this channel.
+    PlaySound(PlaySound) = 0x56,
     AddPlayer(AddPlayer) = 0x0c,
     RequestNetworkSettings(RequestNetworkSettings) = 0xc1,
     SetLocalPlayerAsInitialized(SetLocalPlayerAsInitialized) = 0x71,

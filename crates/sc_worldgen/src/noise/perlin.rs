@@ -1,526 +1,704 @@
-//! Perlin 噪声与多八度 Perlin 噪声采样器。
-//!
-//! Perlin noise and multi-octave Perlin noise samplers.
+//! PumpkinMC / Mojang 对齐的单八度三维 ImprovedNoise（256 置换表 + quintic 平滑 + 16 经典梯度）。
 
-use super::noise::{Noise, skip_262_seed};
-use super::random::RandomSourceProvider;
+use crate::random::{DynamicRng, LegacyRandom, RngSource};
 
-/// 把 `d` 缠绕进有界范围以保持噪声输入精度：
-/// `d - floor(d / 2^25 + 0.5) * 2^25`。
-///
-/// Wraps `d` into a bounded range to keep noise inputs precise:
-/// `d - floor(d / 2^25 + 0.5) * 2^25`.
-#[inline]
-pub(crate) fn maintain_precision(d: f64) -> f64 {
-    let scaled = d / 3.3554432E7 + 0.5;
-    let l = scaled as i64;
-    let lfloor = if scaled >= l as f64 { l } else { l - 1 };
-    d - lfloor as f64 * 3.3554432E7
-}
+const ROUND_OFF: f64 = 33_554_432.0;
+const HALF_ROUND_OFF: f64 = f64::from_bits(0x416F_FFFF_FFFF_FFFF);
+const SHIFT_UP_EPSILON_F32: f64 = 1.0E-7f32 as f64;
 
-/// 先 max 后 min 的钳制；该顺序决定了 NaN 输入下的取值。
-///
-/// Clamp that applies max before min; this order fixes the value returned for
-/// NaN inputs.
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
-    value.max(min).min(max)
-}
-
-// ---------------------------------------------------------------------------
-// PerlinNoiseSampler
-// ---------------------------------------------------------------------------
-
-/// 16 组平面梯度、每组 4 个分量（第 4 个恒为 0；采样只读前 3 个）。
-///
-/// 16 gradient sets of 4 components (4th always 0; sampling reads first 3).
-const FLAT_SIMPLEX_GRAD: [f64; 64] = [
-    1.0, 1.0, 0.0, 0.0, //
-    -1.0, 1.0, 0.0, 0.0, //
-    1.0, -1.0, 0.0, 0.0, //
-    -1.0, -1.0, 0.0, 0.0, //
-    1.0, 0.0, 1.0, 0.0, //
-    -1.0, 0.0, 1.0, 0.0, //
-    1.0, 0.0, -1.0, 0.0, //
-    -1.0, 0.0, -1.0, 0.0, //
-    0.0, 1.0, 1.0, 0.0, //
-    0.0, -1.0, 1.0, 0.0, //
-    0.0, 1.0, -1.0, 0.0, //
-    0.0, -1.0, -1.0, 0.0, //
-    1.0, 1.0, 0.0, 0.0, //
-    0.0, -1.0, 1.0, 0.0, //
-    -1.0, 1.0, 0.0, 0.0, //
-    0.0, -1.0, -1.0, 0.0, //
+/// 16 个规范整数梯度向量表，索引掩码 `& 0xF` 直接取用。
+const GRADIENTS: [[f64; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
 ];
 
-/// 单个 Perlin 噪声采样器。
-///
-/// A single Perlin noise sampler.
-pub struct PerlinNoiseSampler {
-    /// 基类采样器状态（噪声原点与置换表）。
-    ///
-    /// Base sampler state (noise origin and permutation table).
-    pub noise: Noise,
+const GRADIENTS_F32: [[f32; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
+];
+
+#[inline(always)]
+pub fn wrap_pumpkin(x: f64) -> f64 {
+    if (-HALF_ROUND_OFF..HALF_ROUND_OFF).contains(&x) {
+        x
+    } else {
+        x - (x / ROUND_OFF + 0.5).floor() * ROUND_OFF
+    }
 }
 
-impl PerlinNoiseSampler {
-    /// 用 `rand` 播种噪声原点与置换表。
-    ///
-    /// Seeds the noise origin and permutation table from `rand`.
-    pub fn new<R: RandomSourceProvider>(rand: &mut R) -> Self {
-        Self { noise: Noise::new(rand) }
+#[inline(always)]
+pub fn floor_to_i32(x: f64) -> i32 {
+    x.floor() as i32
+}
+
+#[inline(always)]
+fn smoothstep_f32(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline(always)]
+fn lerp_f32(alpha: f32, a: f32, b: f32) -> f32 {
+    a + alpha * (b - a)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lerp3_f32(
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    c000: f32,
+    c100: f32,
+    c010: f32,
+    c110: f32,
+    c001: f32,
+    c101: f32,
+    c011: f32,
+    c111: f32,
+) -> f32 {
+    let x00 = lerp_f32(tx, c000, c100);
+    let x10 = lerp_f32(tx, c010, c110);
+    let x01 = lerp_f32(tx, c001, c101);
+    let x11 = lerp_f32(tx, c011, c111);
+    let xy0 = lerp_f32(ty, x00, x10);
+    let xy1 = lerp_f32(ty, x01, x11);
+    lerp_f32(tz, xy0, xy1)
+}
+
+#[inline(always)]
+fn grad_dot_f32(hash: i32, x: f32, y: f32, z: f32) -> f32 {
+    let g = &GRADIENTS_F32[(hash & 15) as usize];
+    g[0] * x + g[1] * y + g[2] * z
+}
+
+#[inline(always)]
+fn grad_dot_xz_f32(g: &[f32; 3], x: f32, z: f32) -> f32 {
+    g[0] * x + g[2] * z
+}
+
+/// 缓存 XZ 水平面固定角点，供 Y 循环批量体积采样复用（对齐 PumpkinMC `Corners`）。
+#[derive(Clone, Copy)]
+pub struct CornersF32 {
+    d000_xz: f32,
+    d100_xz: f32,
+    d010_xz: f32,
+    d110_xz: f32,
+    d001_xz: f32,
+    d101_xz: f32,
+    d011_xz: f32,
+    d111_xz: f32,
+    g000_y: f32,
+    g100_y: f32,
+    g010_y: f32,
+    g110_y: f32,
+    g001_y: f32,
+    g101_y: f32,
+    g011_y: f32,
+    g111_y: f32,
+}
+
+impl CornersF32 {
+    const fn zero() -> Self {
+        Self {
+            d000_xz: 0.0,
+            d100_xz: 0.0,
+            d010_xz: 0.0,
+            d110_xz: 0.0,
+            d001_xz: 0.0,
+            d101_xz: 0.0,
+            d011_xz: 0.0,
+            d111_xz: 0.0,
+            g000_y: 0.0,
+            g100_y: 0.0,
+            g010_y: 0.0,
+            g110_y: 0.0,
+            g001_y: 0.0,
+            g101_y: 0.0,
+            g011_y: 0.0,
+            g111_y: 0.0,
+        }
     }
 
-    /// 采样单点。`y_amplification` 非 0 时把 y 相对坐标量化到该标度，
-    /// `min_y` 是量化的下钳位。
-    ///
-    /// Samples one point. A non-zero `y_amplification` quantizes the relative y
-    /// coordinate to that scale, with `min_y` as the lower clamp.
-    pub fn sample(&self, x: f64, y: f64, z: f64, y_amplification: f64, min_y: f64) -> f64 {
-        let offset_x = x + self.noise.origin_x;
-        let offset_y = y + self.noise.origin_y;
-        let offset_z = z + self.noise.origin_z;
-        let floor_x = offset_x.floor();
-        let floor_y = offset_y.floor();
-        let floor_z = offset_z.floor();
-        let local_x = offset_x - floor_x;
-        let local_y = offset_y - floor_y;
-        let local_z = offset_z - floor_z;
-        let mut y_offset = 0.0;
-        if y_amplification != 0.0 {
-            let y_clamp = if min_y >= 0.0 && min_y < local_y {
-                min_y
-            } else {
-                local_y
-            };
-            y_offset = (y_clamp / y_amplification + 1.0E-7).floor() * y_amplification;
-        }
+    #[inline(always)]
+    fn lerp(&self, alpha_x: f32, alpha_y: f32, alpha_z: f32, relative_y: f32) -> f32 {
+        lerp3_f32(
+            alpha_x,
+            alpha_y,
+            alpha_z,
+            self.d000_xz + self.g000_y * relative_y,
+            self.d100_xz + self.g100_y * relative_y,
+            self.d010_xz + self.g010_y * (relative_y - 1.0),
+            self.d110_xz + self.g110_y * (relative_y - 1.0),
+            self.d001_xz + self.g001_y * relative_y,
+            self.d101_xz + self.g101_y * relative_y,
+            self.d011_xz + self.g011_y * (relative_y - 1.0),
+            self.d111_xz + self.g111_y * (relative_y - 1.0),
+        )
+    }
+}
 
-        self.sample_impl(
-            floor_x as i32,
-            floor_y as i32,
-            floor_z as i32,
-            local_x,
-            local_y - y_offset,
-            local_z,
-            local_y,
+#[inline(always)]
+fn smoothstep(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline(always)]
+fn smoothstep_derivative(t: f64) -> f64 {
+    30.0 * t * t * (t - 1.0) * (t - 1.0)
+}
+
+#[inline(always)]
+fn lerp(alpha: f64, a: f64, b: f64) -> f64 {
+    a + alpha * (b - a)
+}
+
+#[inline(always)]
+fn lerp3(
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    c000: f64,
+    c100: f64,
+    c010: f64,
+    c110: f64,
+    c001: f64,
+    c101: f64,
+    c011: f64,
+    c111: f64,
+) -> f64 {
+    let x00 = lerp(tx, c000, c100);
+    let x10 = lerp(tx, c010, c110);
+    let x01 = lerp(tx, c001, c101);
+    let x11 = lerp(tx, c011, c111);
+    let xy0 = lerp(ty, x00, x10);
+    let xy1 = lerp(ty, x01, x11);
+    lerp(tz, xy0, xy1)
+}
+
+#[inline(always)]
+fn grad_dot(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+    let g = GRADIENTS[(hash & 15) as usize];
+    g[0] * x + g[1] * y + g[2] * z
+}
+
+/// 单八度改进型 Perlin 噪声。
+#[derive(Clone, Debug)]
+pub struct ImprovedNoise {
+    pub xo: f64,
+    pub yo: f64,
+    pub zo: f64,
+    pub p: [u8; 256],
+}
+
+impl ImprovedNoise {
+    pub fn new_dynamic(rng: &mut DynamicRng) -> Self {
+        let xo = rng.next_f64() * 256.0;
+        let yo = rng.next_f64() * 256.0;
+        let zo = rng.next_f64() * 256.0;
+        let mut p = [0u8; 256];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..256 {
+            let j = i + rng.next_i32_bound((256 - i) as i32) as usize;
+            p.swap(i, j);
+        }
+        Self { xo, yo, zo, p }
+    }
+
+    pub fn new_legacy(rng: &mut LegacyRandom) -> Self {
+        let xo = rng.next_f64() * 256.0;
+        let yo = rng.next_f64() * 256.0;
+        let zo = rng.next_f64() * 256.0;
+        let mut p = [0u8; 256];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..256 {
+            let j = i + rng.next_i32_bound((256 - i) as i32) as usize;
+            p.swap(i, j);
+        }
+        Self { xo, yo, zo, p }
+    }
+
+    #[inline(always)]
+    fn perm(&self, i: i32) -> i32 {
+        i32::from(self.p[(i & 255) as usize])
+    }
+
+    #[inline(always)]
+    fn permute_to_grad_f32(&self, x: i32) -> &'static [f32; 3] {
+        &GRADIENTS_F32[(self.perm(x) & 15) as usize]
+    }
+
+    /// 构造通用任意 `RngSource` 驱动的单八度 `ImprovedNoise`（对应 Pumpkin `PerlinNoise::new`）。
+    pub fn new_rng<R: RngSource>(rng: &mut R) -> Self {
+        let xo = rng.next_f64() * 256.0;
+        let yo = rng.next_f64() * 256.0;
+        let zo = rng.next_f64() * 256.0;
+        let mut p = [0u8; 256];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..256 {
+            let j = i + rng.next_i32_bound((256 - i) as i32) as usize;
+            p.swap(i, j);
+        }
+        Self { xo, yo, zo, p }
+    }
+
+    /// PumpkinMC 精确 `f32` Perlin 单点采样。
+    #[inline]
+    pub fn sample_f32(&self, x: f64, y: f64, z: f64) -> f32 {
+        let wx = wrap_pumpkin(x) + self.xo;
+        let wy = wrap_pumpkin(y) + self.yo;
+        let wz = wrap_pumpkin(z) + self.zo;
+        let floor_x = floor_to_i32(wx);
+        let floor_y = floor_to_i32(wy);
+        let floor_z = floor_to_i32(wz);
+        let rel_x = (wx - f64::from(floor_x)) as f32;
+        let rel_y = (wy - f64::from(floor_y)) as f32;
+        let rel_z = (wz - f64::from(floor_z)) as f32;
+        self.sample_and_lerp_f32(floor_x, floor_y, floor_z, rel_x, rel_y, rel_z, rel_y)
+    }
+
+    /// PumpkinMC 精确 `SmearedPerlinNoise` 单点采样（供 `BlendedNoise` 使用）。
+    #[inline]
+    pub fn sample_smeared_f32(&self, x: f64, original_y: f64, z: f64, fudge_y_scale: f64) -> f32 {
+        let wx = wrap_pumpkin(x) + self.xo;
+        let wy = wrap_pumpkin(original_y) + self.yo;
+        let wz = wrap_pumpkin(z) + self.zo;
+        let floor_x = floor_to_i32(wx);
+        let floor_y = floor_to_i32(wy);
+        let floor_z = floor_to_i32(wz);
+        let rel_x = (wx - f64::from(floor_x)) as f32;
+        let rel_y = wy - f64::from(floor_y);
+        let rel_z = (wz - f64::from(floor_z)) as f32;
+        let fudge_limit = if original_y >= 0.0 && original_y < rel_y {
+            original_y
+        } else {
+            rel_y
+        };
+        let fudge = f64::from(floor_to_i32(
+            fudge_limit / fudge_y_scale + SHIFT_UP_EPSILON_F32,
+        )) * fudge_y_scale;
+        let fudged_rel_y = (rel_y - fudge) as f32;
+        self.sample_and_lerp_f32(
+            floor_x,
+            floor_y,
+            floor_z,
+            rel_x,
+            fudged_rel_y,
+            rel_z,
+            rel_y as f32,
         )
     }
 
-    /// 格点角点梯度点积与 smoothstep 三线性混合的核心。
-    /// `fade_local_y` 使用未量化的 y 相对坐标参与淡入。
-    ///
-    /// The core: corner gradient dot products blended with smoothstep
-    /// trilinear interpolation. `fade_local_y` uses the un-quantized relative y
-    /// coordinate for the fade.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn sample_impl(
+    fn sample_and_lerp_f32(
         &self,
-        section_x: i32,
-        section_y: i32,
-        section_z: i32,
-        local_x: f64,
-        local_y: f64,
-        local_z: f64,
-        fade_local_y: f64,
-    ) -> f64 {
-        let permutation = &self.noise.permutations;
-        let var0 = section_x & 0xFF;
-        let var1 = section_x.wrapping_add(1) & 0xFF;
-        let var2 = permutation[var0 as usize] as i32;
-        let var3 = permutation[var1 as usize] as i32;
-        let var4 = var2.wrapping_add(section_y) & 0xFF;
-        let var5 = var3.wrapping_add(section_y) & 0xFF;
-        let var6 = var2.wrapping_add(section_y).wrapping_add(1) & 0xFF;
-        let var7 = var3.wrapping_add(section_y).wrapping_add(1) & 0xFF;
-        let var8 = permutation[var4 as usize] as i32;
-        let var9 = permutation[var5 as usize] as i32;
-        let var10 = permutation[var6 as usize] as i32;
-        let var11 = permutation[var7 as usize] as i32;
+        ix: i32,
+        iy: i32,
+        iz: i32,
+        fx: f32,
+        fy_for_grad: f32,
+        fz: f32,
+        fy_for_fade: f32,
+    ) -> f32 {
+        let x0 = self.perm(ix);
+        let x1 = self.perm(ix + 1);
+        let xy00 = self.perm(x0 + iy);
+        let xy01 = self.perm(x0 + iy + 1);
+        let xy10 = self.perm(x1 + iy);
+        let xy11 = self.perm(x1 + iy + 1);
 
-        let var12 = var8.wrapping_add(section_z) & 0xFF;
-        let var13 = var9.wrapping_add(section_z) & 0xFF;
-        let var14 = var10.wrapping_add(section_z) & 0xFF;
-        let var15 = var11.wrapping_add(section_z) & 0xFF;
-        let var16 = var8.wrapping_add(section_z).wrapping_add(1) & 0xFF;
-        let var17 = var9.wrapping_add(section_z).wrapping_add(1) & 0xFF;
-        let var18 = var10.wrapping_add(section_z).wrapping_add(1) & 0xFF;
-        let var19 = var11.wrapping_add(section_z).wrapping_add(1) & 0xFF;
-        let var20 = ((permutation[var12 as usize] & 15) as usize) << 2;
-        let var21 = ((permutation[var13 as usize] & 15) as usize) << 2;
-        let var22 = ((permutation[var14 as usize] & 15) as usize) << 2;
-        let var23 = ((permutation[var15 as usize] & 15) as usize) << 2;
-        let var24 = ((permutation[var16 as usize] & 15) as usize) << 2;
-        let var25 = ((permutation[var17 as usize] & 15) as usize) << 2;
-        let var26 = ((permutation[var18 as usize] & 15) as usize) << 2;
-        let var27 = ((permutation[var19 as usize] & 15) as usize) << 2;
+        let d000 = grad_dot_f32(self.perm(xy00 + iz), fx, fy_for_grad, fz);
+        let d100 = grad_dot_f32(self.perm(xy10 + iz), fx - 1.0, fy_for_grad, fz);
+        let d010 = grad_dot_f32(self.perm(xy01 + iz), fx, fy_for_grad - 1.0, fz);
+        let d110 = grad_dot_f32(self.perm(xy11 + iz), fx - 1.0, fy_for_grad - 1.0, fz);
+        let d001 = grad_dot_f32(self.perm(xy00 + iz + 1), fx, fy_for_grad, fz - 1.0);
+        let d101 = grad_dot_f32(self.perm(xy10 + iz + 1), fx - 1.0, fy_for_grad, fz - 1.0);
+        let d011 = grad_dot_f32(self.perm(xy01 + iz + 1), fx, fy_for_grad - 1.0, fz - 1.0);
+        let d111 = grad_dot_f32(
+            self.perm(xy11 + iz + 1),
+            fx - 1.0,
+            fy_for_grad - 1.0,
+            fz - 1.0,
+        );
 
-        let x_minus_one = local_x - 1.0;
-        let y_minus_one = local_y - 1.0;
-        let z_minus_one = local_z - 1.0;
-        let grad000 = FLAT_SIMPLEX_GRAD[var20] * local_x
-            + FLAT_SIMPLEX_GRAD[var20 | 1] * local_y
-            + FLAT_SIMPLEX_GRAD[var20 | 2] * local_z;
-        let grad100 = FLAT_SIMPLEX_GRAD[var21] * x_minus_one
-            + FLAT_SIMPLEX_GRAD[var21 | 1] * local_y
-            + FLAT_SIMPLEX_GRAD[var21 | 2] * local_z;
-        let grad010 = FLAT_SIMPLEX_GRAD[var22] * local_x
-            + FLAT_SIMPLEX_GRAD[var22 | 1] * y_minus_one
-            + FLAT_SIMPLEX_GRAD[var22 | 2] * local_z;
-        let grad110 = FLAT_SIMPLEX_GRAD[var23] * x_minus_one
-            + FLAT_SIMPLEX_GRAD[var23 | 1] * y_minus_one
-            + FLAT_SIMPLEX_GRAD[var23 | 2] * local_z;
-        let grad001 = FLAT_SIMPLEX_GRAD[var24] * local_x
-            + FLAT_SIMPLEX_GRAD[var24 | 1] * local_y
-            + FLAT_SIMPLEX_GRAD[var24 | 2] * z_minus_one;
-        let grad101 = FLAT_SIMPLEX_GRAD[var25] * x_minus_one
-            + FLAT_SIMPLEX_GRAD[var25 | 1] * local_y
-            + FLAT_SIMPLEX_GRAD[var25 | 2] * z_minus_one;
-        let grad011 = FLAT_SIMPLEX_GRAD[var26] * local_x
-            + FLAT_SIMPLEX_GRAD[var26 | 1] * y_minus_one
-            + FLAT_SIMPLEX_GRAD[var26 | 2] * z_minus_one;
-        let grad111 = FLAT_SIMPLEX_GRAD[var27] * x_minus_one
-            + FLAT_SIMPLEX_GRAD[var27 | 1] * y_minus_one
-            + FLAT_SIMPLEX_GRAD[var27 | 2] * z_minus_one;
+        let tx = smoothstep_f32(fx);
+        let ty = smoothstep_f32(fy_for_fade);
+        let tz = smoothstep_f32(fz);
 
-        let fade_x = local_x * local_x * local_x * (local_x * (local_x * 6.0 - 15.0) + 10.0);
-        let fade_y = fade_local_y
-            * fade_local_y
-            * fade_local_y
-            * (fade_local_y * (fade_local_y * 6.0 - 15.0) + 10.0);
-        let fade_z = local_z * local_z * local_z * (local_z * (local_z * 6.0 - 15.0) + 10.0);
-
-        let x00 = grad000 + fade_x * (grad100 - grad000);
-        let x10 = grad010 + fade_x * (grad110 - grad010);
-        let x01 = grad001 + fade_x * (grad101 - grad001);
-        let x11 = grad011 + fade_x * (grad111 - grad011);
-        let y0 = x00 + fade_y * (x10 - x00);
-        let y1 = x01 + fade_y * (x11 - x01);
-        y0 + fade_z * (y1 - y0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// OctavePerlinNoiseSampler
-// ---------------------------------------------------------------------------
-
-/// 多八度 Perlin 噪声采样器：逐八度加权求和。
-///
-/// Multi-octave Perlin noise sampler: a weighted sum over octaves.
-pub struct OctavePerlinNoiseSampler {
-    pub lacunarity: f64,
-    pub persistence: f64,
-    /// 八度采样器数组（条目可能为空）。
-    ///
-    /// Octave sampler array (entries may be null).
-    octave_samplers: Vec<Option<PerlinNoiseSampler>>,
-    /// 每八度振幅列表；`None` 时每个八度按振幅 1 处理。
-    ///
-    /// Per-octave amplitude list; `None` means every octave uses amplitude 1.
-    amplitudes_array: Option<Vec<f64>>,
-    octave_samplers_count: usize,
-}
-
-/// 由八度列表推导 `(start, octave_places)`：`start` 为最小八度的相反数，
-/// `octave_places` 在每个请求的八度位置置 1。
-///
-/// Derives `(start, octave_places)` from an octave list: `start` is the
-/// negation of the smallest octave, and `octave_places` holds 1 at each
-/// requested octave position.
-fn make_amplitudes(octaves: &[i32]) -> (i32, Vec<f64>) {
-    let mut sorted = octaves.to_vec();
-    sorted.sort();
-    assert!(!sorted.is_empty(), "Need some octaves!");
-    let start = sorted[0].wrapping_neg();
-    let end = sorted[sorted.len() - 1];
-    let length = start.wrapping_add(end).wrapping_add(1);
-    assert!(length >= 1, "Total number of octaves needs to be >= 1");
-    let mut octave_places = vec![0.0; length as usize];
-    for &octave in &sorted {
-        octave_places[octave.wrapping_add(start) as usize] = 1.0;
-    }
-    (start, octave_places)
-}
-
-impl OctavePerlinNoiseSampler {
-    /// 构建 `octave_count` 个八度；lacunarity/persistence 均为 1。
-    ///
-    /// Builds `octave_count` octaves with lacunarity and persistence both 1.
-    pub fn new<R: RandomSourceProvider>(random: &mut R, octave_count: usize) -> Self {
-        let octave_samplers = (0..octave_count)
-            .map(|_| Some(PerlinNoiseSampler::new(random)))
-            .collect();
-        Self {
-            lacunarity: 1.0,
-            persistence: 1.0,
-            octave_samplers,
-            amplitudes_array: None,
-            octave_samplers_count: octave_count,
-        }
+        lerp3_f32(tx, ty, tz, d000, d100, d010, d110, d001, d101, d011, d111)
     }
 
-    /// 按 `first_octave`（可为负）与每八度振幅列表构建；振幅列表长度决定
-    /// 八度数量，振幅为 0 的槽位留空并按 `skip_262_seed` 推进随机种子。
-    ///
-    /// Builds from `first_octave` (possibly negative) and a per-octave amplitude
-    /// list; the list length is the octave count, zero-amplitude slots stay
-    /// empty and advance the random seed via `skip_262_seed`.
-    pub fn new_with_first_octave<R: RandomSourceProvider>(
-        rand: &mut R,
-        first_octave: i32,
-        amplitudes: Vec<f64>,
-    ) -> Self {
-        let start = first_octave;
-        let perlin = PerlinNoiseSampler::new(rand);
-        let perlin_zero_sample = perlin.sample(0.0, 0.0, 0.0, 0.0, 0.0);
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn corners_f32(
+        &self,
+        x0: i32,
+        x1: i32,
+        floor_y: i32,
+        floor_z: i32,
+        relative_x: f32,
+        relative_z: f32,
+        corners: &mut CornersF32,
+    ) {
+        let xy00 = self.perm(x0 + floor_y);
+        let xy01 = self.perm(x0 + floor_y + 1);
+        let xy10 = self.perm(x1 + floor_y);
+        let xy11 = self.perm(x1 + floor_y + 1);
+        let g000 = self.permute_to_grad_f32(xy00 + floor_z);
+        corners.d000_xz = grad_dot_xz_f32(g000, relative_x, relative_z);
+        corners.g000_y = g000[1];
+        let g100 = self.permute_to_grad_f32(xy10 + floor_z);
+        corners.d100_xz = grad_dot_xz_f32(g100, relative_x - 1.0, relative_z);
+        corners.g100_y = g100[1];
+        let g010 = self.permute_to_grad_f32(xy01 + floor_z);
+        corners.d010_xz = grad_dot_xz_f32(g010, relative_x, relative_z);
+        corners.g010_y = g010[1];
+        let g110 = self.permute_to_grad_f32(xy11 + floor_z);
+        corners.d110_xz = grad_dot_xz_f32(g110, relative_x - 1.0, relative_z);
+        corners.g110_y = g110[1];
+        let g001 = self.permute_to_grad_f32(xy00 + floor_z + 1);
+        corners.d001_xz = grad_dot_xz_f32(g001, relative_x, relative_z - 1.0);
+        corners.g001_y = g001[1];
+        let g101 = self.permute_to_grad_f32(xy10 + floor_z + 1);
+        corners.d101_xz = grad_dot_xz_f32(g101, relative_x - 1.0, relative_z - 1.0);
+        corners.g101_y = g101[1];
+        let g011 = self.permute_to_grad_f32(xy01 + floor_z + 1);
+        corners.d011_xz = grad_dot_xz_f32(g011, relative_x, relative_z - 1.0);
+        corners.g011_y = g011[1];
+        let g111 = self.permute_to_grad_f32(xy11 + floor_z + 1);
+        corners.d111_xz = grad_dot_xz_f32(g111, relative_x - 1.0, relative_z - 1.0);
+        corners.g111_y = g111[1];
+    }
 
-        let length = amplitudes.len();
-        let mut octave_samplers: Vec<Option<PerlinNoiseSampler>> =
-            (0..length).map(|_| None).collect();
-
-        if start >= 0 && (start as usize) < length {
-            let d0 = amplitudes[start as usize];
-            if d0 != 0.0 {
-                octave_samplers[start as usize] = Some(perlin);
-            }
-        }
-
-        for idx in (0..start).rev() {
-            if (idx as usize) < length {
-                let d1 = amplitudes[idx as usize];
-                if d1 != 0.0 {
-                    octave_samplers[idx as usize] = Some(PerlinNoiseSampler::new(rand));
-                } else {
-                    rand.set_seed(skip_262_seed(rand.get_seed()));
-                }
-            } else {
-                rand.set_seed(skip_262_seed(rand.get_seed()));
-            }
-        }
-
-        if start < length as i32 - 1 {
-            let noise_seed = (perlin_zero_sample * 9.223372E18f32 as f64) as i64;
-            rand.set_seed(noise_seed);
-            for l in start.wrapping_add(1)..length as i32 {
-                if l >= 0 {
-                    let d2 = amplitudes[l as usize];
-                    if d2 != 0.0 {
-                        octave_samplers[l as usize] = Some(PerlinNoiseSampler::new(rand));
-                    } else {
-                        rand.set_seed(skip_262_seed(rand.get_seed()));
+    /// PumpkinMC 风格批量体积累加（布局：`index = (z * size_x + x) * size_y + y`，Y 为内循环，且 `y_scale == 0.0` 直接折叠 Y 循环）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_to_volume_f32(
+        &self,
+        buffer: &mut [f32],
+        size_x: usize,
+        size_y: usize,
+        size_z: usize,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        step_x: i32,
+        step_y: i32,
+        step_z: i32,
+        xz_scale: f64,
+        y_scale: f64,
+        amplitude: f32,
+    ) {
+        let mut corners = CornersF32::zero();
+        let mut index = 0usize;
+        if y_scale == 0.0 {
+            let y = wrap_pumpkin(0.0) + self.yo;
+            let floor_y = floor_to_i32(y);
+            let relative_y = (y - f64::from(floor_y)) as f32;
+            let alpha_y = smoothstep_f32(relative_y);
+            for iz in 0..size_z {
+                let bz = min_z + iz as i32 * step_z;
+                let z = wrap_pumpkin(f64::from(bz) * xz_scale) + self.zo;
+                let floor_z = floor_to_i32(z);
+                let relative_z = (z - f64::from(floor_z)) as f32;
+                let alpha_z = smoothstep_f32(relative_z);
+                for ix in 0..size_x {
+                    let bx = min_x + ix as i32 * step_x;
+                    let x = wrap_pumpkin(f64::from(bx) * xz_scale) + self.xo;
+                    let floor_x = floor_to_i32(x);
+                    let relative_x = (x - f64::from(floor_x)) as f32;
+                    let x0 = self.perm(floor_x);
+                    let x1 = self.perm(floor_x + 1);
+                    let alpha_x = smoothstep_f32(relative_x);
+                    self.corners_f32(x0, x1, floor_y, floor_z, relative_x, relative_z, &mut corners);
+                    let val = amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, relative_y);
+                    for slot in &mut buffer[index..index + size_y] {
+                        *slot += val;
                     }
-                } else {
-                    rand.set_seed(skip_262_seed(rand.get_seed()));
+                    index += size_y;
+                }
+            }
+            return;
+        }
+        for iz in 0..size_z {
+            let bz = min_z + iz as i32 * step_z;
+            let z = wrap_pumpkin(f64::from(bz) * xz_scale) + self.zo;
+            let floor_z = floor_to_i32(z);
+            let relative_z = (z - f64::from(floor_z)) as f32;
+            let alpha_z = smoothstep_f32(relative_z);
+            for ix in 0..size_x {
+                let bx = min_x + ix as i32 * step_x;
+                let x = wrap_pumpkin(f64::from(bx) * xz_scale) + self.xo;
+                let floor_x = floor_to_i32(x);
+                let relative_x = (x - f64::from(floor_x)) as f32;
+                let x0 = self.perm(floor_x);
+                let x1 = self.perm(floor_x + 1);
+                let alpha_x = smoothstep_f32(relative_x);
+                let mut last_floor_y = i32::MIN;
+                for iy in 0..size_y {
+                    let by = min_y + iy as i32 * step_y;
+                    let y = wrap_pumpkin(f64::from(by) * y_scale) + self.yo;
+                    let floor_y = floor_to_i32(y);
+                    let relative_y = (y - f64::from(floor_y)) as f32;
+                    let alpha_y = smoothstep_f32(relative_y);
+                    if last_floor_y != floor_y {
+                        self.corners_f32(x0, x1, floor_y, floor_z, relative_x, relative_z, &mut corners);
+                        last_floor_y = floor_y;
+                    }
+                    buffer[index] += amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, relative_y);
+                    index += 1;
                 }
             }
         }
-
-        let persistence = 2.0f64.powi(-start);
-        let lacunarity = 2.0f64.powi(length as i32 - 1) / (2.0f64.powi(length as i32) - 1.0);
-        Self {
-            lacunarity,
-            persistence,
-            octave_samplers,
-            amplitudes_array: Some(amplitudes),
-            octave_samplers_count: length,
-        }
     }
 
-    /// 由八度索引列表构建（`old_blended_noise` 的 limit/main 八度使用）。
-    /// 种子推进顺序依赖八度列表排序结果，必须保持一致。
-    ///
-    /// Builds from a list of octave indices (used by the limit/main octaves of
-    /// `old_blended_noise`). The seed-advance order depends on the sorted octave
-    /// list and must stay identical.
-    pub fn new_old<R: RandomSourceProvider>(rand: &mut R, octaves: &[i32]) -> Self {
-        let (start, octave_places) = make_amplitudes(octaves);
-        // The old form derives end/length from the octave list itself.
-        let mut sorted = octaves.to_vec();
-        sorted.sort();
-        let end = sorted[sorted.len() - 1];
-        let length = octave_places.len() as i32;
-
-        let perlin = PerlinNoiseSampler::new(rand);
-        let perlin_zero_sample = perlin.sample(0.0, 0.0, 0.0, 0.0, 0.0);
-
-        let mut octave_samplers: Vec<Option<PerlinNoiseSampler>> =
-            (0..length as usize).map(|_| None).collect();
-
-        if end >= 0 && end < length && octaves.contains(&0) {
-            octave_samplers[end as usize] = Some(perlin);
-        }
-
-        for idx in end.wrapping_add(1)..length {
-            if idx >= 0 && octaves.contains(&(end - idx)) {
-                octave_samplers[idx as usize] = Some(PerlinNoiseSampler::new(rand));
-            } else {
-                rand.set_seed(skip_262_seed(rand.get_seed()));
-            }
-        }
-
-        if end > 0 {
-            let noise_seed = (perlin_zero_sample * 9.223372036854776E18f64) as i64;
-            rand.set_seed(noise_seed);
-            for index in (0..end).rev() {
-                if index < length && octaves.contains(&(end - index)) {
-                    octave_samplers[index as usize] = Some(PerlinNoiseSampler::new(rand));
-                } else {
-                    rand.set_seed(skip_262_seed(rand.get_seed()));
-                }
-            }
-        }
-
-        let persistence = 2.0f64.powi(end);
-        let lacunarity = 1.0 / (2.0f64.powi(length) - 1.0);
-        let _ = start;
-        let octave_samplers_count = octave_samplers.len();
-        Self {
-            lacunarity,
-            persistence,
-            octave_samplers,
-            amplitudes_array: None,
-            octave_samplers_count,
-        }
-    }
-
-    /// 无 y 放大、无 y 缺省的采样（等价于 `sample_full(..., 0.0, 0.0, false)`）。
-    ///
-    /// Sampling without y amplification or a defaulted y (same as
-    /// `sample_full(..., 0.0, 0.0, false)`).
-    pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
-        self.sample_full(x, y, z, 0.0, 0.0, false)
-    }
-
-    /// 逐八度累加：persistence 每次减半、lacunarity 每次加倍；
-    /// 为空的八度槽位跳过。`use_default_y` 时该八度的 y 固定为其噪声原点。
-    ///
-    /// Accumulates octave by octave: persistence halves and lacunarity doubles
-    /// each step; empty octave slots are skipped. With `use_default_y` the
-    /// octave's y is fixed to its noise origin.
-    pub fn sample_full(
+    /// `SmearedPerlinNoise` 批量体积累加（供 `BlendedNoise::sample_volume` 使用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_smeared_to_volume_f32(
         &self,
-        x: f64,
-        y: f64,
-        z: f64,
-        y_amplification: f64,
-        min_y: f64,
-        use_default_y: bool,
-    ) -> f64 {
-        let mut noise = 0.0;
-        let mut persistence = self.persistence;
-        let mut lacunarity = self.lacunarity;
-
-        let amplitudes = &self.amplitudes_array;
-        for idx in 0..self.octave_samplers_count {
-            if let Some(sampler) = &self.octave_samplers[idx] {
-                let sample = sampler.sample(
-                    maintain_precision(x * persistence),
-                    if use_default_y {
-                        -sampler.noise.origin_y
+        buffer: &mut [f32],
+        size_x: usize,
+        size_y: usize,
+        size_z: usize,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        step_x: i32,
+        step_y: i32,
+        step_z: i32,
+        xz_scale: f64,
+        y_scale: f64,
+        fudge_y_scale: f64,
+        amplitude: f32,
+    ) {
+        let mut corners = CornersF32::zero();
+        let mut index = 0usize;
+        for iz in 0..size_z {
+            let bz = min_z + iz as i32 * step_z;
+            let z = wrap_pumpkin(f64::from(bz) * xz_scale) + self.zo;
+            let floor_z = floor_to_i32(z);
+            let relative_z = (z - f64::from(floor_z)) as f32;
+            let alpha_z = smoothstep_f32(relative_z);
+            for ix in 0..size_x {
+                let bx = min_x + ix as i32 * step_x;
+                let x = wrap_pumpkin(f64::from(bx) * xz_scale) + self.xo;
+                let floor_x = floor_to_i32(x);
+                let relative_x = (x - f64::from(floor_x)) as f32;
+                let x0 = self.perm(floor_x);
+                let x1 = self.perm(floor_x + 1);
+                let alpha_x = smoothstep_f32(relative_x);
+                let mut last_floor_y = i32::MIN;
+                for iy in 0..size_y {
+                    let by = min_y + iy as i32 * step_y;
+                    let original_y = f64::from(by) * y_scale;
+                    let y = wrap_pumpkin(original_y) + self.yo;
+                    let floor_y = floor_to_i32(y);
+                    let relative_y = y - f64::from(floor_y);
+                    let alpha_y = smoothstep_f32(relative_y as f32);
+                    if last_floor_y != floor_y {
+                        self.corners_f32(x0, x1, floor_y, floor_z, relative_x, relative_z, &mut corners);
+                        last_floor_y = floor_y;
+                    }
+                    let fudge_limit = if original_y >= 0.0 && original_y < relative_y {
+                        original_y
                     } else {
-                        maintain_precision(y * persistence)
-                    },
-                    maintain_precision(z * persistence),
-                    y_amplification * persistence,
-                    min_y * persistence,
-                ) * lacunarity;
-                noise += amplitudes.as_ref().map(|a| a[idx]).unwrap_or(1.0) * sample;
+                        relative_y
+                    };
+                    let fudge = f64::from(floor_to_i32(
+                        fudge_limit / fudge_y_scale + SHIFT_UP_EPSILON_F32,
+                    )) * fudge_y_scale;
+                    let fudged_relative_y = (relative_y - fudge) as f32;
+                    buffer[index] +=
+                        amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
+                    index += 1;
+                }
             }
-            persistence /= 2.0;
-            lacunarity *= 2.0;
-        }
-        noise
-    }
-
-    /// 按索引查找八度。
-    ///
-    /// Octave lookup by index.
-    pub fn get_octave(&self, octave: usize) -> Option<&PerlinNoiseSampler> {
-        self.octave_samplers[octave].as_ref()
-    }
-
-    /// 八度槽位总数。
-    ///
-    /// Total octave slot count.
-    pub fn get_count(&self) -> usize {
-        self.octave_samplers.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn perlin_sampler_period_256() {
-        let mut rand = super::super::random::Xoroshiro128::new(12345);
-        let sampler = PerlinNoiseSampler::new(&mut rand);
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-10 * a.abs().max(1.0);
-        for (x, y, z) in [(0.3, 1.7, 2.9), (-5.2, 0.0, 100.1), (63.9, -17.3, 0.5)] {
-            let a = sampler.sample(x, y, z, 0.0, 0.0);
-            assert!(close(a, sampler.sample(x + 256.0, y, z, 0.0, 0.0)), "x-axis period");
-            assert!(close(a, sampler.sample(x, y + 256.0, z, 0.0, 0.0)), "y-axis period");
-            assert!(close(a, sampler.sample(x, y, z + 256.0, 0.0, 0.0)), "z-axis period");
         }
     }
 
-    #[test]
-    fn perlin_sampler_deterministic() {
-        use super::super::random::Xoroshiro128;
-        let mut rand1 = Xoroshiro128::new(42);
-        let s1 = PerlinNoiseSampler::new(&mut rand1);
-        let mut rand2 = Xoroshiro128::new(42);
-        let s2 = PerlinNoiseSampler::new(&mut rand2);
-        assert_eq!(s1.noise.origin_x, s2.noise.origin_x);
-        assert_eq!(s1.noise.permutations, s2.noise.permutations);
-        assert_eq!(
-            s1.sample(1.25, 2.5, 3.75, 0.0, 0.0),
-            s2.sample(1.25, 2.5, 3.75, 0.0, 0.0)
-        );
+    /// 采样 3D 噪声值；支持 `y_scale` / `y_max`（`y_scale == 0` 时可压扁 Y 维度，与原版 `PerlinNoise` 一致）。
+    #[inline]
+    pub fn noise(&self, x: f64, y: f64, z: f64, y_scale: f64, y_max: f64) -> f64 {
+        let dx = x + self.xo;
+        let dy = y + self.yo;
+        let dz = z + self.zo;
+
+        let ix = dx.floor() as i32;
+        let iy = dy.floor() as i32;
+        let iz = dz.floor() as i32;
+
+        let fx = dx - f64::from(ix);
+        let fy = dy - f64::from(iy);
+        let fz = dz - f64::from(iz);
+
+        let shift = if y_scale != 0.0 {
+            let bound = if y_max >= 0.0 && y_max < fy { y_max } else { fy };
+            (bound / y_scale + 1.0e-7).floor() * y_scale
+        } else {
+            0.0
+        };
+
+        self.sample_and_lerp(ix, iy, iz, fx, fy - shift, fz, fy)
     }
 
-    #[test]
-    fn octave_old_method_layout() {
-        use super::super::random::Xoroshiro128;
-        // sorted [-3, 1, 2]: start=3, end=2, length=6.
-        let mut rand = Xoroshiro128::new(5);
-        let octave = OctavePerlinNoiseSampler::new_old(&mut rand, &[-3, 1, 2]);
-        assert_eq!(octave.get_count(), 6);
-        assert!(octave.get_octave(0).is_some());
-        assert!(octave.get_octave(1).is_some());
-        assert!(octave.get_octave(2).is_none());
-        assert_eq!(octave.persistence, 2.0f64.powi(2));
-        assert_eq!(octave.lacunarity, 1.0 / (2.0f64.powi(6) - 1.0));
-        let mut rand2 = Xoroshiro128::new(5);
-        let octave2 = OctavePerlinNoiseSampler::new_old(&mut rand2, &[-3, 1, 2]);
-        assert_eq!(
-            octave.sample(1.5, -2.5, 3.5),
-            octave2.sample(1.5, -2.5, 3.5)
-        );
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_and_lerp(
+        &self,
+        ix: i32,
+        iy: i32,
+        iz: i32,
+        fx: f64,
+        fy_for_grad: f64,
+        fz: f64,
+        fy_for_fade: f64,
+    ) -> f64 {
+        let a = self.perm(ix);
+        let b = self.perm(ix + 1);
+        let aa = self.perm(a + iy);
+        let ab = self.perm(a + iy + 1);
+        let ba = self.perm(b + iy);
+        let bb = self.perm(b + iy + 1);
+
+        let aaa = self.p[((aa + iz) & 255) as usize];
+        let baa = self.p[((ba + iz) & 255) as usize];
+        let aba = self.p[((ab + iz) & 255) as usize];
+        let bba = self.p[((bb + iz) & 255) as usize];
+        let aab = self.p[((aa + iz + 1) & 255) as usize];
+        let bab = self.p[((ba + iz + 1) & 255) as usize];
+        let abb = self.p[((ab + iz + 1) & 255) as usize];
+        let bbb = self.p[((bb + iz + 1) & 255) as usize];
+
+        let g000 = grad_dot(aaa, fx, fy_for_grad, fz);
+        let g100 = grad_dot(baa, fx - 1.0, fy_for_grad, fz);
+        let g010 = grad_dot(aba, fx, fy_for_grad - 1.0, fz);
+        let g110 = grad_dot(bba, fx - 1.0, fy_for_grad - 1.0, fz);
+        let g001 = grad_dot(aab, fx, fy_for_grad, fz - 1.0);
+        let g101 = grad_dot(bab, fx - 1.0, fy_for_grad, fz - 1.0);
+        let g011 = grad_dot(abb, fx, fy_for_grad - 1.0, fz - 1.0);
+        let g111 = grad_dot(bbb, fx - 1.0, fy_for_grad - 1.0, fz - 1.0);
+
+        let tx = smoothstep(fx);
+        let ty = smoothstep(fy_for_fade);
+        let tz = smoothstep(fz);
+
+        lerp3(tx, ty, tz, g000, g100, g010, g110, g001, g101, g011, g111)
     }
 
-    #[test]
-    fn octave_new_with_first_octave_zero_amplitude_slots() {
-        use super::super::random::Xoroshiro128;
-        let amplitudes = vec![1.0, 1.0, 0.5, 0.0, 0.25];
-        let mut rand = Xoroshiro128::new(99);
-        let octave =
-            OctavePerlinNoiseSampler::new_with_first_octave(&mut rand, 2, amplitudes.clone());
-        assert_eq!(octave.get_count(), 5);
-        assert!(octave.get_octave(3).is_none(), "zero-amplitude octaves must be empty");
-        assert_eq!(octave.persistence, 2.0f64.powi(-2));
-        let v = octave.sample(1.0, 2.0, 3.0);
-        let mut rand2 = Xoroshiro128::new(99);
-        let octave2 =
-            OctavePerlinNoiseSampler::new_with_first_octave(&mut rand2, 2, amplitudes);
-        assert_eq!(v, octave2.sample(1.0, 2.0, 3.0));
-    }
+    /// 采样 3D 噪声并同步输出解析偏导数 `(value, dx, dy, dz)`（供后续斜率计算使用）。
+    pub fn noise_with_derivative(&self, x: f64, y: f64, z: f64) -> (f64, f64, f64, f64) {
+        let dx = x + self.xo;
+        let dy = y + self.yo;
+        let dz = z + self.zo;
 
-    #[test]
-    fn make_amplitudes_marks_octave_slots() {
-        let (start, places) = make_amplitudes(&[-2, 0, 3]);
-        assert_eq!(start, 2);
-        assert_eq!(places, vec![1.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let ix = dx.floor() as i32;
+        let iy = dy.floor() as i32;
+        let iz = dz.floor() as i32;
+
+        let fx = dx - f64::from(ix);
+        let fy = dy - f64::from(iy);
+        let fz = dz - f64::from(iz);
+
+        let a = self.perm(ix);
+        let b = self.perm(ix + 1);
+        let aa = self.perm(a + iy);
+        let ab = self.perm(a + iy + 1);
+        let ba = self.perm(b + iy);
+        let bb = self.perm(b + iy + 1);
+
+        let h000 = self.p[((aa + iz) & 255) as usize];
+        let h100 = self.p[((ba + iz) & 255) as usize];
+        let h010 = self.p[((ab + iz) & 255) as usize];
+        let h110 = self.p[((bb + iz) & 255) as usize];
+        let h001 = self.p[((aa + iz + 1) & 255) as usize];
+        let h101 = self.p[((ba + iz + 1) & 255) as usize];
+        let h011 = self.p[((ab + iz + 1) & 255) as usize];
+        let h111 = self.p[((bb + iz + 1) & 255) as usize];
+
+        let g000 = GRADIENTS[(h000 & 15) as usize];
+        let g100 = GRADIENTS[(h100 & 15) as usize];
+        let g010 = GRADIENTS[(h010 & 15) as usize];
+        let g110 = GRADIENTS[(h110 & 15) as usize];
+        let g001 = GRADIENTS[(h001 & 15) as usize];
+        let g101 = GRADIENTS[(h101 & 15) as usize];
+        let g011 = GRADIENTS[(h011 & 15) as usize];
+        let g111 = GRADIENTS[(h111 & 15) as usize];
+
+        let d000 = grad_dot(h000, fx, fy, fz);
+        let d100 = grad_dot(h100, fx - 1.0, fy, fz);
+        let d010 = grad_dot(h010, fx, fy - 1.0, fz);
+        let d110 = grad_dot(h110, fx - 1.0, fy - 1.0, fz);
+        let d001 = grad_dot(h001, fx, fy, fz - 1.0);
+        let d101 = grad_dot(h101, fx - 1.0, fy, fz - 1.0);
+        let d011 = grad_dot(h011, fx, fy - 1.0, fz - 1.0);
+        let d111 = grad_dot(h111, fx - 1.0, fy - 1.0, fz - 1.0);
+
+        let tx = smoothstep(fx);
+        let ty = smoothstep(fy);
+        let tz = smoothstep(fz);
+        let dtx = smoothstep_derivative(fx);
+        let dty = smoothstep_derivative(fy);
+        let dtz = smoothstep_derivative(fz);
+
+        let val = lerp3(tx, ty, tz, d000, d100, d010, d110, d001, d101, d011, d111);
+        let gx = lerp3(
+            tx, ty, tz, g000[0], g100[0], g010[0], g110[0], g001[0], g101[0], g011[0], g111[0],
+        ) + dtx
+            * lerp(
+                ty,
+                lerp(tz, d100 - d000, d101 - d001),
+                lerp(tz, d110 - d010, d111 - d011),
+            );
+        let gy = lerp3(
+            tx, ty, tz, g000[1], g100[1], g010[1], g110[1], g001[1], g101[1], g011[1], g111[1],
+        ) + dty
+            * lerp(
+                tx,
+                lerp(tz, d010 - d000, d011 - d001),
+                lerp(tz, d110 - d100, d111 - d101),
+            );
+        let gz = lerp3(
+            tx, ty, tz, g000[2], g100[2], g010[2], g110[2], g001[2], g101[2], g011[2], g111[2],
+        ) + dtz
+            * lerp(
+                tx,
+                lerp(ty, d001 - d000, d011 - d010),
+                lerp(ty, d101 - d100, d111 - d110),
+            );
+
+        (val, gx, gy, gz)
     }
 }

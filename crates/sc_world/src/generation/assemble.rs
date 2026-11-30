@@ -13,6 +13,7 @@
 //! the heightmap, and the chunk transitions to Ready only when every
 //! certificate condition holds.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use crate::chunk::BlockRuntimeId;
@@ -53,6 +54,18 @@ pub fn assemble_final_candidate(
     fragments: &[ChunkFragmentPayload],
     expected_assembly_digest: Option<u64>,
 ) -> Result<(FinalCandidatePayload, ReadyCertificate), GenerationContractError> {
+    assemble_final_candidate_with_counter(ticket, base, fragments, expected_assembly_digest, None)
+}
+
+/// 与 [`assemble_final_candidate`] 相同，但允许绑定缓存内存计数器以便直接纳入
+/// [`crate::storage::WorldChunkProvider`] 的内存预算统计。
+pub fn assemble_final_candidate_with_counter(
+    ticket: SubmissionTicket,
+    base: &BaseSnapshot,
+    fragments: &[ChunkFragmentPayload],
+    expected_assembly_digest: Option<u64>,
+    memory_counter: Option<Arc<AtomicUsize>>,
+) -> Result<(FinalCandidatePayload, ReadyCertificate), GenerationContractError> {
     if base.chunk_position.x != ticket.chunk_x || base.chunk_position.z != ticket.chunk_z {
         return Err(GenerationContractError::InvalidConfiguration(format!(
             "base snapshot position ({},{}) does not match ticket ({},{})",
@@ -64,14 +77,24 @@ pub fn assemble_final_candidate(
     let mut chunk = (*base.chunk).clone();
     let mut height_map = base.height_map;
 
-    // 2. Sort fragments deterministically by stable manifest key
+    // 2. Sort fragments deterministically by causal apply order (stage -> step/ordinal -> type -> origin -> part)
     let mut sorted_fragments: Vec<&ChunkFragmentPayload> = fragments.iter().collect();
-    sorted_fragments.sort_unstable_by_key(|f| f.fragment_id.manifest_key());
+    sorted_fragments.sort_unstable_by_key(|f| f.fragment_id.apply_order_key());
+
+    // 记录同一坐标上次由哪个 Decoration 起源写入：
+    // - 同一起源内严格后写覆盖（完全复刻 FeatureAccess 的单区块顺序执行）；
+    // - 不同起源跨块溢出到同一坐标时，禁止低优先级装饰（草/花/落叶/藤蔓/树叶/空气）
+    //   覆盖另一起源已写下的实心树干或原木，避免邻域聚合削断树干或让树浮在草上。
+    let mut last_deco_origin: std::collections::HashMap<(u8, i32, u8, u8), crate::generation::identity::OriginCell> =
+        std::collections::HashMap::new();
+    let dict = crate::block_dictionary::BlockStateDictionary::global();
 
     // 3. Apply block writes in order
     for frag in sorted_fragments {
         let mut sorted_writes = frag.writes.clone();
         sorted_writes.sort_unstable_by_key(|w| (w.local_x, w.y, w.local_z, w.layer));
+        let is_deco = frag.fragment_id.feature.stage == crate::generation::identity::GenerationStage::Decoration;
+        let frag_origin = frag.fragment_id.feature.origin;
 
         for w in sorted_writes {
             if w.local_x >= 16 || w.local_z >= 16 || w.y < base.min_y || w.y > base.max_y {
@@ -79,6 +102,22 @@ pub fn assemble_final_candidate(
                     "fragment block write out of bounds at local ({}, {}, {})",
                     w.local_x, w.y, w.local_z
                 )));
+            }
+
+            if is_deco && w.layer == 0 {
+                let cell = (w.local_x, w.y, w.local_z, w.layer);
+                if let Some(&prev_origin) = last_deco_origin.get(&cell) {
+                    if prev_origin != frag_origin {
+                        let existing_id = chunk
+                            .block_at(w.local_x, w.y, w.local_z)
+                            .map(|b| b.0)
+                            .unwrap_or(0);
+                        if should_preserve_existing_cross_origin(dict, existing_id, w.runtime_id) {
+                            continue;
+                        }
+                    }
+                }
+                last_deco_origin.insert(cell, frag_origin);
             }
 
             chunk.set_block_at(
@@ -130,7 +169,7 @@ pub fn assemble_final_candidate(
     };
     certificate.validate()?;
 
-    let column = Arc::new(ChunkColumn::new(chunk));
+    let column = Arc::new(ChunkColumn::new_with_counter(chunk, memory_counter));
     column.set_ready(certificate, base.generator_fingerprint);
 
     Ok((
@@ -142,6 +181,39 @@ pub fn assemble_final_candidate(
         },
         certificate,
     ))
+}
+
+/// 跨 Decoration 起源冲突保护：如果另一起源已经在此格写下原木/树干/菌柄/实心树根，
+/// 则拒绝被其他起源溢出过来的软装饰（草/花/落叶/树叶/藤蔓/雪层/空气）覆盖。
+fn should_preserve_existing_cross_origin(
+    dict: &crate::block_dictionary::BlockStateDictionary,
+    existing_id: u32,
+    incoming_id: u32,
+) -> bool {
+    let Some(existing) = dict.get(existing_id) else {
+        return false;
+    };
+    let ex_name = existing.name.as_str();
+    let existing_is_trunk = ex_name.ends_with("_log")
+        || ex_name.ends_with("_wood")
+        || ex_name.ends_with("_stem")
+        || ex_name.ends_with("_hyphae")
+        || matches!(
+            ex_name,
+            "minecraft:mangrove_roots" | "minecraft:muddy_mangrove_roots" | "minecraft:bamboo"
+        );
+    if !existing_is_trunk {
+        return false;
+    }
+    let Some(incoming) = dict.get(incoming_id) else {
+        return false;
+    };
+    let in_name = incoming.name.as_str();
+    let incoming_is_trunk = in_name.ends_with("_log")
+        || in_name.ends_with("_wood")
+        || in_name.ends_with("_stem")
+        || in_name.ends_with("_hyphae");
+    !incoming_is_trunk
 }
 
 #[cfg(test)]

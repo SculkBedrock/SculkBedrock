@@ -748,35 +748,274 @@ impl ZippedVersionPack {
         pack.read_file("definitions/creative_items.json")
     }
 
-    /// 将 `definitions/worldgen/` 下的 density_function 与 noise JSON 读入数据包。
+    /// 读入版本包及行为包层叠下的全部世界生成、生物群系、特性与结构资产。
     ///
-    /// Reads the density_function and noise JSON under `definitions/worldgen/`
-    /// into a bundle.
-    ///
-    /// - `pack`: 包源
-    fn get_worldgen(pack: &mut PackSource) -> WorldgenDataBundle {
+    /// Loads worldgen, biome, feature, and structure assets layered across
+    /// `definitions/` and version-ordered `behavior_packs/`.
+    fn get_worldgen_with_behavior_packs(
+        pack: &mut PackSource,
+        behavior_packs: &mut [PackSource],
+    ) -> WorldgenDataBundle {
+        const MAX_STRUCTURE_BYTES_TOTAL: usize = 128 * 1024 * 1024;
         let mut bundle = WorldgenDataBundle::default();
-        for (path, bytes) in pack.dir_files_bytes("definitions/worldgen/density_function") {
-            let rel = path
-                .strip_prefix("definitions/worldgen/density_function/")
-                .unwrap_or(&path);
-            let key = rel.trim_end_matches(".json").to_string();
-            bundle.density_functions.insert(key, bytes);
+
+        fn strip_suffixes<'a>(s: &'a str, suffixes: &[&str]) -> &'a str {
+            for suf in suffixes {
+                if let Some(stripped) = s.strip_suffix(suf) {
+                    return stripped;
+                }
+            }
+            s
         }
-        for (path, bytes) in pack.dir_files_bytes("definitions/worldgen/noise") {
-            let rel = path
-                .strip_prefix("definitions/worldgen/noise/")
-                .unwrap_or(&path);
-            let key = rel.trim_end_matches(".json").to_string();
-            bundle.noises.insert(key, bytes);
+
+        fn insert_prefixed_json(
+            pack: &mut PackSource,
+            dir: &str,
+            strip_prefix: &str,
+            suffixes: &[&str],
+            dst: &mut HashMap<String, Vec<u8>>,
+        ) {
+            for (path, bytes) in pack.dir_files_bytes(dir) {
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".json") {
+                    continue;
+                }
+                let rel = path.strip_prefix(strip_prefix).unwrap_or(&path);
+                let key = strip_suffixes(rel, suffixes).to_string();
+                dst.insert(key, bytes);
+            }
         }
-        for (path, bytes) in pack.dir_files_bytes("definitions/worldgen/noise_settings") {
-            let rel = path
-                .strip_prefix("definitions/worldgen/noise_settings/")
-                .unwrap_or(&path);
-            let key = rel.trim_end_matches(".json").to_string();
-            bundle.noise_settings.insert(key, bytes);
+
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/density_function",
+            "definitions/worldgen/density_function/",
+            &[".json"],
+            &mut bundle.density_functions,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/noise",
+            "definitions/worldgen/noise/",
+            &[".json"],
+            &mut bundle.noises,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/noise_settings",
+            "definitions/worldgen/noise_settings/",
+            &[".json"],
+            &mut bundle.noise_settings,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/material_rule",
+            "definitions/worldgen/material_rule/",
+            &[".json"],
+            &mut bundle.material_rules,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/surface_rule",
+            "definitions/worldgen/surface_rule/",
+            &[".json"],
+            &mut bundle.surface_rules,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/biome_parameters",
+            "definitions/worldgen/biome_parameters/",
+            &[".json"],
+            &mut bundle.biome_parameters,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/multi_noise_biome_source_parameter_list",
+            "definitions/worldgen/multi_noise_biome_source_parameter_list/",
+            &[".json"],
+            &mut bundle.biome_parameters,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/biome",
+            "definitions/worldgen/biome/",
+            &[".json"],
+            &mut bundle.worldgen_biomes,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/configured_feature",
+            "definitions/worldgen/configured_feature/",
+            &[".json"],
+            &mut bundle.configured_features,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/placed_feature",
+            "definitions/worldgen/placed_feature/",
+            &[".json"],
+            &mut bundle.placed_features,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/block_tags",
+            "definitions/worldgen/block_tags/",
+            &[".json"],
+            &mut bundle.worldgen_block_tags,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/worldgen/block_state_provider",
+            "definitions/worldgen/block_state_provider/",
+            &[".json"],
+            &mut bundle.worldgen_block_state_providers,
+        );
+        bundle.biome_ids_json = pack.read_file("definitions/biome_ids.json");
+        insert_prefixed_json(
+            pack,
+            "definitions/biomes",
+            "definitions/biomes/",
+            &[".biome.json", ".json"],
+            &mut bundle.biomes,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/feature_rules",
+            "definitions/feature_rules/",
+            &[".json"],
+            &mut bundle.feature_rules,
+        );
+        insert_prefixed_json(
+            pack,
+            "definitions/features",
+            "definitions/features/",
+            &[".json"],
+            &mut bundle.features,
+        );
+
+        #[derive(serde::Deserialize)]
+        struct BpHeader {
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            version: Vec<u64>,
         }
+        #[derive(serde::Deserialize)]
+        struct BpManifest {
+            header: Option<BpHeader>,
+        }
+
+        let mut ranked_indices: Vec<(u8, (u64, u64, u64), String, usize)> = Vec::new();
+        for (idx, bp) in behavior_packs.iter_mut().enumerate() {
+            let (name, ver) = bp
+                .read_file("manifest.json")
+                .and_then(|bytes| {
+                    serde_json::from_reader::<_, BpManifest>(StripComments::new(bytes.as_slice()))
+                        .ok()
+                })
+                .and_then(|m| m.header)
+                .map(|h| {
+                    let v = (
+                        h.version.first().copied().unwrap_or(0),
+                        h.version.get(1).copied().unwrap_or(0),
+                        h.version.get(2).copied().unwrap_or(0),
+                    );
+                    (h.name, v)
+                })
+                .unwrap_or_else(|| (String::new(), (0, 0, 0)));
+
+            let dir_hint = match bp {
+                PackSource::Dir(p) => p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                PackSource::Zip { .. } => name.to_ascii_lowercase(),
+            };
+            if dir_hint.starts_with("experimental_")
+                || dir_hint.starts_with("chemistry")
+                || dir_hint.starts_with("editor")
+                || dir_hint.starts_with("server_")
+            {
+                continue;
+            }
+            let tier = if dir_hint == "vanilla" || dir_hint.starts_with("vanilla_") {
+                0
+            } else {
+                1
+            };
+            ranked_indices.push((tier, ver, dir_hint, idx));
+        }
+        ranked_indices.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        let mut structure_bytes_total = 0usize;
+        for (_, _, _, idx) in ranked_indices {
+            let bp = &mut behavior_packs[idx];
+            insert_prefixed_json(
+                bp,
+                "biomes",
+                "biomes/",
+                &[".biome.json", ".json"],
+                &mut bundle.biomes,
+            );
+            insert_prefixed_json(
+                bp,
+                "feature_rules",
+                "feature_rules/",
+                &[".json"],
+                &mut bundle.feature_rules,
+            );
+            insert_prefixed_json(
+                bp,
+                "features",
+                "features/",
+                &[".json"],
+                &mut bundle.features,
+            );
+            insert_prefixed_json(
+                bp,
+                "worldgen/structures",
+                "worldgen/structures/",
+                &[".json"],
+                &mut bundle.worldgen_structures,
+            );
+            insert_prefixed_json(
+                bp,
+                "worldgen/structure_sets",
+                "worldgen/structure_sets/",
+                &[".json"],
+                &mut bundle.worldgen_structure_sets,
+            );
+            insert_prefixed_json(
+                bp,
+                "worldgen/template_pools",
+                "worldgen/template_pools/",
+                &[".json"],
+                &mut bundle.worldgen_template_pools,
+            );
+            insert_prefixed_json(
+                bp,
+                "worldgen/processors",
+                "worldgen/processors/",
+                &[".json"],
+                &mut bundle.worldgen_processors,
+            );
+            for (path, bytes) in bp.dir_files_bytes("structures") {
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".mcstructure") && !lower.ends_with(".nbt") {
+                    continue;
+                }
+                let next_total = structure_bytes_total.saturating_add(bytes.len());
+                if next_total > MAX_STRUCTURE_BYTES_TOTAL {
+                    continue;
+                }
+                structure_bytes_total = next_total;
+                let rel = path.strip_prefix("structures/").unwrap_or(&path);
+                let key = strip_suffixes(rel, &[".mcstructure", ".nbt"]).to_string();
+                bundle.structures.insert(key, bytes);
+            }
+        }
+
         bundle
     }
 
@@ -803,7 +1042,7 @@ impl ZippedVersionPack {
         let entity_identifiers = Self::get_entity_identifiers(pack)?;
         let block_palette = Self::get_block_palette(pack);
         let creative_items = Self::get_creative_items(pack);
-        let worldgen = Self::get_worldgen(pack);
+        let worldgen = Self::get_worldgen_with_behavior_packs(pack, &mut behavior_packs);
         // New block bundle: only loaded when the manifest declares `block_data`; any failure after declaration
         // returns Err directly (the whole pack is skipped; no fallback to the legacy format).
         let pack_id = manifest.name.clone();

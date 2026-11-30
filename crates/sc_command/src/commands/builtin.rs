@@ -68,6 +68,32 @@ pub fn register_builtin_commands(registry: &mut CommandRegistry) {
             ],
         }),
     );
+    let _ = registry.register(
+        CommandDefinition::new(
+            "summon",
+            "Summons an entity",
+            CommandSource::BuiltIn,
+        )
+        // Same gate as /give and /gamemode: `Any` until the player permission
+        // component lands; the host-side executor checks `is_op` itself.
+        // 与 /give、/gamemode 同一闸门：玩家权限组件落地前保持 `Any`，
+        // 执行器自己检查 `is_op`。
+        .with_permission(CommandPermissionLevel::Any)
+        .with_overload(crate::registry::CommandOverload {
+            parameters: vec![
+                crate::registry::CommandParameter::required(
+                    "entityType",
+                    crate::registry::CommandParamType::String,
+                ),
+                crate::registry::CommandParameter::optional(
+                    "spawnPos",
+                    crate::registry::CommandParamType::Position,
+                ),
+                crate::registry::CommandParameter::optional("yRot", crate::registry::CommandParamType::Float),
+                crate::registry::CommandParameter::optional("nameTag", crate::registry::CommandParamType::Text),
+            ],
+        }),
+    );
     // Test/debug grant (operator tool, not vanilla parity): executed
     // host-side in sc_network (component access cannot cross the plugin
     // DLL boundary). Permission stays Any until the player permission

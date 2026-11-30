@@ -182,7 +182,8 @@ impl BaseSnapshot {
             None => return 0,
         };
         let sub_y = (world_y.rem_euclid(16)) as u8;
-        let index = ((sub_y as usize) << 8) | ((local_z as usize) << 4) | (local_x as usize);
+        // Bedrock PalettedBiomeStorage shares XZY linear layout with PalettedBlockStorage.
+        let index = ((local_x as usize) << 8) | ((local_z as usize) << 4) | (sub_y as usize);
         self.chunk
             .biomes
             .get(section)
@@ -549,5 +550,21 @@ mod tests {
         let s3 = BaseSnapshot::new(0, ChunkPosition::new(0, 0), 1, 2, -64, 319, c3, hm3);
 
         assert_ne!(s1.digest(), s3.digest(), "different block content produces different digest");
+    }
+
+    #[test]
+    fn base_snapshot_biome_at_matches_bedrock_xzy_layout() {
+        use crate::chunk::PalettedBiomeStorage;
+
+        let mut chunk = Chunk::empty(ChunkPosition::new(0, 0), 0, -64, 319);
+        let mut indices = vec![0u16; 4096];
+        // Set distinct biome at (local_x=3, sub_y=11, local_z=5) -> world_y = -64 + 11 = -53
+        let xzy_idx = (3usize << 8) | (5usize << 4) | 11usize;
+        indices[xzy_idx] = 1;
+        chunk.biomes.push(PalettedBiomeStorage::from_indices(vec![1, 42], &indices));
+
+        let snap = BaseSnapshot::new(0, ChunkPosition::new(0, 0), 1, 2, -64, 319, Arc::new(chunk), [64; 256]);
+        assert_eq!(snap.biome_at(3, -53, 5), 42);
+        assert_eq!(snap.biome_at(11, -61, 5), 1);
     }
 }

@@ -15,7 +15,10 @@ use super::{
     SPILLOVER_ESTIMATED_BYTES_PER_WRITE, SPILLOVER_LOCK_STRIPES,
 };
 use crate::chunk::{Chunk, ChunkPosition, SUBCHUNK_SIZE};
-use crate::generation::{GeneratorDescriptor, PersistedGenerationRecord, ReadyCertificate};
+use crate::generation::{
+    GeneratorDescriptor, PersistedGenerationRecord, ReadyCertificate, RegionGenerationCoordinator,
+    ThreeLayerRegionDriver,
+};
 use sc_log::t_log;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -340,6 +343,11 @@ pub trait WorldGenerator: Send + Sync {
         }
         Ok(generated)
     }
+
+    /// 可选：若生成器遵循 3-Layer + `RegionOwner` 契约，返回原生区域化驱动句柄。
+    fn three_layer_driver(&self) -> Option<Arc<dyn ThreeLayerRegionDriver>> {
+        None
+    }
 }
 
 /// 组合存档存储、可选生成器与共享缓存。
@@ -355,6 +363,8 @@ pub struct WorldChunkProvider {
     ///
     /// Optional generator.
     generator: Option<Arc<dyn WorldGenerator>>,
+    /// 原生三层 + `RegionOwner` 并发协调器（若生成器支持）。
+    three_layer_coordinator: Option<Arc<RegionGenerationCoordinator>>,
     /// 生成器指纹。
     ///
     /// Generator fingerprint.
@@ -598,6 +608,7 @@ impl WorldChunkProvider {
         Self {
             storage,
             generator: None,
+            three_layer_coordinator: None,
             generator_fingerprint: 0,
             cache: Arc::new(RwLock::new(HashMap::new())),
             cache_order: Arc::new(RwLock::new(VecDeque::new())),
@@ -653,6 +664,12 @@ impl WorldChunkProvider {
     }
 
     pub fn with_generator(mut self, generator: Arc<dyn WorldGenerator>) -> Self {
+        self.three_layer_coordinator = generator.three_layer_driver().map(|driver| {
+            Arc::new(RegionGenerationCoordinator::new(
+                driver,
+                Some(Arc::clone(&self.cache_memory_estimate)),
+            ))
+        });
         self.generator = Some(generator);
         self
     }
@@ -688,8 +705,25 @@ impl WorldChunkProvider {
                 .save_generator_descriptor(dimension, &descriptor)?;
         }
         self.generator_fingerprint = descriptor.fingerprint();
+        self.three_layer_coordinator = generator.three_layer_driver().map(|driver| {
+            Arc::new(RegionGenerationCoordinator::new(
+                driver,
+                Some(Arc::clone(&self.cache_memory_estimate)),
+            ))
+        });
         self.generator = Some(generator);
         Ok(self)
+    }
+
+    pub fn generation_coordinator(&self) -> Option<&Arc<RegionGenerationCoordinator>> {
+        self.three_layer_coordinator.as_ref()
+    }
+
+    /// 关机或维度卸载围栏：推进所有 `RegionOwner` 纪元并释放瞬态基础快照缓存。
+    pub fn shutdown_generation(&self) {
+        if let Some(coord) = &self.three_layer_coordinator {
+            coord.shutdown_and_fence();
+        }
     }
 
     pub fn generator_fingerprint(&self) -> u64 {
@@ -827,6 +861,47 @@ impl WorldChunkProvider {
                         return Ok(None);
                     }
                     Some(Chunk::empty(key.position, key.dimension, min_y, max_y))
+                } else if let Some(coordinator) = &self.three_layer_coordinator {
+                    // 原生三层 + RegionOwner 并发流水线：先校验背压准入，再经由区域邮箱与
+                    // TargetChunkTracker 确定性拼装后由所属 RegionOwner 发布。
+                    self.generation_admission()?;
+                    let out = coordinator.generate_column(key, min_y, max_y)?;
+                    let column = out.column;
+                    let (source_block_entities_dirty, source_biomes_dirty, source_heightmap_dirty) = {
+                        let guard = column.read();
+                        if guard.position != key.position
+                            || guard.dimension != key.dimension
+                            || guard.min_y != min_y
+                            || guard.max_y != max_y
+                        {
+                            return Err(WorldStorageError::corrupt(
+                                "generated column identity or bounds mismatch".into(),
+                            ));
+                        }
+                        let be_dirty = !guard.block_entities.is_empty();
+                        let bio_dirty = !guard.biomes.is_empty();
+                        let hm_dirty = bio_dirty && guard.data_3d_heightmap.is_none();
+                        (be_dirty, bio_dirty, hm_dirty)
+                    };
+                    let lock_set = Self::spillover_lock_set(std::iter::once(key));
+                    return self.with_spillover_key_locks(lock_set, || {
+                        if let Some(existing) = self.cached_chunk(key) {
+                            return Ok(Some(existing));
+                        }
+                        let reservation = self.reserve_cache_slot(key, &column)?;
+                        Self::apply_pending_ordered_to_column(
+                            &column,
+                            &persisted_spillover,
+                            source_block_entities_dirty,
+                            source_biomes_dirty,
+                            source_heightmap_dirty,
+                        );
+                        Ok(Some(self.insert_column_cached_locked(
+                            key,
+                            column,
+                            Some(reservation),
+                        )?))
+                    });
                 } else {
                     // Throttle *new* generation while unacknowledged
                     // dirty data accumulates. Refusal is explicit and retryable;

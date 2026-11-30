@@ -5,6 +5,7 @@
 
 pub mod component;
 pub mod nbt;
+pub mod spawn_egg;
 pub mod wear;
 
 use crate::components_export;
@@ -22,6 +23,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 
 pub use crate::item::component::DurabilityCosts;
+pub use spawn_egg::{SpawnEggProfile, SpawnEggTable};
 pub use wear::{WearProfile, WearTable};
 
 /// 物品创造模式分类信息。
@@ -140,6 +142,7 @@ components_export![
     CanPlaceOn = "sc:can_place_on",
     CanDestroy = "sc:can_destroy",
     DurabilityCosts = "sc:durability_costs",
+    SpawnEgg = "sc:spawn_egg",
 ];
 
 impl ItemComponents {
@@ -174,6 +177,29 @@ impl ItemComponents {
             tag.insert("components", NbtValue::Compound(components));
         }
         tag
+    }
+
+    /// 持续使用的时长（tick）：新旧两种书写法统一到这里。
+    ///
+    /// Sustained-use duration in ticks, unifying both authoring forms.
+    ///
+    /// 旧版把 tick 直接写在 `minecraft:use_duration`（食物常见 32，蜂蜜瓶 40、
+    /// 干海带 16）；现代写法把它放进 `minecraft:use_modifiers.use_duration`
+    /// 且单位是**秒**（苹果 1.6s = 32 tick）。同一个语义有两种形态，读取必须
+    /// 合并——否则物品定义被较新版本包覆盖时时长会静默变成"缺失"。
+    ///
+    /// Legacy packs write ticks into `minecraft:use_duration` (foods commonly 32,
+    /// honey bottle 40, dried kelp 16); modern packs move it to
+    /// `minecraft:use_modifiers.use_duration` in **seconds** (apple 1.6s = 32
+    /// ticks). One semantic, two forms, so reading must merge them; otherwise a
+    /// definition overridden by a newer pack silently loses its duration.
+    pub fn use_duration_ticks(&self) -> Option<u32> {
+        match self {
+            ItemComponents::Map(map) => {
+                let ticks = component_use_duration_ticks(map);
+                (ticks > 0).then(|| ticks as u32)
+            }
+        }
     }
 
     /// 将已注册组件逐个转换为网络 NBT。
@@ -289,6 +315,27 @@ impl ItemComponentTable {
         }
     }
 
+    /// 写入或覆盖某个运行时 id 的组件定义。
+    ///
+    /// Insert or replace the component definition of one runtime id.
+    ///
+    /// 版本包编译路径（[`Self::build`]）之外的第二个入口：插件注册自定义物品、
+    /// 测试构造语义数据时使用；同样按网络运行时 id 直接索引。
+    ///
+    /// Second entry point besides compiling version packs ([`Self::build`]):
+    /// plugins registering custom items and tests building semantic data; the
+    /// table stays indexed directly by network runtime id.
+    ///
+    /// - `runtime_id`: 物品的网络运行时 id
+    /// - `components`: 组件容器
+    pub fn insert(&mut self, runtime_id: u16, components: ItemComponents) {
+        let mut entries = self.entries.write();
+        if entries.len() <= runtime_id as usize {
+            entries.resize(runtime_id as usize + 1, None);
+        }
+        entries[runtime_id as usize] = Some(components);
+    }
+
     /// 取出指定运行时 id 的组件副本；无定义时返回 `None`。
     ///
     /// Takes a copy of the components of the given runtime id; `None` when
@@ -331,6 +378,15 @@ impl ItemComponentTable {
         T: Component + serde::de::DeserializeOwned,
     {
         self.raw(runtime_id)?.get::<T>()
+    }
+
+    /// 持续使用的时长（tick）；物品未声明时返回 `None`。
+    ///
+    /// Sustained-use duration in ticks; `None` when the item declares none.
+    ///
+    /// - `runtime_id`: 物品的网络运行时 id
+    pub fn use_duration_ticks(&self, runtime_id: u16) -> Option<u32> {
+        self.raw(runtime_id)?.use_duration_ticks()
     }
 
     /// 表中槽位总数（含空洞）。
@@ -700,22 +756,6 @@ fn normalize_food(value: &mut NbtValue, data_driven: bool) {
         if !compound.contains_key("using_converts_to") {
             compound.insert("using_converts_to", NbtValue::String(String::new()));
         }
-    }
-}
-
-/// 将饱和度修饰符名称映射为数值。
-///
-/// Maps a saturation modifier name to its numeric value.
-///
-/// - `value`: 修饰符名称或已是数值的字符串
-fn saturation_modifier_value(value: &str) -> f32 {
-    match value {
-        "poor" => 0.1,
-        "low" => 0.3,
-        "normal" => 0.6,
-        "good" => 0.8,
-        "max" | "supernatural" => 1.2,
-        _ => value.parse::<f32>().unwrap_or(0.6),
     }
 }
 
@@ -1170,6 +1210,47 @@ mod tests {
     /// ship exactly the one `minecraft:durability` they declare. This is the same
     /// class as the existing legacy food items (`apple.json` already ships
     /// `minecraft:food` today).
+    /// 随包食物 JSON 必须真正解析出语义组件（回归：`apple.json` 缺
+    /// `can_always_eat`、蜂蜜瓶写数值型 `saturation_modifier` 时，整条
+    /// `minecraft:food` 会静默解析失败，物品变成"不可吃"）。
+    ///
+    /// Shipped food JSON must actually yield semantic components (regression:
+    /// `apple.json` omits `can_always_eat` and the honey bottle writes a numeric
+    /// `saturation_modifier`; either made the whole `minecraft:food` component
+    /// fail silently, turning the item inedible).
+    #[test]
+    fn shipped_food_json_yields_food_and_use_duration() {
+        let apple = parse_item(include_str!(
+            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/apple.json"
+        ));
+        let components = apple.components.as_ref().expect("apple components");
+        let food = components.get::<Food>().expect("apple food parses");
+        assert_eq!(food.nutrition, 4);
+        assert!(!food.can_always_eat);
+        // "low" => 0.3
+        assert!((food.saturation_modifier.ratio() - 0.3).abs() < 1e-6);
+        assert_eq!(components.use_duration_ticks(), Some(32));
+
+        let honey = parse_item(include_str!(
+            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla_1.14/items/honey_bottle.json"
+        ));
+        let components = honey.components.as_ref().expect("honey components");
+        let food = components.get::<Food>().expect("honey food parses");
+        assert!(food.can_always_eat);
+        assert_eq!(food.nutrition, 6);
+        // "poor" => 0.1
+        assert!((food.saturation_modifier.ratio() - 0.1).abs() < 1e-6);
+        assert_eq!(
+            food.using_converts_to
+                .as_ref()
+                .map(|ident| match ident {
+                    crate::ident::item_ident::MinecraftItemIdent::ItemName(name) => name.clone(),
+                }),
+            Some("glass_bottle".to_string())
+        );
+        assert_eq!(components.use_duration_ticks(), Some(40));
+    }
+
     #[test]
     fn legacy_tool_ships_durability_like_data_driven_items() {
         let tool = parse_item(include_str!(
@@ -1414,5 +1495,45 @@ mod tests {
             .and_then(|components| components.get::<component::Fuel>())
             .expect("coal should be fuel");
         assert_eq!(fuel.duration, 80.0);
+    }
+
+    /// 端到端探针：真实版本包编译出的组件表必须能按**网络运行时 id**查到
+    /// 苹果的 `minecraft:food` 与 `minecraft:use_duration`（`--ignored` 运行）。
+    ///
+    /// End-to-end probe: the table compiled from the real version pack must answer
+    /// for apple by its **network runtime id** (run with `--ignored`).
+    #[test]
+    #[ignore = "reads the real version pack; run with --ignored"]
+    fn real_version_pack_compiles_food_components() {
+        use crate::version_control::loader::VersionPackLoader;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../version_packs");
+        let versions = VersionPackLoader::new(root).get_versions();
+        let mut selected = versions
+            .into_iter()
+            .max_by_key(|version| version.manifest.protocol_version)
+            .expect("version pack");
+        let mut manager = MinecraftRuntimeManager::new(selected.take_runtime_id());
+        let mut packs = selected.take_behavior_packs();
+        packs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (_, pack) in packs {
+            manager.push_item_map(pack.items);
+        }
+
+        let mut table = ItemComponentTable::new();
+        table.build(&manager);
+        let apple = manager
+            .get_runtime_id("minecraft:apple")
+            .expect("apple runtime id") as u16;
+        let food = table
+            .get::<crate::item::component::Food>(apple)
+            .expect("apple food by network runtime id");
+        assert_eq!(food.nutrition, 4);
+        assert!((food.saturation_modifier.ratio() - 0.3).abs() < 1e-6);
+        // 苹果最终生效的是 `vanilla_1.20.50` 定义：时长写在
+        // `minecraft:use_modifiers.use_duration = 1.6`（秒）里。
+        assert_eq!(table.use_duration_ticks(apple), Some(32));
+        // The packet-side identity must agree: sc_item's ItemRegistry uses the same id space.
+        assert_eq!(apple, 285, "apple is item id 285 on the wire");
     }
 }

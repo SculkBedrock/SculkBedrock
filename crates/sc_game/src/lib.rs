@@ -33,6 +33,7 @@
 pub mod block;
 pub mod block_entity;
 pub mod damage;
+pub mod entity;
 pub mod furnace;
 pub mod hunger;
 pub mod inventory;

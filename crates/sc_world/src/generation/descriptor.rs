@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 /// Current built-in generator id.
 pub const BUILTIN_GENERATOR_ID: &str = "builtin_density_three_layer_v1";
 
+/// Version 6 corrects sandstone transitions for pack-defined sandy surfaces.
+pub const BUILTIN_ALGORITHM_VERSION: u32 = 9;
+
 /// 从所选 `noise_settings` 解析出的单元格格点设置：它们会改变地形输出，
 /// 因此属于语义身份的一部分。取值由地形准备流程填充。
 ///
@@ -105,7 +108,7 @@ impl GeneratorDescriptor {
     ) -> Self {
         Self {
             generator_id: BUILTIN_GENERATOR_ID.to_string(),
-            algorithm_version: 1,
+            algorithm_version: BUILTIN_ALGORITHM_VERSION,
             data_version: DATA_VERSION.to_string(),
             data_closure_fingerprint,
             registry_fingerprint,
@@ -129,7 +132,7 @@ impl GeneratorDescriptor {
     ) -> Self {
         Self {
             generator_id: BUILTIN_GENERATOR_ID.to_string(),
-            algorithm_version: 1,
+            algorithm_version: BUILTIN_ALGORITHM_VERSION,
             data_version: DATA_VERSION.to_string(),
             data_closure_fingerprint,
             registry_fingerprint,
@@ -261,11 +264,13 @@ mod tests {
         // Identical stored descriptor: admitted.
         assert_eq!(current.ensure_matches_stored(Some(&current)), Ok(()));
         // Same seed, changed semantics: refused with a field-level detail.
-        let drifted = GeneratorDescriptor { algorithm_version: 2, ..current.clone() };
-        assert!(matches!(
-            current.ensure_matches_stored(Some(&drifted)),
-            Err(GenerationContractError::DescriptorMismatch { .. })
-        ));
+        for old_version in [1, 2, 3, 4, 5, 6, 7, 8] {
+            let drifted = GeneratorDescriptor { algorithm_version: old_version, ..current.clone() };
+            assert!(matches!(
+                current.ensure_matches_stored(Some(&drifted)),
+                Err(GenerationContractError::DescriptorMismatch { .. })
+            ));
+        }
         // Different generator/seed entirely.
         let foreign = GeneratorDescriptor::builtin_overworld(43, 7, 9);
         assert!(matches!(

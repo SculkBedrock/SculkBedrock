@@ -35,11 +35,11 @@ pub use faults::{escalate_fact_to_connection_fault, ConnectionFault, PendingConn
 pub use hooks::{dispatch_intent_hooks, IntentSendEvent, IntentSendHook, IntentSendHooks};
 pub use input::PlayerInput;
 pub use intent::{
-    BlockAnimationCue, BlockBreakProgress, BlockBreakProgressCue, ClosePlayerInventory,
+    BlockAnimationCue, BlockBreakProgress, BlockBreakProgressCue, ClosePlayerInventory, HideEntityFromViewers, SpawnLivingEntity,
     CorrectBlockPrediction, CraftResponse, DespawnItemEntity, HurtEntity, IntentPayload,
     IntentReliability, MoveEntityAbsolute, MoveItemEntity, MovePlayer, NetworkIntent,
     OpenContainerWindow, OpenCraftingStation, OpenPlayerInventory, ParticleCue, PlayBlockAnimation,
-    PlayParticle, PlaySound, PlayerMoveMode, RemoveEntity, RespawnPlayer, ResyncInventory,
+    PlayParticle, PlaySound, PlayerMoveMode, RemoveEntity, RespawnPlayer, ResyncInventory, SyncUsingItem,
     SetEntityMotion, SoundCue, SpawnItemEntity, SyncAirSupply, SyncChestWindow, SyncFurnaceProgress,
     SyncFurnaceWindow, SyncHealth, SyncHunger, SyncPlayerSwimming, TakeItemEntity, UpdateBlock,
     SyncHeldItem, UpdateInventorySlot, UpdateItemStackSize,

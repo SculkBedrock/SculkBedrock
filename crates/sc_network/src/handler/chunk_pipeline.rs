@@ -16,7 +16,7 @@ use sc_world::chunk::ChunkPosition;
 use sc_world::chunk_executor::{TickHealth, WorldChunkExecutor};
 use sc_world::chunk_view::{
     AdmittedChunkBaseline, CachedChunk, ChunkCacheKey, ChunkSendSettings, ChunkView,
-    LevelChunkCache, MAX_ADMITTED_CHUNK_BASELINES,
+    ChunkViewData, LevelChunkCache, MAX_ADMITTED_CHUNK_BASELINES,
 };
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
 use sc_world::storage::{ChunkColumn, ChunkKey, WorldChunkProvider};
@@ -340,6 +340,9 @@ pub(crate) fn order_chunks(
                 HashSet::with_capacity(((radius * 2 + 1) as usize).pow(2));
             for x in -radius..=radius {
                 for z in -radius..=radius {
+                    if !ChunkViewData::is_in_chunk_view_radius(x, z, radius) {
+                        continue;
+                    }
                     let key =
                         ChunkKey::new(dimension, ChunkPosition::new(center.x + x, center.z + z));
                     in_radius.insert(key);
@@ -352,6 +355,9 @@ pub(crate) fn order_chunks(
                 }
             }
 
+            // 基岩版客户端在收到新的 NetworkChunkPublisherUpdate 后会立即卸载圆外区块（同 PowerNukkitX
+            // `removeOutOfRadiusChunks`）。服务端必须立刻将这些区块从 `used_chunks` / `delivery_ledger`
+            // 移除，确保玩家短时间内折返时会重新下发；`unloading` 宽限期仅延迟淘汰服务端网络字节缓存。
             let mut far = Vec::new();
             for key in data.used_chunks.iter() {
                 if !in_radius.contains(key) {
@@ -359,6 +365,9 @@ pub(crate) fn order_chunks(
                 }
             }
             for key in far {
+                data.used_chunks.remove(&key);
+                data.delivery_ledger.remove(&key);
+                data.refresh_required.remove(&key);
                 data.unloading.entry(key).or_insert(now + grace as u64);
             }
 
@@ -370,9 +379,6 @@ pub(crate) fn order_chunks(
             }
             for key in &expired {
                 data.unloading.remove(key);
-                data.used_chunks.remove(key);
-                data.delivery_ledger.remove(key);
-                data.refresh_required.remove(key);
             }
 
             let mut refresh = std::mem::take(&mut data.refresh_required);
@@ -413,7 +419,14 @@ pub(crate) fn order_chunks(
                 {
                     return;
                 }
-                let radius = (task_view.read().radius.max(1) * 16) as u32;
+                let (pub_center, radius) = {
+                    let data = task_view.read();
+                    // 以当前视图中心区块的中点为圆心，并额外留出 1 区块（16 格）安全裕量，
+                    // 确保圆形 `desired_chunks` (dx^2 + dz^2 <= r^2) 中所有区块的四个角都严格
+                    // 落在客户端 NetworkChunkPublisherUpdate 接收圆内，绝不因边缘裁剪被客户端静默丢弃。
+                    let pub_radius = ((data.radius.max(1) + 1) * 16) as u32;
+                    (data.center, pub_radius)
+                };
                 let position = task_world
                     .get_component::<Transform>(&entity)
                     .map(|tf| tf.inner.read().position)
@@ -421,9 +434,9 @@ pub(crate) fn order_chunks(
                 let result = connection
                     .send_packet_with_checked_outcome(
                         NetworkChunkPublisherUpdate {
-                            x: position.x.floor() as i32,
+                            x: pub_center.x * 16 + 8,
                             y: position.y.floor() as i32,
-                            z: position.z.floor() as i32,
+                            z: pub_center.z * 16 + 8,
                             radius,
                             saved_chunks: Vec::new(),
                         },
@@ -668,6 +681,25 @@ fn release_key(view: &ChunkView, epoch: u64, key: &ChunkKey) {
     }
 }
 
+/// 释放 in-flight 标记并在区块仍处于当前有效视野且尚未发送时立即回队，
+/// 避免因发布器更新/预算延迟导致区块干等下一个 `reorder_interval`（20 tick）。
+fn release_and_requeue_key(view: &ChunkView, epoch: u64, key: &ChunkKey) {
+    let mut data = view.inner.write();
+    if data.in_flight.get(key).copied() == Some(epoch) {
+        data.in_flight.remove(key);
+    }
+    if data.epoch == epoch
+        && data.desired_chunks.contains(key)
+        && (!data.used_chunks.contains(key) || data.refresh_required.contains(key))
+        && !data.in_flight.contains_key(key)
+    {
+        let dx = (i64::from(key.position.x) - i64::from(data.center.x)).unsigned_abs();
+        let dz = (i64::from(key.position.z) - i64::from(data.center.z)).unsigned_abs();
+        let dist = dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz));
+        data.load_queue.insert((dist, *key));
+    }
+}
+
 /// Snapshot the context under a short read guard. Returning `None` drops that
 /// guard before callers acquire the write lock to release stale work.
 fn chunk_view_context(view: &ChunkView, epoch: u64) -> Option<(MinecraftWorldId, i32)> {
@@ -748,7 +780,7 @@ async fn process_and_send_chunk(
             _ = tokio::time::sleep(PREPARE_KEY_BUDGET) => None,
         };
         let Some(result) = loaded else {
-            release_key(&view, epoch, &key);
+            release_and_requeue_key(&view, epoch, &key);
             return;
         };
         let outcome = match result {
@@ -856,7 +888,7 @@ async fn process_and_send_chunk(
         return;
     };
     let Some(payload_permit) = send_budget.try_reserve(payload.len()) else {
-        release_key(&view, epoch, &key);
+        release_and_requeue_key(&view, epoch, &key);
         return;
     };
 
@@ -925,6 +957,10 @@ async fn process_and_send_chunk(
         Ok(PacketSendOutcome::Queued) => {
             WINDOW_CHUNKS_SENT.fetch_add(1, Ordering::Relaxed);
             TOTAL_CHUNKS_SENT.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(PacketSendOutcome::BudgetDeferred) | Ok(PacketSendOutcome::StaleContent) => {
+            release_and_requeue_key(&view, epoch, &key);
+            return;
         }
         _ => {
             release_key(&view, epoch, &key);
@@ -1120,5 +1156,25 @@ mod tests {
         assert!(!data.in_flight.contains_key(&key));
         assert_eq!(data.send_lease, None);
         assert_eq!(data.epoch, stale_epoch + 1);
+    }
+
+    #[test]
+    fn release_and_requeue_restores_deferred_desired_chunk_immediately() {
+        let world_id = MinecraftWorldId::random();
+        let view = ChunkView::new(world_id, 0, 1, ChunkPosition::new(0, 0));
+        let key = ChunkKey::new(0, ChunkPosition::new(1, 1));
+        let epoch = {
+            let mut data = view.write();
+            assert!(data.update_view(2, ChunkPosition::new(0, 0)));
+            let epoch = data.epoch;
+            data.in_flight.insert(key, epoch);
+            epoch
+        };
+
+        release_and_requeue_key(&view, epoch, &key);
+
+        let data = view.read();
+        assert!(!data.in_flight.contains_key(&key));
+        assert!(data.load_queue.contains(&(2, key)));
     }
 }

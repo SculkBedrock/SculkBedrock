@@ -28,7 +28,10 @@ use crate::block::{
     OpenInventoryRequest, PlaceBlockRequest, StartBreakRequest,
 };
 use crate::inventory::crafting::CraftRequestEvent;
-use crate::item::{item_drop_tick, item_pickup_tick, ItemDropStore};
+use crate::item::{
+    item_drop_tick, item_pickup_tick, ItemBiteEvent, ItemDropStore, ReleaseItemUseRequest,
+    StartItemUseRequest,
+};
 use crate::movement::{movement_broadcast, movement_input_drain, movement_physics, PlayerMovement};
 use crate::net::{
     flush_pending_inventory_resync, IntentPublisher, IntentReliability, IntentSendHooks,
@@ -72,6 +75,18 @@ pub enum GameEvents {
     CloseInventoryRequest(CloseInventoryRequest),
     RespawnRequest(RespawnRequest),
     CraftRequestEvent(CraftRequestEvent),
+    /// 开始持续使用手持物品（进食等）。
+    ///
+    /// Started a sustained held-item use (eating and friends).
+    StartItemUseRequest(StartItemUseRequest),
+    /// 停止使用手持物品。
+    ///
+    /// Stopped using the held item.
+    ReleaseItemUseRequest(ReleaseItemUseRequest),
+    /// 客户端宣告咽下一口（`minecraft:food` 的结算信号）。
+    ///
+    /// The client declared one swallowed bite (the `minecraft:food` settlement signal).
+    ItemBiteEvent(ItemBiteEvent),
 }
 
 pub struct SCGamePlugin;
@@ -93,6 +108,10 @@ impl Plugin for SCGamePlugin {
             .insert_resource(ItemDropStore::default())
             // Block-entity identities ((world, pos) -> process entity).
             .insert_resource(crate::block_entity::BlockEntityIndex::default())
+            // (world, chunk) -> 纳管实体：可见集索引，有界且可重算（丢了只导致一次重算）。
+            // (world, chunk) -> managed entities: the bounded, recomputable visibility
+            // index (losing it only costs a recompute).
+            .insert_resource(crate::entity::visibility::ChunkEntityIndex::default())
             // Break drop idempotency receipts.
             .insert_resource(BreakSettlementReceipts::default())
             .insert_resource(IntentSendHooks::default())
@@ -120,6 +139,11 @@ impl Plugin for SCGamePlugin {
                 sc_utils::schedule::SCMovementInput,
                 flush_pending_inventory_resync,
             )
+            // 可见集同步：消费上一 tick 末的已送达区块与实体位置，因此本 tick 的
+            // intro/outro 一定早于同 tick 的状态广播（顺序是设计的一部分）。
+            // Visibility sync: it consumes last tick's delivered chunks and entity
+            // positions, so this tick's intro/outro precede its state broadcasts.
+            .add_systems(sc_utils::schedule::SCMovementInput, crate::entity::viewer_sync)
             .add_systems(sc_ecs::schedule::Update, movement_physics)
             .add_systems(sc_ecs::schedule::Update, item_drop_tick)
             // Pick up settled drops by player AABB.
@@ -138,6 +162,7 @@ impl Plugin for SCGamePlugin {
             // breaks itself when time expires.
             .add_systems(sc_ecs::schedule::Update, crate::block::advance_block_break)
             .add_systems(sc_utils::schedule::SCMovementBroadcast, movement_broadcast)
+            .add_systems(sc_ecs::schedule::PostUpdate, crate::entity::removal_tick)
             .add_systems(sc_ecs::schedule::PostUpdate, block_changed_to_outbox)
             // (Game events register via `GameEvents::add_events` above.)
             .add_systems(
@@ -149,6 +174,11 @@ impl Plugin for SCGamePlugin {
                     crate::block::handle_break_block,
                     crate::block::handle_place_block,
                     crate::block::handle_held_slot_changed,
+                    // 持续使用（首版=食物）：先开始，再结束；同一 tick 内有序。
+                    crate::item::handle_start_item_use,
+                    crate::item::handle_release_item_use,
+                    // 每咽下一口由 ActorEvent(FEED) 上报：真正的结算信号。
+                    crate::item::handle_item_bite,
                     crate::block::resolve_block_placement_reservations,
                     crate::block::handle_open_inventory,
                     crate::block::handle_close_inventory,
@@ -785,6 +815,48 @@ mod tests {
         assert!(app
             .world()
             .get_resource::<Events<CraftRequestEvent>>()
+            .is_some());
+        // 物品使用三件套：漏注册时 `world.send_event` 会静默返回 `None`，
+        // 于是"包解出来了、玩法层什么也没发生"。这里同时验证发送路径。
+        //
+        // The three item-use events: when one is unregistered, `world.send_event`
+        // silently returns `None` — packets decode while gameplay stays inert. Assert
+        // the buffers and the send path together.
+        assert!(app
+            .world()
+            .get_resource::<Events<StartItemUseRequest>>()
+            .is_some());
+        assert!(app
+            .world()
+            .get_resource::<Events<ReleaseItemUseRequest>>()
+            .is_some());
+        assert!(app
+            .world()
+            .get_resource::<Events<ItemBiteEvent>>()
+            .is_some());
+        let entity = app.world().spawn(sc_utils::components::DisplayName("events".to_string()));
+        assert!(app
+            .world()
+            .send_event(StartItemUseRequest {
+                entity,
+                slot: 0,
+                item_runtime_id: 285,
+            })
+            .is_some());
+        assert!(app
+            .world()
+            .send_event(ReleaseItemUseRequest {
+                entity,
+                slot: 0,
+                item_runtime_id: 285,
+            })
+            .is_some());
+        assert!(app
+            .world()
+            .send_event(ItemBiteEvent {
+                entity,
+                item_runtime_id: 285,
+            })
             .is_some());
     }
 }

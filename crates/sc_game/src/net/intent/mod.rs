@@ -35,6 +35,7 @@ pub mod block;
 pub mod crafting;
 pub mod damage;
 pub mod effects;
+pub mod entity;
 pub mod inventory;
 pub mod item;
 pub mod player;
@@ -46,12 +47,13 @@ pub use crafting::{CraftResponse, OpenCraftingStation};
 pub use damage::{HurtEntity, SyncHealth, SyncHunger};
 pub use effects::{
     BlockAnimationCue, BlockBreakProgress, BlockBreakProgressCue, ParticleCue, PlayBlockAnimation,
-    PlayParticle, PlaySound, SoundCue,
+    PlayParticle, PlaySound, SoundCue, SyncUsingItem,
 };
 pub use inventory::{
     ClosePlayerInventory, OpenContainerWindow, OpenPlayerInventory, ResyncInventory, SyncChestWindow,
     SyncFurnaceProgress, SyncFurnaceWindow, SyncHeldItem, UpdateInventorySlot,
 };
+pub use entity::{HideEntityFromViewers, SpawnLivingEntity};
 pub use item::{
     DespawnItemEntity, MoveItemEntity, SpawnItemEntity, TakeItemEntity, UpdateItemStackSize,
 };
@@ -148,6 +150,14 @@ pub enum NetworkIntent {
     SpawnItemEntity(SpawnItemEntity),
     MoveItemEntity(MoveItemEntity),
     DespawnItemEntity(DespawnItemEntity),
+    /// 生成一个非玩家实体（`/summon`、刷怪蛋）。
+    ///
+    /// Spawns a non-player entity (`/summon`, spawn eggs).
+    SpawnLivingEntity(SpawnLivingEntity),
+    /// 撤销若干玩家对一个实体的可见性（实体仍在世界里）。
+    ///
+    /// Revokes visibility of an entity for specific players (the entity survives).
+    HideEntityFromViewers(HideEntityFromViewers),
     /// 物品合并后同步幸存者的新堆叠数。
     ///
     /// Sync a survivor's new stack count after item merge.
@@ -202,6 +212,7 @@ pub enum NetworkIntent {
     ///
     /// Sync player swimming state to the player and same-world viewers.
     SyncPlayerSwimming(SyncPlayerSwimming),
+    SyncUsingItem(SyncUsingItem),
     /// 同步玩家氧气值与呼吸状态给玩家本人及同世界观看者。
     ///
     /// Sync player air supply and breathing state to the player and same-world viewers.

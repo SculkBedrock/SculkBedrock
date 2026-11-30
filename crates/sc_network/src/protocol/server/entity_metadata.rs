@@ -61,7 +61,12 @@ pub mod EntityFlags {
     pub const SNEAKING: u8 = 1;
     pub const RIDING: u8 = 2;
     pub const SPRINTING: u8 = 3;
-    pub const ACTION: u8 = 4;
+    /// 使用物品中（客户端据此播放举到嘴边的动作与咀嚼循环音）。官方枚举名
+    /// `ActorFlags.USING_ITEM`（旧称 ACTION）。
+    ///
+    /// Using an item: drives the client's held-to-mouth pose and chewing loop.
+    /// Officially `ActorFlags.USING_ITEM` (previously exposed here as ACTION).
+    pub const USING_ITEM: u8 = 4;
     pub const INVISIBLE: u8 = 5;
     pub const TEMPTED: u8 = 6;
     pub const INLOVE: u8 = 7;
