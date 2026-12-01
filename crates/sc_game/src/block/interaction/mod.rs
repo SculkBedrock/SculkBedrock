@@ -1694,6 +1694,59 @@ mod tests {
         assert!(world.get_component::<BreakingState>(&entity).is_none());
     }
 
+    /// 创造模式 `START_BREAK` 必须立即入队破坏，不挂载 `BreakingState`、不发
+    /// `BlockBreakProgress` 进度条，且同批紧随的 `PREDICT_DESTROY_BLOCK` 不会误回滚。
+    #[test]
+    fn creative_start_break_lands_immediately_without_progress_bar() {
+        use sc_utils::game::gamemode::Gamemode;
+
+        let (world, entity, _) = mining_world();
+        let mut data = sc_utils::world::client_data::MinecraftClientData::default();
+        data.gamemode = Gamemode::Creative;
+        world.add_component(
+            &entity,
+            sc_utils::game::client::MinecraftClient::new(entity, world.clone(), data),
+        );
+
+        let position = BlockPosition::new(0, 64, 0);
+        enqueue(&world, entity, MiningAction::Start { position, face: 1 });
+        enqueue(
+            &world,
+            entity,
+            MiningAction::Break {
+                position,
+                face: 1,
+                require_breaking_state: true,
+            },
+        );
+        drain(&world);
+
+        assert!(
+            !world.get_resource::<BlockChangeQueue>().unwrap().is_empty(),
+            "creative START_BREAK must enqueue block break immediately"
+        );
+        assert!(
+            world.get_component::<BreakingState>(&entity).is_none(),
+            "creative break must not attach BreakingState"
+        );
+        let intents = world
+            .get_resource_mut::<NetworkOutbox>()
+            .unwrap()
+            .drain();
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, NetworkIntent::BlockBreakProgress(_))),
+            "creative break must not emit BLOCK_START_BREAK progress bar: {intents:?}"
+        );
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, NetworkIntent::CorrectBlockPrediction(_))),
+            "creative PREDICT_DESTROY_BLOCK after START_BREAK must not roll back: {intents:?}"
+        );
+    }
+
     /// Releasing far too early still cancels: nothing breaks.
     #[test]
     fn abort_beyond_tolerance_still_cancels() {

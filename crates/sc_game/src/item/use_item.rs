@@ -63,8 +63,9 @@ use sc_packloader::item::ItemComponentTable;
 use sc_item::{ItemRegistry, ItemStack, PlayerInventory};
 
 use crate::net::{
-    IntentPublisher, NetworkOutbox, PendingConnectionFaults, PendingInventoryResync, PlaySound,
-    SoundCue, SyncHeldItem, SyncHunger, SyncUsingItem, UpdateInventorySlot,
+    BroadcastEntityFeed, IntentPublisher, NetworkOutbox, PendingConnectionFaults,
+    PendingInventoryResync, PlaySound, SoundCue, SyncHeldItem, SyncHunger, SyncUsingItem,
+    UpdateInventorySlot,
 };
 
 /// 一次 tick 的时长（服务端 20 TPS）。
@@ -309,18 +310,21 @@ fn bite_item_use(world: &World, event: &ItemBiteEvent, publisher: &mut IntentPub
         );
         return;
     }
+    // 参照 PowerNukkitX `ActorEventHandler`：基岩版客户端在进食过程中持续上报
+    // `EntityEvent(FEED)`，服务端需校验后回传给本人并广播给同世界观察者，
+    // 客户端收到回传后才会播放咀嚼音效（`random.eat`）与食物碎屑粒子。
+    publish_feed_broadcast(world, &event.entity, state.item_runtime_id, publisher);
     if !state.elapsed_enough() {
         log::debug!(
-            "[item-use] feed too early: elapsed {}ms < required {}ms",
+            "[item-use] chewing feed: elapsed {}ms < required {}ms",
             state.started_at.elapsed().as_millis(),
             state.required.as_millis()
         );
-        push_held_item(world, &event.entity, state.slot, publisher);
         return;
     }
     if !settle_use(world, &event.entity, &state, publisher) {
-        // 没吃下去（多半是吃饱了）也要继续嚼：保留计时与 USING_ITEM，
-        // 松手时由 ITEM_RELEASE 收尾。
+        end_item_use(world, &event.entity, publisher);
+        publish_hunger_sync(world, &event.entity, publisher);
         return;
     }
     rearm_item_use(world, &event.entity, &state, publisher);
@@ -413,14 +417,14 @@ fn begin_item_use(
         log::debug!("[item-use] start refused: gamemode does not eat");
         return false;
     }
-    // 饱食度不在这里把关：按住时客户端会持续咀嚼（FEED 一个接一个到来），
-    // USING_ITEM 位驱动客户端自己演出连贯的进食动作与循环音；能不能吃下去
-    // 由结算时的 `can_eat` 判定，所以吃饱时也照样"空嚼"，与原版观感一致。
-    //
-    // Hunger is not gated here: while the button is held the client keeps chewing
-    // (FEED after FEED), and the USING_ITEM bit lets the client render one continuous
-    // eating action with its looped sound. Whether a bite goes down is decided by
-    // `can_eat` at settlement, so a full player still chews, as it looks in vanilla.
+    // 参照 PowerNukkitX `Item::foodOnClickAir`：满饱食度且非 `can_always_eat` 食物时
+    // 直接拒绝进入使用状态（不置 `USING_ITEM=true`），并同步饱食度与手持物品让客户端立即收敛。
+    if !crate::hunger::can_eat(world, &request.entity, profile.can_always_eat) {
+        log::debug!("[item-use] start refused: food bar is full");
+        publish_hunger_sync(world, &request.entity, publisher);
+        push_held_item(world, &request.entity, request.slot, publisher);
+        return false;
+    }
     log::debug!(
         "[item-use] start: item={} slot={} ticks={}",
         stack.runtime_id,
@@ -476,8 +480,14 @@ fn finish_item_use(
         );
         return;
     }
+    // 参照 PowerNukkitX `InventoryTransactionHandler` (ITEM_RELEASE):
+    // 若已用满进食时长，松手释放时也完成一次结算，防止客户端未再发最后一条 FEED 导致吞口。
+    if state.elapsed_enough() {
+        let _ = settle_use(world, &request.entity, &state, publisher);
+        return;
+    }
     log::debug!(
-        "[item-use] release stops the use: elapsed {}ms of {}ms",
+        "[item-use] release stops the use early: elapsed {}ms of {}ms",
         state.started_at.elapsed().as_millis(),
         state.required.as_millis()
     );
@@ -706,6 +716,26 @@ fn publish_using_item_flag(world: &World, entity: &EntityId, publisher: &mut Int
         return;
     };
     publisher.publish(SyncUsingItem { entity_id: actor.0 });
+}
+
+/// 广播进食咀嚼 `EntityEvent(FEED)` 给本人与同世界观察者（驱动咀嚼音效与食物碎屑粒子）。
+fn publish_feed_broadcast(
+    world: &World,
+    entity: &EntityId,
+    item_runtime_id: u16,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    let Some(actor) = world.get_component::<sc_entity::MinecraftEntityId>(entity) else {
+        return;
+    };
+    let Some(world_id) = world.get_component::<sc_world::manager::MinecraftWorldId>(entity) else {
+        return;
+    };
+    publisher.publish(BroadcastEntityFeed {
+        world_id: (*world_id).clone(),
+        entity_id: actor.0,
+        data: (item_runtime_id as i32) << 16,
+    });
 }
 
 /// 在玩家脚下发一条语义音效。
@@ -1165,21 +1195,33 @@ mod tests {
         );
     }
 
-    /// 提前松手永不结算：`ITEM_RELEASE` 只表示"停止使用"，吃完归 FEED 管。
-    ///
-    /// Releasing never settles: `ITEM_RELEASE` only means "stopped using"; FEED owns
-    /// completion.
+    /// `ITEM_RELEASE` 达到食用时长时结算一次（参照 PowerNukkitX
+    /// `InventoryTransactionHandler`）；未达到时长时仅取消使用、不消费物品。
     #[test]
-    fn release_never_settles() {
+    fn release_settles_only_after_duration_elapsed() {
         let (world, entity) = world_with(Gamemode::Survival, 10.0, 0.0);
         let inventory = inventory_of(&world, &entity);
-        inventory.set(0, ItemStack::new(APPLE, 1));
+        inventory.set(0, ItemStack::new(APPLE, 2));
         assert!(start(&world, &entity, 0, APPLE));
-        // 计时早已足够，但没有 FEED 就不能凭空吃一口。
-        age(&world, &entity, Duration::from_millis(5_000));
+        // 未到时长松手：只取消，不结算。
+        age(&world, &entity, Duration::from_millis(500));
         release(&world, &entity, 0, APPLE);
-        assert_eq!(hunger_of(&world, &entity), 10.0, "no FEED, no bite");
+        assert_eq!(hunger_of(&world, &entity), 10.0, "early release does not settle");
+        assert_eq!(inventory.get(0).map(|stack| stack.count), Some(2));
+        assert!(world.get_component::<UsingItemState>(&entity).is_none());
+
+        // 达到时长松手：结算一口并结束使用。
+        assert!(start(&world, &entity, 0, APPLE));
+        age(&world, &entity, Duration::from_millis(1_700));
+        let intents = release(&world, &entity, 0, APPLE);
+        assert_eq!(hunger_of(&world, &entity), 14.0, "elapsed release settles once");
         assert_eq!(inventory.get(0).map(|stack| stack.count), Some(1));
+        assert!(world.get_component::<UsingItemState>(&entity).is_none());
+        assert_eq!(
+            count(&intents, |i| matches!(i, NetworkIntent::PlaySound(_))),
+            1,
+            "completed release burps once: {intents:?}"
+        );
     }
 
     #[test]
@@ -1187,24 +1229,44 @@ mod tests {
         let (world, entity) = world_with(Gamemode::Survival, 20.0, 0.0);
         let inventory = inventory_of(&world, &entity);
         inventory.set(0, ItemStack::new(APPLE, 1));
-        // 满饥饿仍可进入使用状态（客户端要能连贯地嚼），但结算必须拒绝：
-        // 物品与饱食度都不动。
-        assert!(start(&world, &entity, 0, APPLE), "still starts, it just chews");
-        age(&world, &entity, Duration::from_millis(1_700));
-        let plain = bite(&world, &entity, APPLE);
+        // 参照 PowerNukkitX `Item::foodOnClickAir`：满饥饿时普通食物不能起手进食，
+        // 立刻回推 SyncHunger + SyncHeldItem，不置位 USING_ITEM。
+        let mut outbox = NetworkOutbox::default();
+        let started = {
+            let mut publisher = IntentPublisher::new(&mut outbox);
+            begin_item_use(
+                &world,
+                &StartItemUseRequest { entity, slot: 0, item_runtime_id: APPLE },
+                &mut publisher,
+            )
+        };
+        assert!(!started, "full hunger must refuse plain food at start");
+        assert!(world.get_component::<UsingItemState>(&entity).is_none());
+        let plain = outbox.drain();
         assert_eq!(inventory.get(0).map(|stack| stack.count), Some(1), "nothing eaten");
         assert_eq!(hunger_of(&world, &entity), 20.0);
         assert_eq!(
+            count(&plain, |i| matches!(i, NetworkIntent::SyncHunger(_))),
+            1,
+            "refused start syncs hunger: {plain:?}"
+        );
+        assert_eq!(
             count(&plain, |i| matches!(i, NetworkIntent::SyncHeldItem(_))),
             1,
-            "the refused bite corrects the client: {plain:?}"
+            "refused start corrects held item: {plain:?}"
         );
+        assert_eq!(
+            count(&plain, |i| matches!(i, NetworkIntent::SyncUsingItem(_))),
+            0,
+            "refused start must not raise USING_ITEM: {plain:?}"
+        );
+
         inventory.set(0, ItemStack::new(HONEY, 1));
         assert!(start(&world, &entity, 0, HONEY), "can_always_eat still starts");
         age(&world, &entity, Duration::from_millis(2_100));
         let intents = bite(&world, &entity, HONEY);
         assert_eq!(inventory.get(0).map(|stack| stack.runtime_id), Some(BOTTLE));
-        // 饥饿已满仍会补饱和度（原版：吃饱后再吃金胡萝卜依然有效），
+        // 饥饿已满仍会补饱和度（原版：吃饱后再吃金胡萝卜/蜂蜜依然有效），
         // 因此饥饿同步照发，但饥饿值不变。
         assert_eq!(hunger_of(&world, &entity), 20.0, "hunger stays capped");
         // 6 * 0.1 * 2 = 1.2
@@ -1217,22 +1279,25 @@ mod tests {
         assert_eq!(
             count(&intents, |i| matches!(i, NetworkIntent::PlaySound(_))),
             1,
-            "a swallowed item burps; the client loops the chewing itself"
+            "a swallowed item burps: {intents:?}"
         );
     }
 
-    /// 拒绝一口必须回推权威手持物品：否则客户端停在本地预测的错误数量上
-    /// （"饱食度满了还在吃"的观感来源）。
-    ///
-    /// Refusing a bite must push the authoritative held item back; otherwise the
-    /// client stays on its locally predicted count — the source of the "still eating
-    /// at a full food bar" impression.
+    /// 咀嚼中途饱食度变满（如外部效果/指令回满）时，结算拒绝必须回推权威手持物品、
+    /// 同步饥饿值并立即结束 `UsingItemState`（关闭 `USING_ITEM` 标志）。
     #[test]
     fn refusing_a_bite_pushes_the_held_item_back() {
-        let (world, entity) = world_with(Gamemode::Survival, 20.0, 0.0);
+        let (world, entity) = world_with(Gamemode::Survival, 16.0, 0.0);
         let inventory = inventory_of(&world, &entity);
         inventory.set(0, ItemStack::new(APPLE, 3));
-        assert!(start(&world, &entity, 0, APPLE), "full hunger still chews");
+        assert!(start(&world, &entity, 0, APPLE));
+        // 模拟进食中途饱食度被其他机制补满。
+        world
+            .get_component::<EntityAttributes>(&entity)
+            .expect("attributes")
+            .get_mut(EntityAttributes::MAX_HUNGER)
+            .expect("hunger")
+            .current_value = 20.0;
         age(&world, &entity, Duration::from_millis(1_700));
         let intents = bite(&world, &entity, APPLE);
         assert_eq!(
@@ -1240,11 +1305,53 @@ mod tests {
             1,
             "one correction push: {intents:?}"
         );
-        let NetworkIntent::SyncHeldItem(held) = &intents[0] else {
-            unreachable!()
-        };
+        assert_eq!(
+            count(&intents, |i| matches!(i, NetworkIntent::SyncHunger(_))),
+            1,
+            "refused bite syncs hunger: {intents:?}"
+        );
+        assert_eq!(
+            count(&intents, |i| matches!(i, NetworkIntent::SyncUsingItem(_))),
+            1,
+            "refused bite lowers USING_ITEM: {intents:?}"
+        );
+        assert!(world.get_component::<UsingItemState>(&entity).is_none());
+        let held = intents
+            .iter()
+            .find_map(|i| match i {
+                NetworkIntent::SyncHeldItem(h) => Some(h),
+                _ => None,
+            })
+            .expect("SyncHeldItem present");
         assert_eq!(held.stack.count, 3, "the correction carries the real count");
         assert_eq!(inventory.get(0).map(|stack| stack.count), Some(3));
+    }
+
+    /// 咀嚼中途的 `FEED` 必须广播 `BroadcastEntityFeed`（触发客户端咀嚼音效与食物碎屑粒子），
+    /// 且不提前消费物品、不打断进食状态。
+    #[test]
+    fn mid_chew_feed_broadcasts_entity_feed_without_consuming() {
+        let (world, entity) = world_with(Gamemode::Survival, 10.0, 0.0);
+        let inventory = inventory_of(&world, &entity);
+        inventory.set(0, ItemStack::new(APPLE, 2));
+        assert!(start(&world, &entity, 0, APPLE));
+        age(&world, &entity, Duration::from_millis(400));
+        let intents = bite(&world, &entity, APPLE);
+        assert_eq!(
+            count(&intents, |i| matches!(i, NetworkIntent::BroadcastEntityFeed(_))),
+            1,
+            "mid-chew FEED must echo BroadcastEntityFeed: {intents:?}"
+        );
+        let feed = intents
+            .iter()
+            .find_map(|i| match i {
+                NetworkIntent::BroadcastEntityFeed(f) => Some(f),
+                _ => None,
+            })
+            .expect("BroadcastEntityFeed present");
+        assert_eq!(feed.data, (APPLE as i32) << 16);
+        assert_eq!(inventory.get(0).map(|stack| stack.count), Some(2));
+        assert!(world.get_component::<UsingItemState>(&entity).is_some());
     }
 
     /// 非使用类物品（剑/方块之外的手持物右键）不该产生任何出站意图。

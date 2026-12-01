@@ -282,6 +282,13 @@ fn report_outbox_consumer_gone(pending: usize) {
     );
 }
 
+static ATTRIBUTE_SYNC_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+#[inline]
+fn next_attribute_sync_frame() -> i64 {
+    ATTRIBUTE_SYNC_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Hunger-only attribute subset for `SyncHunger` (hunger / saturation /
 /// exhaustion entries; the client merges by name). `None` when any entry
 /// is missing (fail-closed: no partial-bar sync).
@@ -304,7 +311,7 @@ fn hunger_attributes_packet(
     Some(crate::protocol::server::entity::UpdateAttributes {
         entity_id: sc_entity::MinecraftEntityId(entity_id),
         attributes: subset,
-        frame: 0,
+        frame: next_attribute_sync_frame(),
     })
 }
 
@@ -1129,7 +1136,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 let packet = crate::protocol::server::entity::UpdateAttributes {
                     entity_id: sc_entity::MinecraftEntityId(entity_id),
                     attributes: (*attributes).clone(),
-                    frame: 0,
+                    frame: next_attribute_sync_frame(),
                 };
                 // Self first (own health bar), then same-world viewers.
                 if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
@@ -1287,6 +1294,32 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                         .unwrap_or(false);
                     if !is_self {
                         sends.push((*player, OutPacket::SetEntityData(packet.clone())));
+                    }
+                }
+            }
+            NetworkIntent::BroadcastEntityFeed(sc_game::net::BroadcastEntityFeed {
+                world_id,
+                entity_id,
+                data,
+            }) => {
+                // 参照 PowerNukkitX `ActorEventHandler`：把校验后的 `EntityEvent(FEED)`
+                // 回发给进食玩家本人并广播给同世界观察者，触发客户端咀嚼音效与食物碎屑粒子。
+                let packet = EntityEvent {
+                    entity_runtime_id: entity_id,
+                    event_type: actor_event::FEED,
+                    data,
+                    fire_at_position: None,
+                };
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    sends.push((player, OutPacket::EntityEvent(packet.clone())));
+                }
+                for player in players.iter().filter(|p| same_world(&world, p, &world_id)) {
+                    let is_self = world
+                        .get_component::<MinecraftEntityId>(player)
+                        .map(|id| id.0 == entity_id)
+                        .unwrap_or(false);
+                    if !is_self {
+                        sends.push((*player, OutPacket::EntityEvent(packet.clone())));
                     }
                 }
             }
@@ -1584,6 +1617,9 @@ fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
             entity_id, ..
         })
         | NetworkIntent::SyncUsingItem(sc_game::net::SyncUsingItem { entity_id })
+        | NetworkIntent::BroadcastEntityFeed(sc_game::net::BroadcastEntityFeed {
+            entity_id, ..
+        })
         | NetworkIntent::SyncAirSupply(sc_game::net::SyncAirSupply { entity_id, .. })
         | NetworkIntent::ClosePlayerInventory(sc_game::net::ClosePlayerInventory {
             entity_id,

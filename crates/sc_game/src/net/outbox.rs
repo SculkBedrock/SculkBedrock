@@ -460,6 +460,7 @@ fn is_coalescing_barrier(intent: &NetworkIntent) -> bool {
         | NetworkIntent::CraftResponse(_)
         | NetworkIntent::HurtEntity(_)
         | NetworkIntent::SyncHealth(_)
+        | NetworkIntent::SyncHunger(_)
         | NetworkIntent::OpenCraftingStation(_) => true,
         _ => false,
     }

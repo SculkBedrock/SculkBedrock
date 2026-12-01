@@ -209,33 +209,34 @@ pub(super) fn start_break(
     let target = Some(target_snapshot.state);
     // Hand snapshot (by value; empty hands take default; live enchant path is 0, see hand_snapshot).
     let profile = mining_profile_with_hand(world, target_snapshot.state, &hand);
-    // Creative never reads mining times (stock creative breaks bedrock; no drops either).
+    // Creative breaks immediately: never reads mining times, never attaches
+    // BreakingState, and never emits BLOCK_START_BREAK crack progress.
     if creative {
         world.remove_component::<BreakingState>(&request.entity);
-        world.add_component(
-            &request.entity,
-            BreakingState {
-                position: Some(request.position),
-                face: request.face,
-                target,
-                required_ticks: 1,
-                elapsed_ticks: 0,
-                world_id: Some(world_id.as_ref().clone()),
-                context_epoch: epoch,
-                incarnation: target_snapshot.incarnation,
+        let initial_damage = world
+            .get_component::<sc_item::PlayerInventory>(&request.entity)
+            .and_then(|inv| inv.get(inv.selected_slot() as usize))
+            .map(|s| s.damage)
+            .unwrap_or(0);
+        let admitted = queue.try_push_break(
+            BlockChange {
+                world_id: world_id.as_ref().clone(),
+                position: request.position,
+                layer: 0,
+                state: BlockRuntimeId(sc_world::block_dictionary::air_runtime_id()),
+                cause: BlockChangeCause::Player(request.entity),
+                flags: update_flags::DEFAULT,
+            },
+            target_snapshot,
+            BlockBreakContext {
                 hand,
-                creative,
-                started_at: Some(Instant::now()),
+                creative: true,
+                initial_damage,
             },
         );
-        emit_break_progress(
-            &world,
-            outbox,
-            &request.entity,
-            crate::net::BlockBreakProgressCue::Start,
-            request.position,
-            break_progress_step(1),
-        );
+        if admitted.is_none() {
+            revert_single_block(world, outbox, &request.entity, request.position);
+        }
         return;
     }
     if profile.unbreakable {

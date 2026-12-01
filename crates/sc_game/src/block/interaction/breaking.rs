@@ -46,8 +46,11 @@ pub(super) fn break_block(
         request.position, request.face, request.require_breaking_state
     );
 
+    let creative = is_creative(world, &request.entity);
+
     // Survival: validate the BreakingState match (reject forged STOP_BREAK).
-    if request.require_breaking_state {
+    // Creative never uses BreakingState (START_BREAK breaks immediately).
+    if request.require_breaking_state && !creative {
         let state = world
             .get_component::<BreakingState>(&request.entity)
             .map(|state| state.as_ref().clone());
@@ -139,9 +142,14 @@ pub(super) fn break_block(
         correct_predicted_break(world, &request.entity, request.position);
         return;
     };
+    if target.state.0 == sc_world::block_dictionary::air_runtime_id() {
+        if world.get_component::<BreakingState>(&request.entity).is_some() {
+            cancel_break(world, &request.entity, outbox);
+        }
+        return;
+    }
     let hand = hand_snapshot(world, &request.entity);
-    let creative = is_creative(world, &request.entity);
-    if request.require_breaking_state {
+    if request.require_breaking_state && !creative {
         let valid = world
             .get_component::<BreakingState>(&request.entity)
             .is_some_and(|state| {

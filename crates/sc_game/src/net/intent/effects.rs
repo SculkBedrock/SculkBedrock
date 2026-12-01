@@ -108,6 +108,18 @@ pub struct SyncUsingItem {
     pub entity_id: u64,
 }
 
+/// 广播一次进食咀嚼反馈（`EntityEvent::FEED`：咀嚼音效 + 食物碎屑粒子）。
+///
+/// Broadcasts one eating-bite feedback event (`EntityEvent::FEED`: chewing sound
+/// plus food-crumb particles), matching PowerNukkitX `ActorEventHandler`.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "state", entity = "entity_id")]
+pub struct BroadcastEntityFeed {
+    pub world_id: MinecraftWorldId,
+    pub entity_id: u64,
+    pub data: i32,
+}
+
 
 /// 播放粒子特效。
 ///

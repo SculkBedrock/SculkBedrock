@@ -57,6 +57,8 @@ pub const SPRINT_JUMP_EXHAUSTION: f32 = 0.2;
 pub const MINE_EXHAUSTION_PER_BLOCK: f32 = 0.005;
 /// Starvation/regen cadence, in ticks.
 pub const HUNGER_PHASE_INTERVAL: u8 = 80;
+/// Fast natural regeneration cadence when full hunger + positive saturation (10 ticks).
+pub const FAST_REGEN_PHASE_INTERVAL: u8 = 10;
 /// Peaceful mend cadence, in ticks.
 pub const PEACEFUL_MEND_INTERVAL: u8 = 20;
 /// Food level that enables regeneration.
@@ -128,7 +130,7 @@ pub fn add_exhaustion(world: &World, entity: &EntityId, amount: f32) -> bool {
     let hunger_max = hunger.max_value;
     let saturation_max = saturation.max_value;
     let exhaustion_max = exhaustion.max_value;
-    exhaustion.current_value = (exhaustion.current_value + amount).min(exhaustion_max);
+    exhaustion.current_value += amount;
     cascade_exhaustion(
         &mut hunger.current_value,
         &mut saturation.current_value,
@@ -136,6 +138,7 @@ pub fn add_exhaustion(world: &World, entity: &EntityId, amount: f32) -> bool {
         hunger_max,
         saturation_max,
     );
+    exhaustion.current_value = exhaustion.current_value.clamp(0.0, exhaustion_max);
     (
         hunger.current_value,
         saturation.current_value,
@@ -478,7 +481,7 @@ pub fn tick_hunger(
             teleported,
         );
     }
-    exhaustion.current_value = (exhaustion.current_value + action_cost).min(exhaustion_max);
+    exhaustion.current_value += action_cost;
     cascade_exhaustion(
         &mut hunger.current_value,
         &mut saturation.current_value,
@@ -486,6 +489,7 @@ pub fn tick_hunger(
         hunger_max,
         saturation_max,
     );
+    exhaustion.current_value = exhaustion.current_value.clamp(0.0, exhaustion_max);
 
     let mut fatal = false;
     if hunger.current_value <= 0.0 {
@@ -497,14 +501,27 @@ pub fn tick_hunger(
                 }
             }
         }
-    } else if hunger.current_value >= REGEN_FOOD_MIN
-        && health.current_value < health.max_value
-        && natural_regen
-        && phase(HUNGER_PHASE_INTERVAL)
-    {
-        health.current_value = (health.current_value + 1.0).min(health.max_value);
-        exhaustion.current_value =
-            (exhaustion.current_value + REGEN_EXHAUSTION_COST).min(exhaustion_max);
+    } else if health.current_value < health.max_value && natural_regen {
+        let fast_regen = hunger.current_value >= hunger_max
+            && saturation.current_value > 0.0
+            && phase(FAST_REGEN_PHASE_INTERVAL);
+        let slow_regen =
+            hunger.current_value >= REGEN_FOOD_MIN && phase(HUNGER_PHASE_INTERVAL);
+        if fast_regen || slow_regen {
+            health.current_value = (health.current_value + 1.0).min(health.max_value);
+            // 参照 PowerNukkitX `PlayerFood::tick` -> `exhaust(6)`：
+            // 必须先累加并立即级联扣减饱和度/饥饿度，再按 `exhaustion_max`（5.0）截断，
+            // 否则 6.0 会被先截断为 5.0 且饱和度延迟到下一 tick 才更新。
+            exhaustion.current_value += REGEN_EXHAUSTION_COST;
+            cascade_exhaustion(
+                &mut hunger.current_value,
+                &mut saturation.current_value,
+                &mut exhaustion.current_value,
+                hunger_max,
+                saturation_max,
+            );
+            exhaustion.current_value = exhaustion.current_value.clamp(0.0, exhaustion_max);
+        }
     }
     if fatal {
         world.remove_component::<Dead>(entity);
@@ -976,6 +993,79 @@ mod tests {
         assert_eq!(hunger_of(&world, &entity, EntityAttributes::MAX_HUNGER), 12.0);
         assert_eq!(hunger_of(&world, &entity, EntityAttributes::SATURATION), 9.0); // 1 drain from 5 - 4 = 1 remainder
         assert_eq!(hunger_of(&world, &entity, EntityAttributes::EXHAUSTION), 1.0);
+    }
+
+    #[test]
+    fn fast_regen_heals_every_10_ticks_and_cascades_exhaustion_immediately() {
+        let (world, entity) = world_with_difficulty(Difficulty::Normal);
+        let attributes = world
+            .get_component::<EntityAttributes>(&entity)
+            .expect("attributes");
+        attributes
+            .get_mut(EntityAttributes::MAX_HEALTH)
+            .expect("health")
+            .current_value = 18.0;
+        attributes
+            .get_mut(EntityAttributes::MAX_HUNGER)
+            .expect("hunger")
+            .current_value = 20.0;
+        attributes
+            .get_mut(EntityAttributes::SATURATION)
+            .expect("saturation")
+            .current_value = 5.0;
+        // 与 attributes.json 一致：exhaustion max_value = 5.0。
+        attributes
+            .get_mut(EntityAttributes::EXHAUSTION)
+            .expect("exhaustion")
+            .max_value = 5.0;
+
+        let mut outbox = crate::net::NetworkOutbox::default();
+        let mut publisher = IntentPublisher::new(&mut outbox);
+        for _ in 0..FAST_REGEN_PHASE_INTERVAL {
+            tick_hunger(&world, &entity, 7, &mut publisher);
+        }
+
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::MAX_HEALTH), 19.0);
+        // 6.0 消耗立即级联为 -1.0 饱和度 + 2.0 剩余消耗，不能被 max_value=5.0 截断成 5.0。
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::SATURATION), 4.0);
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::EXHAUSTION), 2.0);
+        let intents = outbox.drain();
+        assert!(intents.iter().any(|i| matches!(i, crate::net::NetworkIntent::SyncHealth(_))));
+        assert!(intents.iter().any(|i| matches!(i, crate::net::NetworkIntent::SyncHunger(_))));
+    }
+
+    #[test]
+    fn standard_regen_at_18_hunger_waits_80_ticks() {
+        let (world, entity) = world_with_difficulty(Difficulty::Normal);
+        let attributes = world
+            .get_component::<EntityAttributes>(&entity)
+            .expect("attributes");
+        attributes
+            .get_mut(EntityAttributes::MAX_HEALTH)
+            .expect("health")
+            .current_value = 18.0;
+        attributes
+            .get_mut(EntityAttributes::MAX_HUNGER)
+            .expect("hunger")
+            .current_value = 18.0;
+        attributes
+            .get_mut(EntityAttributes::SATURATION)
+            .expect("saturation")
+            .current_value = 2.0;
+
+        let mut outbox = crate::net::NetworkOutbox::default();
+        let mut publisher = IntentPublisher::new(&mut outbox);
+        for _ in 0..FAST_REGEN_PHASE_INTERVAL {
+            tick_hunger(&world, &entity, 7, &mut publisher);
+        }
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::MAX_HEALTH), 18.0);
+
+        for _ in FAST_REGEN_PHASE_INTERVAL..HUNGER_PHASE_INTERVAL {
+            tick_hunger(&world, &entity, 7, &mut publisher);
+        }
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::MAX_HEALTH), 19.0);
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::SATURATION), 1.0);
+        assert_eq!(hunger_of(&world, &entity, EntityAttributes::EXHAUSTION), 2.0);
     }
 }
 
