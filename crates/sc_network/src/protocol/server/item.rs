@@ -127,3 +127,57 @@ impl ItemComponentEntry {
         }
     }
 }
+
+/// `CompletedUsingItemPacket`（0x8e / 142）的使用方式枚举常量（与 Cloudburst `ItemUseMethod` 对齐：`ordinal() - 1`）。
+pub mod item_use_method {
+    pub const UNKNOWN: i32 = -1;
+    pub const EQUIP_ARMOR: i32 = 0;
+    pub const EAT: i32 = 1;
+}
+
+/// CompletedUsingItemPacket（0x8e / 142），服务端 → 客户端：通知客户端物品持续使用已完成。
+///
+/// CompletedUsingItemPacket (0x8e / 142), server -> client: notifies the client
+/// that sustained item usage has completed (e.g. finishing eating food).
+#[derive(Debug, Clone, PartialEq, Eq, MinecraftPacket)]
+pub struct CompletedUsingItem {
+    /// 已完成使用的物品运行时 ID（LE u16）。
+    pub item_id: u16,
+    /// 使用方式（LE i32，参见 [`item_use_method`]）。
+    pub item_use_method: i32,
+}
+
+impl Writer for CompletedUsingItem {
+    fn write(&self, buf: &mut ByteWriter) -> Result<(), Error> {
+        buf.write_u16_le(self.item_id)?;
+        buf.write_i32_le(self.item_use_method)
+    }
+}
+
+impl Reader<CompletedUsingItem> for CompletedUsingItem {
+    fn read(_buf: &mut ByteReader) -> Result<CompletedUsingItem, Error> {
+        Err(Error::new(
+            std::io::ErrorKind::Unsupported,
+            "CompletedUsingItem decode is unsupported",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{item_use_method, CompletedUsingItem};
+    use sc_binary::interfaces::Writer;
+    use sc_binary::ByteWriter;
+
+    #[test]
+    fn completed_using_item_matches_v388_wire_layout() {
+        let mut writer = ByteWriter::new();
+        CompletedUsingItem {
+            item_id: 285,
+            item_use_method: item_use_method::EAT,
+        }
+        .write(&mut writer)
+        .unwrap();
+        assert_eq!(writer.as_slice(), &[0x1d, 0x01, 0x01, 0x00, 0x00, 0x00]);
+    }
+}

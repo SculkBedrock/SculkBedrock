@@ -58,6 +58,7 @@ enum OutPacket {
     AddItemEntity(AddItemEntity),
     TakeItemEntity(TakeItemEntity),
     EntityEvent(EntityEvent),
+    CompletedUsingItem(crate::protocol::server::item::CompletedUsingItem),
     Respawn(Respawn),
     UpdateAttributes(crate::protocol::server::entity::UpdateAttributes),
     LevelEvent(LevelEvent),
@@ -1323,6 +1324,28 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     }
                 }
             }
+            NetworkIntent::CompleteItemUse(sc_game::net::CompleteItemUse {
+                entity_id,
+                item_runtime_id,
+                method,
+            }) => {
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    let item_use_method = match method {
+                        sc_game::net::ItemUseMethodCue::Eat => {
+                            crate::protocol::server::item::item_use_method::EAT
+                        }
+                    };
+                    sends.push((
+                        player,
+                        OutPacket::CompletedUsingItem(
+                            crate::protocol::server::item::CompletedUsingItem {
+                                item_id: item_runtime_id,
+                                item_use_method,
+                            },
+                        ),
+                    ));
+                }
+            }
             NetworkIntent::SyncAirSupply(sc_game::net::SyncAirSupply {
                 entity_id,
                 air_supply,
@@ -1394,6 +1417,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             OutPacket::AddItemEntity(p) => connection.send_packet(p, true).await,
             OutPacket::TakeItemEntity(p) => connection.send_packet(p, true).await,
             OutPacket::EntityEvent(p) => connection.send_packet(p, true).await,
+            OutPacket::CompletedUsingItem(p) => connection.send_packet(p, true).await,
             OutPacket::Respawn(p) => connection.send_packet(p, true).await,
             OutPacket::UpdateAttributes(p) => connection.send_packet(p, true).await,
             OutPacket::LevelEvent(p) => connection.send_packet(p, true).await,
@@ -1620,6 +1644,7 @@ fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
         | NetworkIntent::BroadcastEntityFeed(sc_game::net::BroadcastEntityFeed {
             entity_id, ..
         })
+        | NetworkIntent::CompleteItemUse(sc_game::net::CompleteItemUse { entity_id, .. })
         | NetworkIntent::SyncAirSupply(sc_game::net::SyncAirSupply { entity_id, .. })
         | NetworkIntent::ClosePlayerInventory(sc_game::net::ClosePlayerInventory {
             entity_id,

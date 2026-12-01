@@ -63,9 +63,9 @@ use sc_packloader::item::ItemComponentTable;
 use sc_item::{ItemRegistry, ItemStack, PlayerInventory};
 
 use crate::net::{
-    BroadcastEntityFeed, IntentPublisher, NetworkOutbox, PendingConnectionFaults,
-    PendingInventoryResync, PlaySound, SoundCue, SyncHeldItem, SyncHunger, SyncUsingItem,
-    UpdateInventorySlot,
+    BroadcastEntityFeed, CompleteItemUse, IntentPublisher, ItemUseMethodCue, NetworkOutbox,
+    PendingConnectionFaults, PendingInventoryResync, PlaySound, SoundCue, SyncHeldItem,
+    SyncHunger, SyncUsingItem, UpdateInventorySlot,
 };
 
 /// 一次 tick 的时长（服务端 20 TPS）。
@@ -418,9 +418,12 @@ fn begin_item_use(
         return false;
     }
     // 参照 PowerNukkitX `Item::foodOnClickAir`：满饱食度且非 `can_always_eat` 食物时
-    // 直接拒绝进入使用状态（不置 `USING_ITEM=true`），并同步饱食度与手持物品让客户端立即收敛。
+    // 拒绝进入使用状态，主动下发 `USING_ITEM=false` + `SyncHunger` + `SyncHeldItem`
+    // 终止客户端本地预测的进食动画。
     if !crate::hunger::can_eat(world, &request.entity, profile.can_always_eat) {
         log::debug!("[item-use] start refused: food bar is full");
+        world.remove_component::<UsingItemState>(&request.entity);
+        publish_using_item_flag(world, &request.entity, publisher);
         publish_hunger_sync(world, &request.entity, publisher);
         push_held_item(world, &request.entity, request.slot, publisher);
         return false;
@@ -531,15 +534,16 @@ fn settle_use(
     if fed {
         publish_hunger_sync(world, entity, publisher);
     }
-    // 打嗝按"这一口之后吃饱了"判定（原版：还能塞下时不打嗝）；咀嚼音已由 FEED
-    // 通道发出，这里不再重复。结算成功与否以"物品是否被消耗"判定：
-    // `can_always_eat` 的食物在满饥饿时照样被吃掉，只是不恢复饥饿。
-    //
-    // The burp keys off fullness *after* this bite (vanilla stays quiet while there
-    // is room left); chewing already came through the FEED path, so nothing
-    // doubles up here. Success still keys off the consumed item, because
-    // `can_always_eat` food is eaten at full hunger without restoring anything.
-    // 与参考实现一致：每咽下一件就打一个嗝（`random.burp`）。
+    // 参照 PowerNukkitX `Item::foodOnUse` -> `player.completeUsingItem(runtimeId, EAT)`：
+    // 下发 `CompletedUsingItem` 结束客户端本轮进食循环。
+    if let Some(actor) = world.get_component::<sc_entity::MinecraftEntityId>(entity) {
+        publisher.publish(CompleteItemUse {
+            entity_id: actor.0,
+            item_runtime_id: state.item_runtime_id,
+            method: ItemUseMethodCue::Eat,
+        });
+    }
+    // 与原版及 PowerNukkitX `Item::foodOnUse` 一致：每吃完一件食物播放一次打嗝音效（`random.burp`）。
     publish_sound(world, entity, SoundCue::Burp, publisher);
     log::debug!(
         "[item-use] settled: item={} slot={} nutrition={} held={}",
@@ -1257,8 +1261,8 @@ mod tests {
         );
         assert_eq!(
             count(&plain, |i| matches!(i, NetworkIntent::SyncUsingItem(_))),
-            0,
-            "refused start must not raise USING_ITEM: {plain:?}"
+            1,
+            "refused start actively clears USING_ITEM=false: {plain:?}"
         );
 
         inventory.set(0, ItemStack::new(HONEY, 1));
@@ -1275,6 +1279,11 @@ mod tests {
             count(&intents, |i| matches!(i, NetworkIntent::SyncHunger(_))),
             1,
             "saturation changed, so the hunger subset syncs: {intents:?}"
+        );
+        assert_eq!(
+            count(&intents, |i| matches!(i, NetworkIntent::CompleteItemUse(_))),
+            1,
+            "a swallowed item emits CompletedUsingItem: {intents:?}"
         );
         assert_eq!(
             count(&intents, |i| matches!(i, NetworkIntent::PlaySound(_))),

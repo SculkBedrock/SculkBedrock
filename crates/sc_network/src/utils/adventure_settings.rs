@@ -53,6 +53,7 @@ impl SCNetworkAdventureSettings for AdventureSettings {
 
         layer.ability_value.insert(PlayerAbility::WalkSpeed);
         layer.ability_value.insert(PlayerAbility::FlySpeed);
+        layer.ability_value.insert(PlayerAbility::VerticalFlySpeed);
 
         let Some(attributes) = world
             .get_component::<EntityAttributes>(&ability_player)
@@ -154,6 +155,7 @@ impl SCNetworkAdventureSettings for AdventureSettings {
         }
         layer.ability_value.insert(PlayerAbility::WalkSpeed);
         layer.ability_value.insert(PlayerAbility::FlySpeed);
+        layer.ability_value.insert(PlayerAbility::VerticalFlySpeed);
 
         let Some(attributes) = world
             .get_component::<EntityAttributes>(&player)

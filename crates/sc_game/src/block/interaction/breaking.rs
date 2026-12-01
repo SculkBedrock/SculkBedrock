@@ -149,6 +149,15 @@ pub(super) fn break_block(
         return;
     }
     let hand = hand_snapshot(world, &request.entity);
+    if creative {
+        if !can_destroy_in_creative(world, &request.entity, &hand) {
+            revert_single_block(world, outbox, &request.entity, request.position);
+            return;
+        }
+        if queue.has_pending_break_at(&world_id, request.position) {
+            return;
+        }
+    }
     if request.require_breaking_state && !creative {
         let valid = world
             .get_component::<BreakingState>(&request.entity)

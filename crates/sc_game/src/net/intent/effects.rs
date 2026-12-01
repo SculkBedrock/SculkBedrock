@@ -120,6 +120,26 @@ pub struct BroadcastEntityFeed {
     pub data: i32,
 }
 
+/// 物品使用完成方式（协议无关枚举，网络层映射为 `CompletedUsingItemPacket` 的 `ItemUseMethod`）。
+///
+/// Protocol-independent item-use completion method, mapped by `sc_network` to
+/// `CompletedUsingItemPacket`'s `ItemUseMethod`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemUseMethodCue {
+    /// 食用/饮用完成（Bedrock `ItemUseMethod::EAT = 1`）。
+    Eat,
+}
+
+/// 通知客户端本次物品持续使用已完成（`CompletedUsingItemPacket` 0x8e），
+/// 参照 PowerNukkitX `Player::completeUsingItem` 结束客户端使用状态循环。
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct CompleteItemUse {
+    pub entity_id: u64,
+    pub item_runtime_id: u16,
+    pub method: ItemUseMethodCue,
+}
+
 
 /// 播放粒子特效。
 ///

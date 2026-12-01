@@ -156,6 +156,7 @@ pub enum MinecraftPackets {
     GameRulesChanged(GameRulesChanged) = 0x48,
     BiomeDefinitionList(BiomeDefinitionList) = 0x7a,
     ClientCacheStatus(ClientCacheStatus) = 0x81,
+    CompletedUsingItem(CompletedUsingItem) = 0x8e,
     NetworkSettings(NetworkSettings) = 0x8f,
     CreativeContent(CreativeContent) = 0x91,
     ItemComponent(ItemComponent) = 0xa2,

@@ -206,6 +206,21 @@ impl BlockChangeQueue {
         Some(id)
     }
 
+    /// 检查队列中是否已有同一世界同一位置的待处理破坏变更（避免同帧创造模式重复入队）。
+    ///
+    /// Returns whether a break change is already queued for `(world_id, position)`.
+    pub fn has_pending_break_at(
+        &self,
+        world_id: &MinecraftWorldId,
+        position: crate::position::BlockPosition,
+    ) -> bool {
+        self.pending.iter().any(|entry| {
+            entry.break_context.is_some()
+                && entry.change.world_id == *world_id
+                && entry.change.position == position
+        })
+    }
+
     /// 把已加载但暂不可应用的变更重新压回队头等待（保持 FIFO 顺序）。
     ///
     /// Pushes a loaded-but-not-yet-appliable change back onto the queue (keeps FIFO order).

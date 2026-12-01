@@ -119,11 +119,15 @@ const BREAK_PROGRESS_MAX: i32 = 65_535;
 /// cheating-level early submits and keep timing.
 pub const BREAK_EARLY_TOLERANCE_TICKS: i32 = 5;
 
-/// 最大破坏/放置交互距离（格）；超出则忽略输入（反作弊）。
+/// 最大破坏/放置交互距离平方（格²），参照 PowerNukkitX `Player.java`：
+/// - 生存/冒险模式：7 格（`7² = 49.0`）
+/// - 创造模式：13 格（`13² = 169.0`）
 ///
-/// Max break/place interaction distance (blocks); beyond it inputs are
-/// ignored (anti-cheat).
-const MAX_INTERACT_DISTANCE_SQ: f32 = 36.0; // 6² = 36
+/// Max break/place interaction distance squared (blocks²), matching PowerNukkitX:
+/// - Survival/Adventure: 7 blocks (`7² = 49.0`)
+/// - Creative: 13 blocks (`13² = 169.0`)
+const SURVIVAL_BLOCK_REACH_SQ: f32 = 49.0;
+const CREATIVE_BLOCK_REACH_SQ: f32 = 169.0;
 
 /// 面到偏移向量（0=down, 1=up, 2=north, 3=south, 4=west, 5=east）。
 ///
@@ -837,7 +841,8 @@ pub fn mining_profile_with_hand(
 
 // Validation helpers.
 
-/// Distance check: player-to-target-center distance squared must stay within MAX_INTERACT_DISTANCE_SQ.
+/// Distance check: player-to-target-center distance squared must stay within the
+/// gamemode reach limit (`CREATIVE_BLOCK_REACH_SQ` = 13², `SURVIVAL_BLOCK_REACH_SQ` = 7²).
 /// Entities without Transform (not yet initialized) skip validation and may act.
 fn in_reach(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
     let Some(transform) = world.get_component::<Transform>(entity) else {
@@ -847,7 +852,50 @@ fn in_reach(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
     let dx = pos.x - (target.x as f32 + 0.5);
     let dy = pos.y - (target.y as f32 + 0.5);
     let dz = pos.z - (target.z as f32 + 0.5);
-    dx * dx + dy * dy + dz * dz <= MAX_INTERACT_DISTANCE_SQ
+    let max_dist_sq = if is_creative(world, entity) {
+        CREATIVE_BLOCK_REACH_SQ
+    } else {
+        SURVIVAL_BLOCK_REACH_SQ
+    };
+    dx * dx + dy * dy + dz * dz <= max_dist_sq
+}
+
+/// 创造模式手持物品是否允许破坏方块（参照 PowerNukkitX `PlayerAuthInputHandler`
+/// 与原版基岩版规则：剑、三叉戟以及声明 `minecraft:can_destroy_in_creative: false`
+/// 的物品在创造模式下不能破坏方块）。
+fn can_destroy_in_creative(
+    world: &World,
+    entity: &EntityId,
+    hand: &sc_block::mining_drops::HandSnapshot,
+) -> bool {
+    if let Some(name) = hand.item.as_deref() {
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        if bare.ends_with("_sword") || bare == "trident" {
+            return false;
+        }
+    }
+    if let (Some(inventory), Some(components)) = (
+        world.get_component::<PlayerInventory>(entity),
+        world.get_resource::<sc_packloader::item::ItemComponentTable>(),
+    ) {
+        let slot = inventory.selected_slot() as usize;
+        if let Some(stack) = inventory.get(slot).filter(|s| !s.is_empty()) {
+            if let Some(sc_packloader::item::ItemComponents::Map(map)) =
+                components.raw(stack.runtime_id)
+            {
+                if let Some(value) = map.get("minecraft:can_destroy_in_creative") {
+                    let allowed = value
+                        .as_bool()
+                        .or_else(|| value.get("value").and_then(|v| v.as_bool()))
+                        .unwrap_or(true);
+                    if !allowed {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Whether the player is in creative (creative placement never spends server inventory).
@@ -1721,9 +1769,10 @@ mod tests {
         );
         drain(&world);
 
-        assert!(
-            !world.get_resource::<BlockChangeQueue>().unwrap().is_empty(),
-            "creative START_BREAK must enqueue block break immediately"
+        assert_eq!(
+            world.get_resource::<BlockChangeQueue>().unwrap().len(),
+            1,
+            "creative START_BREAK + PREDICT_DESTROY_BLOCK in one batch must enqueue exactly one break"
         );
         assert!(
             world.get_component::<BreakingState>(&entity).is_none(),
@@ -1745,6 +1794,60 @@ mod tests {
                 .any(|intent| matches!(intent, NetworkIntent::CorrectBlockPrediction(_))),
             "creative PREDICT_DESTROY_BLOCK after START_BREAK must not roll back: {intents:?}"
         );
+    }
+
+    /// 创造模式交互距离为 13 格（生存为 7 格），且手持剑不能破坏方块（参照 PowerNukkitX）。
+    #[test]
+    fn creative_reach_allows_13_blocks_and_sword_cannot_break() {
+        use sc_item::{ItemDefinition, ItemStack};
+        use sc_utils::game::gamemode::Gamemode;
+
+        let (world, entity, _) = mining_world();
+        world.add_component(
+            &entity,
+            Transform::new(
+                sc_entity::motion::Position::new(0.0, 64.0, 0.0),
+                sc_entity::motion::Rotation::default(),
+            ),
+        );
+        // 玩家在 (0, 64, 0)；10 格远的方块：生存不可达（>7），创造可达（<=13）；14 格远创造也不可达。
+        let far_10 = BlockPosition::new(10, 64, 0);
+        let far_14 = BlockPosition::new(14, 64, 0);
+        assert!(!in_reach(&world, &entity, &far_10), "survival cannot reach 10 blocks");
+
+        let mut data = sc_utils::world::client_data::MinecraftClientData::default();
+        data.gamemode = Gamemode::Creative;
+        world.add_component(
+            &entity,
+            sc_utils::game::client::MinecraftClient::new(entity, world.clone(), data),
+        );
+        assert!(in_reach(&world, &entity, &far_10), "creative must reach 10 blocks (<=13)");
+        assert!(!in_reach(&world, &entity, &far_14), "creative must reject 14 blocks (>13)");
+
+        // 手持钻石剑：创造模式点击方块不应破坏方块、也不应发破坏进度条。
+        let registry = world.get_resource::<ItemRegistry>().expect("registry");
+        registry.upsert(ItemDefinition::new(316, "minecraft:diamond_sword"));
+        let inv = world
+            .get_component::<PlayerInventory>(&entity)
+            .expect("inventory");
+        inv.set(0, ItemStack::new(316, 1));
+        inv.set_selected_slot(0);
+
+        let position = BlockPosition::new(0, 64, 0);
+        enqueue(&world, entity, MiningAction::Start { position, face: 1 });
+        drain(&world);
+        assert!(
+            world.get_resource::<BlockChangeQueue>().unwrap().is_empty(),
+            "creative sword START_BREAK must not break blocks"
+        );
+        assert!(world.get_component::<BreakingState>(&entity).is_none());
+        let intents = world
+            .get_resource_mut::<NetworkOutbox>()
+            .unwrap()
+            .drain();
+        assert!(!intents
+            .iter()
+            .any(|intent| matches!(intent, NetworkIntent::BlockBreakProgress(_))));
     }
 
     /// Releasing far too early still cancels: nothing breaks.

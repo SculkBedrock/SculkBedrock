@@ -46,8 +46,9 @@ pub use block::{CorrectBlockPrediction, UpdateBlock};
 pub use crafting::{CraftResponse, OpenCraftingStation};
 pub use damage::{HurtEntity, SyncHealth, SyncHunger};
 pub use effects::{
-    BlockAnimationCue, BlockBreakProgress, BlockBreakProgressCue, BroadcastEntityFeed, ParticleCue,
-    PlayBlockAnimation, PlayParticle, PlaySound, SoundCue, SyncUsingItem,
+    BlockAnimationCue, BlockBreakProgress, BlockBreakProgressCue, BroadcastEntityFeed,
+    CompleteItemUse, ItemUseMethodCue, ParticleCue, PlayBlockAnimation, PlayParticle, PlaySound,
+    SoundCue, SyncUsingItem,
 };
 pub use inventory::{
     ClosePlayerInventory, OpenContainerWindow, OpenPlayerInventory, ResyncInventory, SyncChestWindow,
@@ -215,6 +216,8 @@ pub enum NetworkIntent {
     SyncUsingItem(SyncUsingItem),
     /// Broadcast one eating-bite feedback (`EntityEvent::FEED`) to self and viewers.
     BroadcastEntityFeed(BroadcastEntityFeed),
+    /// Notify the client that a sustained item use completed (`CompletedUsingItem` 0x8e).
+    CompleteItemUse(CompleteItemUse),
     /// 同步玩家氧气值与呼吸状态给玩家本人及同世界观看者。
     ///
     /// Sync player air supply and breathing state to the player and same-world viewers.
