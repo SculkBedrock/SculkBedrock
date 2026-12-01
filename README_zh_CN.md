@@ -107,6 +107,7 @@ cargo build -p sc_bootstrap
 - [PocketMine-MP](https://github.com/pmmp/PocketMine-MP)
 - [JSPrismarine](https://github.com/JSPrismarine/JSPrismarine)
 - [NetrexMC](https://github.com/NetrexMC) (rak-rs & binary-utils)
+- [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)
 - [Bevy](https://github.com/bevyengine/bevy)
 ## 👉反馈👈
 

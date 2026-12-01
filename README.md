@@ -109,6 +109,7 @@ Thanks to the following open-source projects for reference and inspiration on pr
 - [PocketMine-MP](https://github.com/pmmp/PocketMine-MP)
 - [JSPrismarine](https://github.com/JSPrismarine/JSPrismarine)
 - [NetrexMC](https://github.com/NetrexMC) (rak-rs & binary-utils)
+- [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)
 - [Bevy](https://github.com/bevyengine/bevy)
 ## 👉 Feedback 👈
 
