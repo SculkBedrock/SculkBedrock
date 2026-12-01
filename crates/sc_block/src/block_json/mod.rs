@@ -496,6 +496,9 @@ mod tests {
         assert_eq!(snap.loot.len(), snap.state_count());
         assert_eq!(snap.replaceable.len(), snap.state_count());
         assert_eq!(snap.liquid.len(), snap.state_count());
+        assert_eq!(snap.fluids.len(), snap.state_count());
+        assert_eq!(snap.block_ticks.len(), snap.state_count());
+        assert_eq!(snap.reacts_to_neighbor.len(), snap.state_count());
         assert_eq!(snap.random_tick.len(), snap.state_count());
         assert_eq!(snap.needs_support.len(), snap.state_count());
         assert_eq!(snap.can_contain_liquid.len(), snap.state_count());

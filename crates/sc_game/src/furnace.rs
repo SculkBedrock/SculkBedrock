@@ -83,6 +83,27 @@ pub fn fuel_ticks(components: &sc_packloader::item::ItemComponentTable, stack: &
         .unwrap_or(0)
 }
 
+/// 燃料消耗后返还的容器物品（参照 PowerNukkitX `BlockEntityFurnace::checkFuel`：
+/// 熔岩桶烧完返还空桶 `minecraft:bucket`）。
+pub fn fuel_remainder(items: &ItemRegistry, fuel: &ItemStack) -> Option<ItemStack> {
+    if fuel.is_empty() {
+        return None;
+    }
+    let def = items.get(fuel.runtime_id)?;
+    if def.name.as_ref() == "minecraft:lava_bucket" {
+        let bucket_id = items.runtime_id_by_name("minecraft:bucket")?;
+        let block_runtime_id = items.block_runtime_id(bucket_id).unwrap_or(0);
+        return Some(ItemStack {
+            runtime_id: bucket_id,
+            count: 1,
+            damage: 0,
+            block_runtime_id,
+            tag: None,
+        });
+    }
+    None
+}
+
 /// Current smelt output for `input` at `station` (`None` = nothing
 /// smeltable). Mirrors the grid-crafting query path (`recipes_for_station`
 /// + `match_process_input`).
@@ -402,8 +423,13 @@ pub fn process_tick(
         let was_burning = process.is_burning();
         let output = smelt_output(&snapshot, kind, &before[0], &items, &resolver);
         let fuel = fuel_ticks(&components, &before[1]);
-        let max_stack = items.max_stack_size(before[2].runtime_id);
-        let outcome = process.advance(output.as_ref(), fuel, max_stack);
+        let remainder = fuel_remainder(&items, &before[1]);
+        let max_stack = output
+            .as_ref()
+            .map(|out| items.max_stack_size(out.runtime_id))
+            .unwrap_or(64);
+        let outcome =
+            process.advance_with_remainder(output.as_ref(), fuel, max_stack, remainder.as_ref());
         // Diagnostic: burn/cook transitions with item names (debug only).
         if outcome.consumed_fuel || outcome.completed {
             let name_of = |stack: &ItemStack| {
@@ -1439,4 +1465,116 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn coal_smelts_all_8_items_on_final_burn_tick() {
+        use crate::inventory::crafting::BlockProcessState;
+        use sc_block::workstation::SlotRole;
+        let fuels = fuel_table();
+        let state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
+        state.set_slot(SlotRole::Input, ItemStack::new(4, 8));
+        state.set_slot(SlotRole::Fuel, ItemStack::new(1, 1)); // 1600 ticks = 8 * 200
+        let out = Some(ItemStack::new(5, 1));
+        for _ in 0..1600 {
+            let fuel_stack = state.slot(SlotRole::Fuel).unwrap_or_default();
+            let fuel = fuel_ticks(&fuels, &fuel_stack);
+            state.advance(out.as_ref(), fuel, 64);
+        }
+        assert_eq!(
+            state.slot(SlotRole::Result),
+            Some(ItemStack::new(5, 8)),
+            "1 coal (1600 ticks) must complete all 8 items including the final tick"
+        );
+        assert!(state.slot(SlotRole::Input).unwrap().is_empty());
+        assert!(!state.is_burning());
+        assert_eq!(state.cook_progress(), 0);
+    }
+
+    #[test]
+    fn removing_input_while_burning_resets_cook_progress() {
+        use crate::inventory::crafting::BlockProcessState;
+        use sc_block::workstation::SlotRole;
+        let fuels = fuel_table();
+        let state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
+        state.set_slot(SlotRole::Input, ItemStack::new(4, 1));
+        state.set_slot(SlotRole::Fuel, ItemStack::new(1, 1));
+        let out = Some(ItemStack::new(5, 1));
+        for _ in 0..150 {
+            let fuel_stack = state.slot(SlotRole::Fuel).unwrap_or_default();
+            let fuel = fuel_ticks(&fuels, &fuel_stack);
+            state.advance(out.as_ref(), fuel, 64);
+        }
+        assert_eq!(state.cook_progress(), 150);
+        assert!(state.is_burning());
+        // 拿走输入物：仍在燃烧，但 cook_progress 必须立刻归零。
+        state.set_slot(SlotRole::Input, ItemStack::empty());
+        state.advance(None, 0, 64);
+        assert!(state.is_burning());
+        assert_eq!(state.cook_progress(), 0);
+    }
+
+    #[test]
+    fn two_sticks_smelt_one_item_across_refuel() {
+        use crate::inventory::crafting::BlockProcessState;
+        use sc_block::workstation::SlotRole;
+        let fuels = fuel_table();
+        let state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
+        state.set_slot(SlotRole::Input, ItemStack::new(4, 1));
+        state.set_slot(SlotRole::Fuel, ItemStack::new(2, 2)); // 2 sticks = 2 * 100 = 200 ticks
+        let out = Some(ItemStack::new(5, 1));
+        for _ in 0..200 {
+            let fuel_stack = state.slot(SlotRole::Fuel).unwrap_or_default();
+            let fuel = fuel_ticks(&fuels, &fuel_stack);
+            state.advance(out.as_ref(), fuel, 64);
+        }
+        assert_eq!(
+            state.slot(SlotRole::Result),
+            Some(ItemStack::new(5, 1)),
+            "2 sticks (200 ticks) must preserve progress across refuel and finish 1 item"
+        );
+        assert!(state.slot(SlotRole::Fuel).unwrap().is_empty());
+    }
+
+    #[test]
+    fn smoker_scales_fuel_duration_by_speed_multiplier() {
+        use crate::inventory::crafting::BlockProcessState;
+        use sc_block::workstation::SlotRole;
+        let fuels = fuel_table();
+        let state = BlockProcessState::new(StationKind::Smoker, furnace_roles(), 100);
+        state.set_slot(SlotRole::Input, ItemStack::new(4, 16));
+        state.set_slot(SlotRole::Fuel, ItemStack::new(1, 1)); // coal 1600 -> 800 ticks at 2x speed
+        let out = Some(ItemStack::new(5, 1));
+        for _ in 0..800 {
+            let fuel_stack = state.slot(SlotRole::Fuel).unwrap_or_default();
+            let fuel = fuel_ticks(&fuels, &fuel_stack);
+            state.advance(out.as_ref(), fuel, 64);
+        }
+        assert_eq!(
+            state.slot(SlotRole::Result),
+            Some(ItemStack::new(5, 8)),
+            "1 coal in smoker/blast furnace must smelt 8 items (800 ticks), not 16"
+        );
+        assert!(!state.is_burning());
+    }
+
+    #[test]
+    fn lava_bucket_returns_empty_bucket_on_burn() {
+        use crate::inventory::crafting::BlockProcessState;
+        use sc_block::workstation::SlotRole;
+        let registry = items();
+        registry.upsert(sc_item::ItemDefinition::new(8, "minecraft:lava_bucket"));
+        registry.upsert(sc_item::ItemDefinition::new(9, "minecraft:bucket"));
+        let state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
+        state.set_slot(SlotRole::Input, ItemStack::new(4, 1));
+        state.set_slot(SlotRole::Fuel, ItemStack::new(8, 1));
+        let remainder = fuel_remainder(&registry, &ItemStack::new(8, 1));
+        assert_eq!(remainder.as_ref().map(|s| s.runtime_id), Some(9));
+        let out = Some(ItemStack::new(5, 1));
+        let outcome = state.advance_with_remainder(out.as_ref(), 20_000, 64, remainder.as_ref());
+        assert!(outcome.consumed_fuel);
+        assert_eq!(
+            state.slot(SlotRole::Fuel),
+            Some(ItemStack::new(9, 1)),
+            "lava bucket must leave an empty bucket in the fuel slot"
+        );
+    }
 }

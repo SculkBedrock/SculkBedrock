@@ -187,22 +187,61 @@ pub(super) fn break_block(
         .and_then(|inv| inv.get(inv.selected_slot() as usize))
         .map(|s| s.damage)
         .unwrap_or(0);
-    let admitted = queue.try_push_break(
-        BlockChange {
-            world_id: world_id.as_ref().clone(),
-            position: request.position,
-            layer: 0,
-            state: BlockRuntimeId(sc_world::block_dictionary::air_runtime_id()),
-            cause: BlockChangeCause::Player(request.entity),
-            flags: update_flags::DEFAULT,
-        },
-        target,
-        BlockBreakContext {
-            hand,
-            creative,
-            initial_damage,
-        },
-    );
+    let air = BlockRuntimeId(sc_world::block_dictionary::air_runtime_id());
+    let l1_fluid = world
+        .get_resource::<MinecraftWorldManager>()
+        .and_then(|manager| block_snapshot_layer(&manager, &world_id, &request.position, 1))
+        .filter(|l1| {
+            l1.state != air
+                && world
+                    .get_resource::<BlockStateRegistry>()
+                    .zip(world.get_resource::<BlockJsonRegistry>())
+                    .is_some_and(|(reg, jreg)| {
+                        jreg.get().is_some_and(|snap| {
+                            crate::block::update::fluid::liquid_props_of(&reg, &snap, l1.state)
+                                .is_some()
+                        })
+                    })
+        });
+    let break_ctx = BlockBreakContext {
+        hand,
+        creative,
+        initial_damage,
+    };
+    let admitted = if let Some(l1) = l1_fluid {
+        // Breaking a waterlogged block promotes Layer 1 fluid to Layer 0 and clears Layer 1 atomically.
+        queue.try_push_paired(
+            BlockChange {
+                world_id: world_id.as_ref().clone(),
+                position: request.position,
+                layer: 0,
+                state: l1.state,
+                cause: BlockChangeCause::Player(request.entity),
+                flags: update_flags::DEFAULT,
+            },
+            target,
+            sc_block::write::CompanionLayerChange {
+                layer: 1,
+                state: air,
+                expected_state: Some(l1.state),
+                flags: update_flags::NETWORK,
+            },
+            Some(break_ctx),
+        )
+    } else {
+        queue.try_push_break(
+            BlockChange {
+                world_id: world_id.as_ref().clone(),
+                position: request.position,
+                layer: 0,
+                state: air,
+                cause: BlockChangeCause::Player(request.entity),
+                flags: update_flags::DEFAULT,
+            },
+            target,
+            break_ctx,
+        )
+    };
     world.remove_component::<BreakingState>(&request.entity);
     if admitted.is_none() {
         // Queue full: the break never landed but the client may show air; single-block rollback.

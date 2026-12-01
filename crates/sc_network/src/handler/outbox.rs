@@ -1900,12 +1900,18 @@ fn sound_name(cue: SoundCue) -> &'static str {
         SoundCue::ChestClose => "random.chestclosed",
         SoundCue::ItemBreak => "random.break",
         SoundCue::Burp => "random.burp",
+        SoundCue::Fizz => "fizz",
+        SoundCue::BucketFillWater => "bucket.fill.water",
+        SoundCue::BucketEmptyWater => "bucket.empty.water",
+        SoundCue::BucketFillLava => "bucket.fill.lava",
+        SoundCue::BucketEmptyLava => "bucket.empty.lava",
     }
 }
 
 fn particle_event_id(cue: ParticleCue) -> u32 {
     match cue {
         ParticleCue::BlockBreak => 2_001,
+        ParticleCue::Fizz => 2_029,
     }
 }
 

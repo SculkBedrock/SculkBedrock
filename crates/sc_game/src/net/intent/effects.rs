@@ -45,6 +45,26 @@ pub enum SoundCue {
     /// continuous eating action and its looped sound, so per-bite `random.eat` from the
     /// server would only fight it.
     Burp,
+    /// 水与熔岩混合/下界水桶蒸发嘶嘶声。
+    ///
+    /// Water-lava mixing / nether bucket evaporation fizz sound.
+    Fizz,
+    /// 用空桶装水声。
+    ///
+    /// Filling a bucket with water.
+    BucketFillWater,
+    /// 倒出水桶声。
+    ///
+    /// Emptying a water bucket.
+    BucketEmptyWater,
+    /// 用空桶装熔岩声。
+    ///
+    /// Filling a bucket with lava.
+    BucketFillLava,
+    /// 倒出熔岩桶声。
+    ///
+    /// Emptying a lava bucket.
+    BucketEmptyLava,
 }
 
 /// 语义粒子提示。
@@ -56,6 +76,10 @@ pub enum ParticleCue {
     ///
     /// Block-break particles.
     BlockBreak,
+    /// 水火混合嘶嘶白烟粒子。
+    ///
+    /// Fizz smoke particles when lava meets water or water evaporates in Nether.
+    Fizz,
 }
 
 /// 方块破坏进度提示阶段。

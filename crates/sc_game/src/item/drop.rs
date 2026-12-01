@@ -334,6 +334,20 @@ pub struct ItemDropStore {
 }
 
 impl ItemDropStore {
+    /// 只读返回指定世界当前存活的全部掉落位置与物品快照（便于交互与测试诊断）。
+    pub fn active_drops_in(&self, world_id: &MinecraftWorldId) -> Vec<(Position, ItemStack)> {
+        let Some(store) = self.worlds.get(world_id) else {
+            return Vec::new();
+        };
+        store
+            .active_handles()
+            .into_iter()
+            .filter_map(|h| store.get(h).map(|d| (d.position, d.stack.clone())))
+            .collect()
+    }
+}
+
+impl ItemDropStore {
     /// Max live drops per world (bounded backpressure).
     pub const MAX_ACTIVE_DROPS_PER_WORLD: usize = 4096;
 
@@ -414,6 +428,21 @@ impl ItemDropStore {
         registry: &ItemRegistry,
         publisher: &mut IntentPublisher<'_>,
     ) {
+        self.tick_with_blocks(
+            manager,
+            BlockSolidFluidLookup::default(),
+            registry,
+            publisher,
+        );
+    }
+
+    pub fn tick_with_blocks(
+        &mut self,
+        manager: Option<&MinecraftWorldManager>,
+        lookup: BlockSolidFluidLookup<'_>,
+        registry: &ItemRegistry,
+        publisher: &mut IntentPublisher<'_>,
+    ) {
         for (world_id, store) in self.worlds.iter_mut() {
             // Merge checks run before physics.
             merge_pass(store, &world_id, registry, publisher);
@@ -448,27 +477,35 @@ impl ItemDropStore {
                 let mut next_sleeping = sleeping;
                 let mut on_ground = sleeping;
 
+                let current_flow = fluid_current_at(manager, &lookup, &world_id, position);
+                let has_horizontal_flow =
+                    current_flow.is_some_and(|[fx, _, fz]| fx.abs() > 1e-6 || fz.abs() > 1e-6);
+
                 if sleeping {
                     // Sleeping drops re-validate every tick: wake when the
-                    // support is gone, eject when entombed. Otherwise a
-                    // broken floor leaves floating drops behind forever.
-                    if cell_is_solid(
+                    // support is gone, pushed by fluid flow, or eject when entombed.
+                    if has_horizontal_flow || current_flow.is_some() {
+                        next_sleeping = false;
+                        on_ground = false;
+                    } else if cell_is_solid_with(
                         manager,
+                        &lookup,
                         &world_id,
                         position.x.floor() as i32,
                         position.y.floor() as i32,
                         position.z.floor() as i32,
                     ) {
                         if let Some(freed) =
-                            eject_up_to_air(manager, &world_id, position)
+                            eject_up_to_air_with(manager, &lookup, &world_id, position)
                         {
                             next_position = freed;
                             next_velocity = Velocity::default();
                             next_sleeping = false;
                             on_ground = false;
                         }
-                    } else if support_top_below(
+                    } else if support_top_below_with(
                         manager,
+                        &lookup,
                         &world_id,
                         next_position.x,
                         next_position.y,
@@ -483,22 +520,29 @@ impl ItemDropStore {
                 }
 
                 if !next_sleeping {
-                    next_velocity.y = (next_velocity.y - GRAVITY).max(-TERMINAL_VELOCITY);
-                    next_velocity.x *= DRAG;
-                    next_velocity.y *= DRAG;
-                    next_velocity.z *= DRAG;
+                    if let Some([fx, fy, fz]) = current_flow {
+                        next_velocity.x = (next_velocity.x * 0.85) + fx;
+                        next_velocity.y = ((next_velocity.y - GRAVITY * 0.35) + fy) * 0.85;
+                        next_velocity.z = (next_velocity.z * 0.85) + fz;
+                    } else {
+                        next_velocity.y = (next_velocity.y - GRAVITY).max(-TERMINAL_VELOCITY);
+                        next_velocity.x *= DRAG;
+                        next_velocity.y *= DRAG;
+                        next_velocity.z *= DRAG;
+                    }
 
                     // Eject first when starting inside a solid (break cell
                     // neighbors, re-logged or replaced blocks).
-                    if cell_is_solid(
+                    if cell_is_solid_with(
                         manager,
+                        &lookup,
                         &world_id,
                         next_position.x.floor() as i32,
                         next_position.y.floor() as i32,
                         next_position.z.floor() as i32,
                     ) {
                         if let Some(freed) =
-                            eject_up_to_air(manager, &world_id, next_position)
+                            eject_up_to_air_with(manager, &lookup, &world_id, next_position)
                         {
                             next_position = freed;
                             next_velocity = Velocity::default();
@@ -507,8 +551,9 @@ impl ItemDropStore {
 
                     // Per-axis horizontal collision: never drift into solids.
                     let probe_x = next_position.x + next_velocity.x;
-                    if cell_is_solid(
+                    if cell_is_solid_with(
                         manager,
+                        &lookup,
                         &world_id,
                         probe_x.floor() as i32,
                         next_position.y.floor() as i32,
@@ -519,8 +564,9 @@ impl ItemDropStore {
                         next_position.x = probe_x;
                     }
                     let probe_z = next_position.z + next_velocity.z;
-                    if cell_is_solid(
+                    if cell_is_solid_with(
                         manager,
+                        &lookup,
                         &world_id,
                         next_position.x.floor() as i32,
                         next_position.y.floor() as i32,
@@ -534,8 +580,9 @@ impl ItemDropStore {
                     // Vertical move with landing on the support top.
                     let probe_y = next_position.y + next_velocity.y;
                     if next_velocity.y <= 0.0
-                        && cell_is_solid(
+                        && cell_is_solid_with(
                             manager,
+                            &lookup,
                             &world_id,
                             next_position.x.floor() as i32,
                             probe_y.floor() as i32,
@@ -543,13 +590,20 @@ impl ItemDropStore {
                         )
                     {
                         next_position.y = probe_y.floor() + 1.0 + ITEM_REST_OFFSET;
-                        next_velocity = Velocity::default();
-                        next_sleeping = true;
-                        on_ground = true;
+                        next_velocity.y = 0.0;
+                        if has_horizontal_flow || current_flow.is_some() {
+                            next_sleeping = false;
+                            on_ground = true;
+                        } else {
+                            next_velocity = Velocity::default();
+                            next_sleeping = true;
+                            on_ground = true;
+                        }
                     } else {
                         next_position.y = probe_y;
-                        if cell_is_solid(
+                        if cell_is_solid_with(
                             manager,
+                            &lookup,
                             &world_id,
                             next_position.x.floor() as i32,
                             next_position.y.floor() as i32,
@@ -713,8 +767,71 @@ const ITEM_REST_OFFSET: f32 = 0.15;
 /// Upward eject scan height when a drop starts inside a solid.
 const EJECT_SCAN_HEIGHT: i32 = 3;
 
+/// Read-only capability & fluid snapshot lookup passed into drop physics.
+#[derive(Clone, Copy, Default)]
+pub struct BlockSolidFluidLookup<'a> {
+    pub block_registry: Option<&'a sc_block::registry::BlockStateRegistry>,
+    pub snapshot: Option<&'a sc_block::block_json::BlockJsonSnapshot>,
+    pub flags: Option<&'a sc_block::state::BlockComponentFlags>,
+}
+
+fn fluid_current_at(
+    manager: Option<&MinecraftWorldManager>,
+    lookup: &BlockSolidFluidLookup<'_>,
+    world_id: &MinecraftWorldId,
+    position: Position,
+) -> Option<[f32; 3]> {
+    let (Some(manager), Some(registry), Some(snapshot), Some(flags_table)) = (
+        manager,
+        lookup.block_registry,
+        lookup.snapshot,
+        lookup.flags,
+    ) else {
+        return None;
+    };
+    if flags_table.is_empty() {
+        return None;
+    }
+    let world = manager.get_world(world_id)?;
+    let view = crate::block::update::CachedMinecraftWorldView::new(world);
+    let pos = sc_block::position::BlockPosition::from_float(position.x, position.y, position.z);
+    let _ = crate::block::update::fluid::effective_fluid_at(
+        &view,
+        registry,
+        snapshot,
+        flags_table,
+        pos,
+    )?;
+    Some(crate::block::update::fluid::flow_velocity_at(
+        &view,
+        registry,
+        snapshot,
+        flags_table,
+        pos,
+    ))
+}
+
+#[allow(dead_code)]
 fn cell_is_solid(
     manager: Option<&MinecraftWorldManager>,
+    world_id: &MinecraftWorldId,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool {
+    cell_is_solid_with(
+        manager,
+        &BlockSolidFluidLookup::default(),
+        world_id,
+        bx,
+        by,
+        bz,
+    )
+}
+
+fn cell_is_solid_with(
+    manager: Option<&MinecraftWorldManager>,
+    lookup: &BlockSolidFluidLookup<'_>,
     world_id: &MinecraftWorldId,
     bx: i32,
     by: i32,
@@ -736,16 +853,31 @@ fn cell_is_solid(
     let chunk = column.read();
     let lx = bx.rem_euclid(16) as u8;
     let lz = bz.rem_euclid(16) as u8;
-    chunk
-        .block_at(lx, by, lz)
-        .map(|runtime_id| runtime_id.0 != sc_world::block_dictionary::air_runtime_id())
-        .unwrap_or(false)
+    let Some(runtime_id) = chunk.block_at(lx, by, lz) else {
+        return false;
+    };
+    if runtime_id.0 == sc_world::block_dictionary::air_runtime_id() {
+        return false;
+    }
+    if let (Some(registry), Some(flags_table)) = (lookup.block_registry, lookup.flags) {
+        if !flags_table.is_empty() {
+            if let Some(dense) = registry.by_runtime_id(runtime_id) {
+                use sc_block::state::flags;
+                return !flags_table.has(dense, flags::IS_AIR)
+                    && !flags_table.has(dense, flags::LIQUID)
+                    && !flags_table.has(dense, flags::NO_COLLISION)
+                    && !flags_table.has(dense, flags::REPLACEABLE);
+            }
+        }
+    }
+    true
 }
 
 /// Highest supporting block top at or below the position (up to 2 cells
 /// down). `None` means free fall (or unloaded columns, which count as air).
-fn support_top_below(
+fn support_top_below_with(
     manager: Option<&MinecraftWorldManager>,
+    lookup: &BlockSolidFluidLookup<'_>,
     world_id: &MinecraftWorldId,
     x: f32,
     y: f32,
@@ -754,8 +886,9 @@ fn support_top_below(
     let base_y = (y - 0.2).floor() as i32;
     for offset in 0..3 {
         let by = base_y - offset;
-        if cell_is_solid(
+        if cell_is_solid_with(
             manager,
+            lookup,
             world_id,
             x.floor() as i32,
             by,
@@ -769,8 +902,9 @@ fn support_top_below(
 
 /// Pop a drop out of a solid cell to the first air cell above (up to
 /// [`EJECT_SCAN_HEIGHT`]), keeping x/z and centering on the freed cell.
-fn eject_up_to_air(
+fn eject_up_to_air_with(
     manager: Option<&MinecraftWorldManager>,
+    lookup: &BlockSolidFluidLookup<'_>,
     world_id: &MinecraftWorldId,
     position: Position,
 ) -> Option<Position> {
@@ -778,7 +912,7 @@ fn eject_up_to_air(
     let by = position.y.floor() as i32;
     let bz = position.z.floor() as i32;
     for dy in 1..=EJECT_SCAN_HEIGHT {
-        if !cell_is_solid(manager, world_id, bx, by + dy, bz) {
+        if !cell_is_solid_with(manager, lookup, world_id, bx, by + dy, bz) {
             return Some(Position::new(
                 position.x,
                 (by + dy) as f32 + 0.5,
@@ -798,11 +932,20 @@ pub fn item_drop_tick(
     mut outbox: sc_ecs::params::resource::ResMut<NetworkOutbox>,
 ) {
     let manager = world.get_resource::<MinecraftWorldManager>();
+    let block_registry = world.get_resource::<sc_block::registry::BlockStateRegistry>();
+    let json_registry = world.get_resource::<sc_block::block_json::BlockJsonRegistry>();
+    let flags_table = world.get_resource::<sc_block::state::BlockComponentFlags>();
+    let snapshot_arc = json_registry.as_ref().and_then(|r| r.get());
+    let lookup = BlockSolidFluidLookup {
+        block_registry: block_registry.as_deref(),
+        snapshot: snapshot_arc.as_deref(),
+        flags: flags_table.as_deref(),
+    };
     let mut faults = world.get_resource_mut::<PendingConnectionFaults>();
     let mut publisher = IntentPublisher::new(&mut outbox)
         .with_world(&world)
         .maybe_with_faults(faults.as_deref_mut());
-    store.tick(manager.as_deref(), &registry, &mut publisher);
+    store.tick_with_blocks(manager.as_deref(), lookup, &registry, &mut publisher);
 }
 
 /// Pickup check for non-spectator players every tick.

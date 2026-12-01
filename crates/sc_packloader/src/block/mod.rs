@@ -11,12 +11,12 @@ pub mod component;
 pub mod parse;
 
 pub use component::{
-    collision_boxes_of, is_ignored_component, CanContainLiquid, Chest, CollisionBox, CollisionBoxes,
-    CraftingTable, DestructibleByMining, EfficiencyRule, Furnace, LightDampening, LightEmission,
-    Liquid, Mining, MiningRule, MiningToolEntry, NeedsSupport, RandomTick, Replaceable,
-    Unbreakable, WorkstationSlot, WorkstationSlotRole, ALLOWED_MINING_ENCHANTS,
-    DEFAULT_HARVEST_PENALTY, EFFICIENCY_MAX_LEVEL_MAX, EFFICIENCY_MAX_LEVEL_MIN,
-    HARVESTED_BRANCH_FACTOR, IGNORED_COMPONENTS,
+    collision_boxes_of, is_ignored_component, BlockTick, CanContainLiquid, Chest, CollisionBox,
+    CollisionBoxes, CraftingTable, DestructibleByMining, EfficiencyRule, Furnace, LightDampening,
+    LightEmission, Liquid, LiquidNetherOverride, Mining, MiningRule, MiningToolEntry, NeedsSupport,
+    RandomTick, Replaceable, Unbreakable, WorkstationSlot, WorkstationSlotRole,
+    ALLOWED_MINING_ENCHANTS, DEFAULT_HARVEST_PENALTY, EFFICIENCY_MAX_LEVEL_MAX,
+    EFFICIENCY_MAX_LEVEL_MIN, HARVESTED_BRANCH_FACTOR, IGNORED_COMPONENTS,
 };
 use crate::components_export;
 use crate::loot_tables::Loot;
@@ -64,6 +64,7 @@ components_export![
     DestructibleByMining = "minecraft:destructible_by_mining",
     Replaceable = "sc:replaceable",
     Liquid = "sc:liquid",
+    BlockTick = "sc:block_tick",
     RandomTick = "sc:random_tick",
     NeedsSupport = "sc:needs_support",
     CanContainLiquid = "sc:can_contain_liquid",

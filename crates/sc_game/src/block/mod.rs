@@ -21,6 +21,7 @@
 pub mod facts;
 pub mod facing;
 pub mod interaction;
+pub mod update;
 
 pub use facts::{block_changed_to_outbox, harvested_for_hand, roll_break_drops, BreakSettlementReceipts};
 pub use interaction::{
@@ -33,3 +34,4 @@ pub use interaction::{
     OrderedMiningAction, PlaceBlockRequest, StartBreakRequest, BREAK_EARLY_TOLERANCE_TICKS,
     FALLBACK_BREAK_TIME_TICKS,
 };
+pub use update::{block_tick, schedule_updates_from_fact, validate_block_updates};

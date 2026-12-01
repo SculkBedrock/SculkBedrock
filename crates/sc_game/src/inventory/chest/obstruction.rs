@@ -59,6 +59,22 @@ pub fn is_chest_obstructed(
         return false;
     }
 
+    // 0. Capability flags (authoritative data-driven full-opaque-solid check).
+    if let (Some(registry), Some(flags_table)) = (
+        world.get_resource::<BlockStateRegistry>(),
+        world.get_resource::<sc_block::state::BlockComponentFlags>(),
+    ) {
+        if !flags_table.is_empty() {
+            if let Some(dense) = registry.by_runtime_id(runtime_id) {
+                return flags_table.has(dense, sc_block::state::flags::SOLID)
+                    && !flags_table.has(dense, sc_block::state::flags::TRANSPARENT)
+                    && !flags_table.has(dense, sc_block::state::flags::IS_AIR)
+                    && !flags_table.has(dense, sc_block::state::flags::LIQUID)
+                    && !flags_table.has(dense, sc_block::state::flags::NO_COLLISION);
+            }
+        }
+    }
+
     // 1. Quick identifier/name filter via the global block dictionary.
     let dict = BlockStateDictionary::global();
     if let Some(entry) = dict.get(runtime_id.0) {

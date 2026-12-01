@@ -161,6 +161,8 @@ impl PlayerMovementState {
 /// rolling back (outbound intents to the network domain).
 pub fn movement_input_drain(world: World, mut outbox: ResMut<NetworkOutbox>) {
     let mut faults = world.get_resource_mut::<PendingConnectionFaults>();
+    let block_registry = world.get_resource::<sc_block::registry::BlockStateRegistry>();
+    let flags_table = world.get_resource::<sc_block::state::BlockComponentFlags>();
     let mut publisher = IntentPublisher::new(&mut outbox)
         .with_world(&world)
         .maybe_with_faults(faults.as_deref_mut());
@@ -292,7 +294,13 @@ pub fn movement_input_drain(world: World, mut outbox: ResMut<NetworkOutbox>) {
 
             // Collision: target AABB against loaded solid blocks.
             let target = physics.aabb.at(client_feet.x, client_feet.y, client_feet.z);
-            if world_collides(&world_manager, &world_id, &target) {
+            if world_collides_with_flags(
+                &world_manager,
+                &world_id,
+                &target,
+                block_registry.as_deref(),
+                flags_table.as_deref(),
+            ) {
                 continue;
             }
 
@@ -324,7 +332,13 @@ pub fn movement_input_drain(world: World, mut outbox: ResMut<NetworkOutbox>) {
                 let below = physics
                     .aabb
                     .at(server_pos.x, server_pos.y - 0.02, server_pos.z);
-                world_collides(&world_manager, &world_id, &below)
+                world_collides_with_flags(
+                    &world_manager,
+                    &world_id,
+                    &below,
+                    block_registry.as_deref(),
+                    flags_table.as_deref(),
+                )
             };
             // Write the motion Transform component.
             if let Some(transform) = world.get_component::<Transform>(&entity) {
@@ -354,7 +368,15 @@ pub fn movement_input_drain(world: World, mut outbox: ResMut<NetworkOutbox>) {
         let immersion = detect_immersion(&world_manager, &world_id, &server_pos, physics.aabb.max_y);
         let req_start = inputs.iter().any(|i| i.start_swimming);
         let req_stop = inputs.iter().any(|i| i.stop_swimming);
-        let can_stand = has_headroom(&world_manager, &world_id, &server_pos, world_collides);
+        let can_stand = has_headroom(&world_manager, &world_id, &server_pos, |m, id, box_| {
+            world_collides_with_flags(
+                m,
+                id,
+                box_,
+                block_registry.as_deref(),
+                flags_table.as_deref(),
+            )
+        });
 
         let next_swimming = evaluate_swimming_transition(
             current_swimming,
@@ -449,6 +471,8 @@ pub fn movement_physics(world: World, mut outbox: ResMut<NetworkOutbox>) {
     let Some(world_manager) = world.get_resource::<MinecraftWorldManager>() else {
         return;
     };
+    let block_registry = world.get_resource::<sc_block::registry::BlockStateRegistry>();
+    let flags_table = world.get_resource::<sc_block::state::BlockComponentFlags>();
     let mut faults = world.get_resource_mut::<PendingConnectionFaults>();
     let mut publisher = IntentPublisher::new(&mut outbox)
         .with_world(&world)
@@ -480,21 +504,39 @@ pub fn movement_physics(world: World, mut outbox: ResMut<NetworkOutbox>) {
         let mut on_ground = tf.on_ground;
 
         let target = physics.aabb.at(pos.x + vel.x, pos.y, pos.z);
-        if !world_collides(&world_manager, &world_id, &target) {
+        if !world_collides_with_flags(
+            &world_manager,
+            &world_id,
+            &target,
+            block_registry.as_deref(),
+            flags_table.as_deref(),
+        ) {
             pos.x += vel.x;
         } else {
             vel.x = 0.0;
         }
 
         let target = physics.aabb.at(pos.x, pos.y, pos.z + vel.z);
-        if !world_collides(&world_manager, &world_id, &target) {
+        if !world_collides_with_flags(
+            &world_manager,
+            &world_id,
+            &target,
+            block_registry.as_deref(),
+            flags_table.as_deref(),
+        ) {
             pos.z += vel.z;
         } else {
             vel.z = 0.0;
         }
 
         let target = physics.aabb.at(pos.x, pos.y + vel.y, pos.z);
-        if !world_collides(&world_manager, &world_id, &target) {
+        if !world_collides_with_flags(
+            &world_manager,
+            &world_id,
+            &target,
+            block_registry.as_deref(),
+            flags_table.as_deref(),
+        ) {
             pos.y += vel.y;
             on_ground = false;
         } else {
@@ -642,6 +684,32 @@ pub fn movement_broadcast(world: World, mut outbox: ResMut<NetworkOutbox>) {
     }
 }
 
+#[inline]
+pub(crate) fn is_solid_state(
+    flags_table: Option<&sc_block::state::BlockComponentFlags>,
+    block_registry: Option<&sc_block::registry::BlockStateRegistry>,
+    runtime_id: u32,
+    air: u32,
+) -> bool {
+    if runtime_id == air {
+        return false;
+    }
+    if let (Some(flags_table), Some(registry)) = (flags_table, block_registry) {
+        if !flags_table.is_empty() {
+            if let Some(dense) =
+                registry.by_runtime_id(sc_world::chunk::BlockRuntimeId(runtime_id))
+            {
+                use sc_block::state::flags;
+                return !flags_table.has(dense, flags::IS_AIR)
+                    && !flags_table.has(dense, flags::LIQUID)
+                    && !flags_table.has(dense, flags::NO_COLLISION)
+                    && !flags_table.has(dense, flags::REPLACEABLE);
+            }
+        }
+    }
+    is_solid_block(runtime_id, air)
+}
+
 /// Whether a block runtime ID represents a solid collision obstacle.
 /// Air, water, flowing water, lava, and bubble columns are non-solid fluids/passable.
 pub(crate) fn is_solid_block(runtime_id: u32, air: u32) -> bool {
@@ -683,6 +751,16 @@ pub(crate) fn world_collides(
     world_id: &MinecraftWorldId,
     aabb: &Aabb,
 ) -> bool {
+    world_collides_with_flags(world_manager, world_id, aabb, None, None)
+}
+
+pub(crate) fn world_collides_with_flags(
+    world_manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    aabb: &Aabb,
+    block_registry: Option<&sc_block::registry::BlockStateRegistry>,
+    flags_table: Option<&sc_block::state::BlockComponentFlags>,
+) -> bool {
     let Some(minecraft_world) = world_manager.get_world(world_id) else {
         return false;
     };
@@ -707,7 +785,7 @@ pub(crate) fn world_collides(
             let lz = bz.rem_euclid(16) as u8;
             for by in min_y..=max_y {
                 if let Some(runtime_id) = chunk.block_at(lx, by, lz) {
-                    if is_solid_block(runtime_id.0, air) {
+                    if is_solid_state(flags_table, block_registry, runtime_id.0, air) {
                         return true;
                     }
                 }
@@ -829,8 +907,9 @@ fn landing_material(
     let dict = sc_world::block_dictionary::BlockStateDictionary::global();
     let is_water = |id: Option<sc_world::chunk::BlockRuntimeId>| {
         id.is_some_and(|id| {
-            dict.get(id.0)
-                .is_some_and(|entry| entry.name == "minecraft:water")
+            dict.get(id.0).is_some_and(|entry| {
+                entry.name == "minecraft:water" || entry.name == "minecraft:flowing_water"
+            })
         })
     };
     let is_slime = |id: Option<sc_world::chunk::BlockRuntimeId>| {

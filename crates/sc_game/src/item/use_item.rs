@@ -410,6 +410,28 @@ fn begin_item_use(
         );
         return false;
     }
+    let is_empty_bucket = world
+        .get_resource::<ItemRegistry>()
+        .and_then(|reg| reg.get(stack.runtime_id))
+        .is_some_and(|def| def.name.as_ref() == "minecraft:bucket");
+    if is_empty_bucket {
+        if let (Some(mut queue), Some(mut reservations)) = (
+            world.get_resource_mut::<sc_block::write::BlockChangeQueue>(),
+            world.get_resource_mut::<crate::block::interaction::BlockPlacementReservations>(),
+        ) {
+            if crate::block::interaction::bucket::try_scoop_in_air(
+                world,
+                request.entity,
+                request.slot,
+                stack.runtime_id,
+                &mut queue,
+                &mut reservations,
+                publisher,
+            ) {
+                return false;
+            }
+        }
+    }
     let Some(profile) = UseProfile::resolve(world, stack.runtime_id) else {
         return false;
     };

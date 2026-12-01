@@ -22,12 +22,56 @@ use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
 use crate::net::NetworkOutbox;
 
 fn target_is_replaceable(
+    world: &World,
     manager: &MinecraftWorldManager,
     world_id: &MinecraftWorldId,
     target: &BlockPosition,
 ) -> bool {
-    block_at(manager, world_id, target)
-        == Some(BlockRuntimeId(sc_world::block_dictionary::air_runtime_id()))
+    let Some(state) = block_at(manager, world_id, target) else {
+        return false;
+    };
+    if state.0 == sc_world::block_dictionary::air_runtime_id() {
+        return true;
+    }
+    if let (Some(block_registry), Some(flags_table)) = (
+        world.get_resource::<BlockStateRegistry>(),
+        world.get_resource::<sc_block::state::BlockComponentFlags>(),
+    ) {
+        if !flags_table.is_empty() {
+            if let Some(dense) = block_registry.by_runtime_id(state) {
+                use sc_block::state::flags;
+                return flags_table.has(dense, flags::IS_AIR)
+                    || flags_table.has(dense, flags::REPLACEABLE)
+                    || flags_table.has(dense, flags::LIQUID);
+            }
+        }
+    }
+    false
+}
+
+fn clicked_block_is_replaceable_cover(
+    world: &World,
+    manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    pos: &BlockPosition,
+) -> bool {
+    let Some(state) = block_at(manager, world_id, pos) else {
+        return false;
+    };
+    if let (Some(block_registry), Some(flags_table)) = (
+        world.get_resource::<BlockStateRegistry>(),
+        world.get_resource::<sc_block::state::BlockComponentFlags>(),
+    ) {
+        if !flags_table.is_empty() {
+            if let Some(dense) = block_registry.by_runtime_id(state) {
+                use sc_block::state::flags;
+                return flags_table.has(dense, flags::REPLACEABLE)
+                    && !flags_table.has(dense, flags::IS_AIR)
+                    && !flags_table.has(dense, flags::LIQUID);
+            }
+        }
+    }
+    false
 }
 
 fn target_intersects_player(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
@@ -124,6 +168,16 @@ pub fn handle_place_block(
         if use_spawn_egg(&world, &request, &mut outbox) {
             continue;
         }
+        if super::bucket::use_bucket(
+            &world,
+            &request,
+            &item_registry,
+            &mut queue,
+            &mut outbox,
+            &mut reservations,
+        ) {
+            continue;
+        }
         // Item runtime id to block network runtime id (ItemRegistry version-pack driven).
         let Ok(item_runtime_id) = u16::try_from(request.item_id) else {
             warn!(
@@ -153,13 +207,30 @@ pub fn handle_place_block(
             continue;
         };
 
-        // Target cell = clicked block plus face offset.
+        // Target cell = clicked replaceable cover (if clicked directly) else clicked block + face offset.
         let (dx, dy, dz) = face_offset(request.face);
-        let target = BlockPosition::new(
+        let offset_target = BlockPosition::new(
             request.position.x + dx,
             request.position.y + dy,
             request.position.z + dz,
         );
+        let Some(world_id) = world.get_component::<MinecraftWorldId>(&request.entity) else {
+            continue;
+        };
+        let Some(world_manager) = world.get_resource::<MinecraftWorldManager>() else {
+            request_inventory_resync(&world, &mut outbox, &request.entity);
+            continue;
+        };
+        let target = if clicked_block_is_replaceable_cover(
+            &world,
+            &world_manager,
+            &world_id,
+            &request.position,
+        ) {
+            request.position
+        } else {
+            offset_target
+        };
 
         // Distance check (target cell).
         if !in_reach(&world, &request.entity, &target) {
@@ -171,14 +242,7 @@ pub fn handle_place_block(
             continue;
         }
 
-        let Some(world_id) = world.get_component::<MinecraftWorldId>(&request.entity) else {
-            continue;
-        };
-        let Some(world_manager) = world.get_resource::<MinecraftWorldManager>() else {
-            request_inventory_resync(&world, &mut outbox, &request.entity);
-            continue;
-        };
-        if !target_is_replaceable(&world_manager, &world_id, &target) {
+        if !target_is_replaceable(&world, &world_manager, &world_id, &target) {
             warn!(
                 "[interaction] target block is not replaceable or not loaded; skipping place: target={}",
                 target
@@ -194,6 +258,63 @@ pub fn handle_place_block(
             request_inventory_resync(&world, &mut outbox, &request.entity);
             continue;
         }
+
+        let placed_state = BlockRuntimeId(resolve_placement_state(
+            &world,
+            &request.entity,
+            block_runtime_id,
+            request.face,
+            request.click_y,
+            &target,
+        ));
+        let Some(target_l0_exp) = block_snapshot(&world_manager, &world_id, &target) else {
+            request_inventory_resync(&world, &mut outbox, &request.entity);
+            continue;
+        };
+        let air = BlockRuntimeId(sc_world::block_dictionary::air_runtime_id());
+        let waterlog_companion = {
+            let l1_exp = block_snapshot_layer(&world_manager, &world_id, &target, 1);
+            let can_waterlog_placed = world
+                .get_resource::<BlockStateRegistry>()
+                .zip(world.get_resource::<sc_block::state::BlockComponentFlags>())
+                .is_some_and(|(reg, flags_table)| {
+                    !flags_table.is_empty()
+                        && reg.by_runtime_id(placed_state).is_some_and(|d| {
+                            flags_table.has(d, sc_block::state::flags::CAN_CONTAIN_LIQUID)
+                        })
+                });
+            let l0_is_waterloggable_source = world
+                .get_resource::<BlockStateRegistry>()
+                .zip(world.get_resource::<BlockJsonRegistry>())
+                .and_then(|(reg, jreg)| {
+                    jreg.get().and_then(|snap| {
+                        crate::block::update::fluid::liquid_props_of(
+                            &reg,
+                            &snap,
+                            target_l0_exp.state,
+                        )
+                        .map(|(_, f, d)| f.can_waterlog && d == 0)
+                    })
+                })
+                .unwrap_or(false);
+            if can_waterlog_placed && l0_is_waterloggable_source {
+                Some(sc_block::write::CompanionLayerChange {
+                    layer: 1,
+                    state: target_l0_exp.state,
+                    expected_state: l1_exp.map(|e| e.state),
+                    flags: update_flags::DEFAULT,
+                })
+            } else if l1_exp.is_some_and(|e| e.state != air) {
+                Some(sc_block::write::CompanionLayerChange {
+                    layer: 1,
+                    state: air,
+                    expected_state: l1_exp.map(|e| e.state),
+                    flags: update_flags::DEFAULT,
+                })
+            } else {
+                None
+            }
+        };
 
         let reservation = if is_creative(&world, &request.entity) {
             None
@@ -237,30 +358,39 @@ pub fn handle_place_block(
             crate::inventory::crafting::bump_inventory_revision(&world, &request.entity);
             Some(InventoryReservation {
                 entity: request.entity,
-                inventory: (*inventory).clone(),
-                slot,
-                item: ItemStack {
-                    count: 1,
-                    ..reserved_item
-                },
+                inventory: Some((*inventory).clone()),
+                rollback: Some(ReservationKind::PlacedOne {
+                    slot,
+                    item: ItemStack {
+                        count: 1,
+                        ..reserved_item
+                    },
+                }),
+                on_applied_effect: None,
             })
         };
 
-        let request_id = queue.push(BlockChange {
+        let primary_change = BlockChange {
             world_id: world_id.as_ref().clone(),
             position: target,
             layer: 0,
-            state: BlockRuntimeId(resolve_placement_state(
-                &world,
-                &request.entity,
-                block_runtime_id,
-                request.face,
-                request.click_y,
-                &target,
-            )),
+            state: placed_state,
             cause: BlockChangeCause::Player(request.entity),
             flags: update_flags::DEFAULT,
-        });
+        };
+        let pushed_id = if let Some(companion) = waterlog_companion {
+            queue.try_push_paired(primary_change, target_l0_exp, companion, None)
+        } else {
+            queue.try_push_with_expectation(primary_change, target_l0_exp)
+        };
+        let Some(request_id) = pushed_id else {
+            if let Some(mut res) = reservation {
+                rollback_reservation(&world, &mut res, &mut outbox);
+            } else {
+                request_inventory_resync(&world, &mut outbox, &request.entity);
+            }
+            continue;
+        };
         if let Some(reservation) = reservation {
             reservations.pending.insert(request_id, reservation);
         }
@@ -459,6 +589,32 @@ fn resolve_placement_state(
     crate::block::facing::orient_state(&registry, base_hash, &ctx)
 }
 
+fn rollback_reservation(
+    world: &World,
+    reservation: &mut InventoryReservation,
+    outbox: &mut NetworkOutbox,
+) {
+    if let (Some(inventory), Some(rollback)) = (&reservation.inventory, reservation.rollback.take()) {
+        match rollback {
+            ReservationKind::PlacedOne { slot, item } => {
+                if !inventory.restore_one(slot, &item) {
+                    warn!(
+                        "[interaction] failed to merge inventory rollback: entity={:?}",
+                        reservation.entity
+                    );
+                }
+            }
+            ReservationKind::SlotSnapshots(slots) => {
+                for (slot, stack) in slots {
+                    inventory.set(slot, stack);
+                }
+            }
+        }
+        crate::inventory::crafting::bump_inventory_revision(world, &reservation.entity);
+    }
+    request_inventory_resync(world, outbox, &reservation.entity);
+}
+
 /// Consume authoritative block-write results and roll back only rejected
 /// inventory reservations.
 pub fn resolve_block_placement_reservations(
@@ -468,22 +624,36 @@ pub fn resolve_block_placement_reservations(
     mut outbox: ResMut<NetworkOutbox>,
 ) {
     for result in reader.read() {
-        let Some(reservation) = reservations.pending.remove(&result.request_id) else {
+        let Some(mut reservation) = reservations.pending.remove(&result.request_id) else {
             continue;
         };
         if result.applied {
+            if let Some((world_id, pos, cue, particle)) = reservation.on_applied_effect {
+                let mut publisher = crate::net::IntentPublisher::new(&mut outbox).with_world(&world);
+                let x = pos.x as f32 + 0.5;
+                let y = pos.y as f32 + 0.5;
+                let z = pos.z as f32 + 0.5;
+                publisher.publish(crate::net::PlaySound {
+                    world_id: world_id.clone(),
+                    cue,
+                    data: 0,
+                    x,
+                    y,
+                    z,
+                });
+                if let Some(pcue) = particle {
+                    publisher.publish(crate::net::PlayParticle {
+                        world_id,
+                        cue: pcue,
+                        data: 0,
+                        x,
+                        y,
+                        z,
+                    });
+                }
+            }
             continue;
         }
-        if !reservation
-            .inventory
-            .restore_one(reservation.slot, &reservation.item)
-        {
-            warn!(
-                "[interaction] failed to merge inventory rollback: request_id={} entity={:?}",
-                result.request_id, reservation.entity
-            );
-        }
-        crate::inventory::crafting::bump_inventory_revision(&world, &reservation.entity);
-        request_inventory_resync(&world, &mut outbox, &reservation.entity);
+        rollback_reservation(&world, &mut reservation, &mut outbox);
     }
 }

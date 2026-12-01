@@ -118,14 +118,25 @@ fn compile_state_columns(
             Some(r.0)
         }
     };
-    let liquid: Option<Box<str>> = match get(Liquid::NAME) {
-        None => None,
-        Some(v) => {
-            let l: Liquid = serde_json::from_value(v)
-                .map_err(|e| bad(Liquid::NAME, format!("内部不一致：{e}")))?;
-            Some(Box::from(l.kind.as_str()))
-        }
-    };
+    let (liquid, fluid): (Option<Box<str>>, Option<crate::fluid::FluidCompiled>) =
+        match get(Liquid::NAME) {
+            None => (None, None),
+            Some(v) => {
+                let l: Liquid = serde_json::from_value(v)
+                    .map_err(|e| bad(Liquid::NAME, format!("内部不一致：{e}")))?;
+                let compiled = crate::fluid::FluidCompiled::from_component(&l);
+                (Some(Box::from(l.kind.as_str())), Some(compiled))
+            }
+        };
+    let block_tick: Option<crate::fluid::BlockTickCompiled> =
+        match get(sc_packloader::block::BlockTick::NAME) {
+            None => None,
+            Some(v) => {
+                let bt: sc_packloader::block::BlockTick = serde_json::from_value(v)
+                    .map_err(|e| bad(sc_packloader::block::BlockTick::NAME, format!("内部不一致：{e}")))?;
+                Some(crate::fluid::BlockTickCompiled::from_component(&bt))
+            }
+        };
     let random_tick: Option<bool> = match get(RandomTick::NAME) {
         None => None,
         Some(v) => {
@@ -201,6 +212,7 @@ fn compile_state_columns(
             plugin.push((Box::from(name.as_str()), value.clone()));
         }
     }
+    let reacts = fluid.is_some() || block_tick.is_some();
     snapshot.collision.push(collision);
     snapshot.mining_seconds.push(mining_seconds);
     snapshot.unbreakable.push(unbreakable);
@@ -209,6 +221,9 @@ fn compile_state_columns(
     snapshot.loot.push(loot);
     snapshot.replaceable.push(replaceable);
     snapshot.liquid.push(liquid);
+    snapshot.fluids.push(fluid);
+    snapshot.block_ticks.push(block_tick);
+    snapshot.reacts_to_neighbor.push(reacts);
     snapshot.random_tick.push(random_tick);
     snapshot.needs_support.push(needs_support);
     snapshot.can_contain_liquid.push(can_contain_liquid);
@@ -511,6 +526,9 @@ pub fn compile_bundle(
         loot: Vec::with_capacity(total_states),
         replaceable: Vec::with_capacity(total_states),
         liquid: Vec::with_capacity(total_states),
+        fluids: Vec::with_capacity(total_states),
+        block_ticks: Vec::with_capacity(total_states),
+        reacts_to_neighbor: Vec::with_capacity(total_states),
         random_tick: Vec::with_capacity(total_states),
         needs_support: Vec::with_capacity(total_states),
         can_contain_liquid: Vec::with_capacity(total_states),

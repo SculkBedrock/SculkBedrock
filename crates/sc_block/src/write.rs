@@ -79,6 +79,22 @@ pub struct BlockChange {
     pub flags: u32,
 }
 
+/// 同格原子双层变更的副层载荷（与主变更共用同一把列写锁与同一期望基准）。
+///
+/// Optional companion-layer mutation committed atomically under the same
+/// column write lock as its primary [`BlockChange`].
+#[derive(Clone, Debug)]
+pub struct CompanionLayerChange {
+    /// 副层编号（例如 `1` 表示水层）。
+    pub layer: u8,
+    /// 目标运行时状态 id。
+    pub state: BlockRuntimeId,
+    /// 可选的副层前置期望状态；校验失败时连同主变更一并拒绝。
+    pub expected_state: Option<BlockRuntimeId>,
+    /// UpdateBlock 网络标志位。
+    pub flags: u32,
+}
+
 /// 队列中的待处理变更（携带请求 id 与可选的破坏上下文）。
 ///
 /// A pending change inside the queue (carries the request id and optional break context).
@@ -90,6 +106,8 @@ pub struct PendingBlockChange {
     pub change: BlockChange,
     /// 可选的前置期望（乐观并发控制）/ Optional precondition (optimistic concurrency control).
     pub expectation: Option<BlockExpectation>,
+    /// 可选的同锁原子副层变更 / Optional atomic companion layer mutation.
+    pub companion: Option<CompanionLayerChange>,
     /// 可选的破坏上下文（挖掘掉落需要）/ Optional break context (needed for mining drops).
     pub break_context: Option<BlockBreakContext>,
 }
@@ -172,9 +190,50 @@ impl BlockChangeQueue {
             request_id,
             change,
             expectation: None,
+            companion: None,
             break_context: None,
         });
         request_id
+    }
+
+    /// 尝试入队一次带前置期望的变更；事实队列饱和时返回 `None`。
+    ///
+    /// Tries to enqueue one change guarded by a [`BlockExpectation`]; returns `None`
+    /// when the fact queue is at capacity.
+    pub fn try_push_with_expectation(
+        &mut self,
+        change: BlockChange,
+        expectation: BlockExpectation,
+    ) -> Option<u64> {
+        if self.pending.len() >= BlockChangedQueue::MAX_ENTRIES {
+            return None;
+        }
+        let id = self.push(change);
+        let pending = self.pending.last_mut().expect("just pushed");
+        pending.expectation = Some(expectation);
+        Some(id)
+    }
+
+    /// 尝试入队一次原子双层变更（主变更 + 副层变更在同一列写锁下校验与落盘）。
+    ///
+    /// Tries to enqueue an atomic two-layer change (primary + companion verified
+    /// and applied under the same `ChunkColumn` write guard).
+    pub fn try_push_paired(
+        &mut self,
+        change: BlockChange,
+        expectation: BlockExpectation,
+        companion: CompanionLayerChange,
+        break_context: Option<BlockBreakContext>,
+    ) -> Option<u64> {
+        if self.pending.len() + 2 > BlockChangedQueue::MAX_ENTRIES {
+            return None;
+        }
+        let id = self.push(change);
+        let pending = self.pending.last_mut().expect("just pushed");
+        pending.expectation = Some(expectation);
+        pending.companion = Some(companion);
+        pending.break_context = break_context;
+        Some(id)
     }
 
     /// 尝试入队一次带期望与破坏上下文的破坏变更；事实队列满时拒绝。
@@ -297,6 +356,8 @@ struct PendingBlockChangeLoad {
     busy_retries: u8,
     /// 可选的前置期望 / Optional precondition.
     expectation: Option<BlockExpectation>,
+    /// 可选的原子副层变更 / Optional atomic companion layer mutation.
+    companion: Option<CompanionLayerChange>,
     /// 可选的破坏上下文 / Optional break context.
     break_context: Option<BlockBreakContext>,
 }
@@ -329,6 +390,7 @@ impl PendingBlockChangeLoad {
             retry_at,
             busy_retries: 0,
             expectation: None,
+            companion: None,
             break_context: None,
         }
     }
@@ -458,6 +520,11 @@ impl BlockChangedQueue {
         self.entries.len() < Self::MAX_ENTRIES
     }
 
+    /// 是否至少可容纳 `needed` 条事实 / Whether capacity remains for `needed` facts.
+    pub fn has_capacity_for(&self, needed: usize) -> bool {
+        self.entries.len().saturating_add(needed) <= Self::MAX_ENTRIES
+    }
+
     /// 弹出队首事实 / Pops the front fact.
     pub fn pop_front(&mut self) -> Option<BlockChanged> {
         self.entries.pop_front()
@@ -525,20 +592,31 @@ fn apply_loaded_change(
     pending: PendingBlockChange,
     column: Arc<ChunkColumn>,
 ) -> Result<(), PendingBlockChange> {
+    apply_loaded_change_with_batch_base(world, pending, column, None)
+}
+
+fn apply_loaded_change_with_batch_base(
+    world: &World,
+    pending: PendingBlockChange,
+    column: Arc<ChunkColumn>,
+    batch_base_generation: Option<u64>,
+) -> Result<(), PendingBlockChange> {
     let Some(mut facts) = world.get_resource_mut::<BlockChangedQueue>() else {
         return Err(pending);
     };
-    if !facts.has_capacity() {
+    let needed_facts = if pending.companion.is_some() { 2 } else { 1 };
+    if !facts.has_capacity_for(needed_facts) {
         return Err(pending);
     }
     let PendingBlockChange {
         request_id,
         change,
         expectation,
+        companion,
         break_context,
     } = pending;
     let subchunk_y = change.position.y.div_euclid(SUBCHUNK_SIZE) as i8;
-    let (previous, dimension, generation) = {
+    let outcome = {
         let mut chunk = column.write();
         if let Some(expected) = expectation {
             let current = chunk.block_at_layer(
@@ -547,10 +625,31 @@ fn apply_loaded_change(
                 change.position.y,
                 change.position.local_z(),
             );
-            if column.incarnation() != expected.incarnation
-                || column.generation() != expected.generation
-                || current != Some(expected.state)
-            {
+            let companion_mismatch = companion
+                .as_ref()
+                .and_then(|comp| {
+                    comp.expected_state.map(|exp_state| {
+                        let comp_cur = chunk.block_at_layer(
+                            comp.layer as usize,
+                            change.position.local_x(),
+                            change.position.y,
+                            change.position.local_z(),
+                        );
+                        (comp, comp_cur, comp_cur != Some(exp_state))
+                    })
+                });
+            let generation_mismatch = match batch_base_generation {
+                Some(base_gen) => expected.generation != base_gen,
+                None => column.generation() != expected.generation,
+            };
+            let primary_mismatch = column.incarnation() != expected.incarnation
+                || generation_mismatch
+                || current != Some(expected.state);
+            let any_companion_mismatch = companion_mismatch
+                .as_ref()
+                .is_some_and(|(_, _, mismatch)| *mismatch);
+
+            if primary_mismatch || any_companion_mismatch {
                 if let Some(current) = current {
                     facts.push(BlockChanged {
                         request_id,
@@ -567,6 +666,22 @@ fn apply_loaded_change(
                         break_context: None,
                     });
                 }
+                if let Some((comp, Some(comp_cur), true)) = companion_mismatch {
+                    facts.push(BlockChanged {
+                        request_id,
+                        world_id: change.world_id.clone(),
+                        dimension: chunk.dimension,
+                        incarnation: column.incarnation(),
+                        generation: column.generation(),
+                        position: change.position,
+                        layer: comp.layer,
+                        previous: comp_cur,
+                        current: comp_cur,
+                        cause: change.cause,
+                        flags: update_flags::NETWORK,
+                        break_context: None,
+                    });
+                }
                 send_change_result(world, request_id, false);
                 return Ok(());
             }
@@ -578,11 +693,28 @@ fn apply_loaded_change(
             change.position.local_z(),
             change.state,
         );
-        if previous.is_some_and(|previous| previous != change.state) {
+        let companion_previous = if let (Some(_), Some(comp)) = (previous, companion.as_ref()) {
+            chunk.set_block_at(
+                comp.layer as usize,
+                change.position.local_x(),
+                change.position.y,
+                change.position.local_z(),
+                comp.state,
+            )
+        } else {
+            None
+        };
+        let primary_changed = previous.is_some_and(|prev| prev != change.state);
+        let companion_changed = companion
+            .as_ref()
+            .zip(companion_previous)
+            .is_some_and(|(comp, prev)| prev != comp.state);
+        if primary_changed || companion_changed {
             column.mark_dirty_locked(&chunk, subchunk_y);
         }
-        (previous, chunk.dimension, column.generation())
+        (previous, companion_previous, chunk.dimension, column.generation())
     };
+    let (previous, companion_previous, dimension, generation) = outcome;
     let Some(previous) = previous else {
         warn!(
             "{}",
@@ -595,27 +727,48 @@ fn apply_loaded_change(
         send_change_result(world, request_id, false);
         return Ok(());
     };
-    if previous == change.state {
-        send_change_result(world, request_id, true);
-        return Ok(());
+    let mut emitted_any = false;
+    if previous != change.state {
+        let changed = BlockChanged {
+            request_id,
+            world_id: change.world_id.clone(),
+            dimension,
+            incarnation: column.incarnation(),
+            generation,
+            position: change.position,
+            layer: change.layer,
+            previous,
+            current: change.state,
+            cause: change.cause,
+            flags: change.flags,
+            break_context,
+        };
+        world.send_event(changed.clone());
+        facts.push(changed);
+        emitted_any = true;
     }
-
-    let changed = BlockChanged {
-        request_id,
-        world_id: change.world_id.clone(),
-        dimension,
-        incarnation: column.incarnation(),
-        generation,
-        position: change.position,
-        layer: change.layer,
-        previous,
-        current: change.state,
-        cause: change.cause,
-        flags: change.flags,
-        break_context,
-    };
-    world.send_event(changed.clone());
-    facts.push(changed);
+    if let (Some(comp), Some(comp_prev)) = (companion, companion_previous) {
+        if comp_prev != comp.state {
+            let changed = BlockChanged {
+                request_id,
+                world_id: change.world_id.clone(),
+                dimension,
+                incarnation: column.incarnation(),
+                generation,
+                position: change.position,
+                layer: comp.layer,
+                previous: comp_prev,
+                current: comp.state,
+                cause: change.cause,
+                flags: comp.flags,
+                break_context: None,
+            };
+            world.send_event(changed.clone());
+            facts.push(changed);
+            emitted_any = true;
+        }
+    }
+    let _ = emitted_any;
     send_change_result(world, request_id, true);
     Ok(())
 }
@@ -793,6 +946,7 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
                 request_id: entry.request_id,
                 change: entry.change,
                 expectation: entry.expectation,
+                companion: entry.companion,
                 break_context: entry.break_context,
             };
             if let Err(pending) = apply_loaded_change(&world, pending, column) {
@@ -835,12 +989,17 @@ pub fn apply_block_changes(
         return;
     };
     let executor = world.get_resource::<WorldChunkExecutor>();
+    // Snapshot each resident column's generation before this batch applies any writes so independent
+    // coordinates within the same column (e.g. a fluid spreading to 2 neighbors) do not fail on
+    // each other's generation bumps while cross-tick/external mutations remain strictly rejected.
+    let mut batch_base_generations: HashMap<u128, u64> = HashMap::new();
 
     for entry in pending {
         let PendingBlockChange {
             request_id,
             change,
             expectation,
+            companion,
             break_context,
         } = entry;
         let Some(minecraft_world) = manager.get_world(&change.world_id) else {
@@ -867,13 +1026,19 @@ pub fn apply_block_changes(
             change.position.chunk_position(),
         );
         if let Some(column) = minecraft_world.chunk_provider.cached_chunk(key) {
+            let base_gen = *batch_base_generations
+                .entry(column.incarnation())
+                .or_insert_with(|| column.generation());
             let entry = PendingBlockChange {
                 request_id,
                 change,
                 expectation,
+                companion,
                 break_context,
             };
-            if let Err(entry) = apply_loaded_change(&world, entry, column) {
+            if let Err(entry) =
+                apply_loaded_change_with_batch_base(&world, entry, column, Some(base_gen))
+            {
                 queue.defer(entry);
             }
             continue;
@@ -905,6 +1070,7 @@ pub fn apply_block_changes(
         };
         let mut entry = PendingBlockChangeLoad::new(request_id, change, receiver);
         entry.expectation = expectation;
+        entry.companion = companion;
         entry.break_context = break_context;
         if try_queue_pending_block_change(&pending_loads, entry).is_err() {
             warn!("{}", t_log!("console.block.load_limit", request = request_id));
@@ -951,6 +1117,7 @@ mod tests {
                 incarnation: column.incarnation(),
                 generation: column.generation(),
             }),
+            companion: None,
             break_context: Some(BlockBreakContext {
                 hand: crate::mining_drops::HandSnapshot {
                     item: Some("minecraft:iron_pickaxe".into()),
@@ -1092,5 +1259,80 @@ mod tests {
         assert!(queue.is_empty());
         let third = queue.push(change(3));
         assert!(third > second);
+    }
+
+    #[test]
+    fn paired_dual_layer_commit_is_atomic() {
+        let world = World::new();
+        world.insert_resource(BlockChangedQueue::default());
+        let column = Arc::new(ChunkColumn::new(sc_world::chunk::Chunk::empty(
+            sc_world::chunk::ChunkPosition::new(0, 0),
+            0,
+            -64,
+            319,
+        )));
+        column.write().set_block_at(0, 0, 64, 0, BlockRuntimeId(10));
+        column.write().set_block_at(1, 0, 64, 0, BlockRuntimeId(20));
+
+        // Mismatch on companion layer aborts BOTH layers cleanly.
+        let bad = PendingBlockChange {
+            request_id: 1,
+            change: BlockChange {
+                position: BlockPosition::new(0, 64, 0),
+                layer: 0,
+                state: BlockRuntimeId(20),
+                ..change(0)
+            },
+            expectation: Some(BlockExpectation {
+                state: BlockRuntimeId(10),
+                incarnation: column.incarnation(),
+                generation: column.generation(),
+            }),
+            companion: Some(CompanionLayerChange {
+                layer: 1,
+                state: BlockRuntimeId(0),
+                expected_state: Some(BlockRuntimeId(999)),
+                flags: update_flags::DEFAULT,
+            }),
+            break_context: None,
+        };
+        apply_loaded_change(&world, bad, column.clone()).unwrap();
+        assert_eq!(column.read().block_at_layer(0, 0, 64, 0), Some(BlockRuntimeId(10)));
+        assert_eq!(column.read().block_at_layer(1, 0, 64, 0), Some(BlockRuntimeId(20)));
+        world.get_resource_mut::<BlockChangedQueue>().unwrap().drain();
+
+        // Matching expectations commit both layers under the same lock & emit both facts.
+        let good = PendingBlockChange {
+            request_id: 2,
+            change: BlockChange {
+                position: BlockPosition::new(0, 64, 0),
+                layer: 0,
+                state: BlockRuntimeId(20),
+                ..change(0)
+            },
+            expectation: Some(BlockExpectation {
+                state: BlockRuntimeId(10),
+                incarnation: column.incarnation(),
+                generation: column.generation(),
+            }),
+            companion: Some(CompanionLayerChange {
+                layer: 1,
+                state: BlockRuntimeId(0),
+                expected_state: Some(BlockRuntimeId(20)),
+                flags: update_flags::NETWORK,
+            }),
+            break_context: None,
+        };
+        apply_loaded_change(&world, good, column.clone()).unwrap();
+        assert_eq!(column.read().block_at_layer(0, 0, 64, 0), Some(BlockRuntimeId(20)));
+        assert_eq!(column.read().block_at_layer(1, 0, 64, 0), Some(BlockRuntimeId(0)));
+        let facts = world.get_resource_mut::<BlockChangedQueue>().unwrap().drain();
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].layer, 0);
+        assert_eq!(facts[0].previous, BlockRuntimeId(10));
+        assert_eq!(facts[0].current, BlockRuntimeId(20));
+        assert_eq!(facts[1].layer, 1);
+        assert_eq!(facts[1].previous, BlockRuntimeId(20));
+        assert_eq!(facts[1].current, BlockRuntimeId(0));
     }
 }

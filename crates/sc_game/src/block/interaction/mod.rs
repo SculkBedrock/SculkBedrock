@@ -70,6 +70,7 @@ use crate::net::{
 };
 
 pub mod breaking;
+pub mod bucket;
 pub mod mining;
 pub mod placing;
 
@@ -543,26 +544,34 @@ pub struct BlockPlacementReservations {
     pending: HashMap<u64, InventoryReservation>,
 }
 
+pub(super) enum ReservationKind {
+    /// 普通单方块放置失败时退回 1 个放置物品。
+    PlacedOne { slot: usize, item: ItemStack },
+    /// 桶/双格互换操作失败时按整槽快照精确还原。
+    SlotSnapshots(Vec<(usize, ItemStack)>),
+}
+
 /// 单条背包预留：放置落地后要扣除的物品。
 ///
 /// One inventory reservation: the item to deduct once the placement lands.
-struct InventoryReservation {
+pub(super) struct InventoryReservation {
     /// 预留所属实体。
     ///
     /// Entity owning the reservation.
     entity: EntityId,
-    /// 预留时点的背包快照。
+    /// 预留时点的背包快照（创造模式等不改背包时可为 `None`）。
     ///
-    /// Inventory snapshot taken at reservation time.
-    inventory: PlayerInventory,
-    /// 槽位索引。
-    ///
-    /// Slot index.
-    slot: usize,
-    /// 预留的物品栈。
-    ///
-    /// Reserved item stack.
-    item: ItemStack,
+    /// Inventory snapshot taken at reservation time (`None` when inventory was untouched).
+    inventory: Option<PlayerInventory>,
+    /// 失败回滚指令（创造模式仅需音效时为 `None`）。
+    rollback: Option<ReservationKind>,
+    /// 权威提交成功后才发射的补充表现副作用（如倒水/取水音效，避免失败幽灵音）。
+    on_applied_effect: Option<(
+        MinecraftWorldId,
+        BlockPosition,
+        crate::net::SoundCue,
+        Option<crate::net::ParticleCue>,
+    )>,
 }
 
 /// 玩家正在破坏的方块状态（挂在玩家实体上的组件）。
@@ -947,6 +956,15 @@ fn block_snapshot(
     world_id: &MinecraftWorldId,
     target: &BlockPosition,
 ) -> Option<BlockExpectation> {
+    block_snapshot_layer(manager, world_id, target, 0)
+}
+
+pub(super) fn block_snapshot_layer(
+    manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    target: &BlockPosition,
+    layer: u8,
+) -> Option<BlockExpectation> {
     let minecraft_world = manager.get_world(world_id)?;
     let (min_y, max_y) = minecraft_world.vertical_bounds();
     if target.y < min_y || target.y > max_y {
@@ -958,7 +976,15 @@ fn block_snapshot(
     );
     let column = minecraft_world.chunk_provider.cached_chunk(key)?;
     let chunk = column.read();
-    let state = chunk.block_at(target.local_x(), target.y, target.local_z())?;
+    let state = if layer == 0 {
+        chunk.block_at_layer(0, target.local_x(), target.y, target.local_z())?
+    } else {
+        chunk
+            .block_at_layer(0, target.local_x(), target.y, target.local_z())?;
+        chunk
+            .block_at_layer(layer as usize, target.local_x(), target.y, target.local_z())
+            .unwrap_or_else(|| BlockRuntimeId(sc_world::block_dictionary::air_runtime_id()))
+    };
     Some(BlockExpectation {
         state,
         incarnation: column.incarnation(),

@@ -35,13 +35,17 @@
 pub mod access;
 pub mod block_json;
 pub mod commands;
+pub mod fluid;
 pub mod item_wear;
 pub mod mining_drops;
 pub mod position;
 pub mod registry;
 pub mod state;
+pub mod update;
 pub mod workstation;
 pub mod write;
+
+pub use update::NEIGHBOR_OFFSETS;
 
 use log::warn;
 use sc_command::registry::CommandRegistry;
@@ -77,6 +81,9 @@ impl Plugin for SCBlockPlugin {
             .insert_resource(BlockChangeQueue::default())
             .insert_resource(BlockChangedQueue::default())
             .insert_resource(PendingBlockChangeLoads::default())
+            .insert_resource(crate::update::BlockTickClock::default())
+            .insert_resource(crate::update::BlockUpdateQueue::default())
+            .insert_resource(crate::update::BlockUpdateStats::default())
             .add_event::<BlockChanged>()
             .add_event::<BlockChangeResult>();
         // Registers debug commands into the command registry. Requires SCCommandPlugin

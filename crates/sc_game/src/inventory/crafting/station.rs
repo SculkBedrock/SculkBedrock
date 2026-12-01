@@ -162,17 +162,30 @@ impl BlockProcessState {
         data.dirty = true;
         true
     }
-    /// One owner tick of burn/cook (vanilla furnace semantics: burn decrements
-    /// per tick, cook advances while smeltable, completion moves one output
-    /// into the result slot, fuel exhaustion resets progress). `output` is the current smelt
-    /// result for the input (`None` = nothing smeltable); `max_stack` caps
-    /// the result slot. Duration comes from the decl-fed `cook_total`, never
-    /// from the station here.
+    /// One owner tick of burn/cook (aligned with PowerNukkitX `BlockEntityFurnace::onUpdate`):
+    /// - Refuels when `burn_remaining == 0 && can_smelt && fuel_ticks > 0`, scaling fuel duration
+    ///   by `cook_total / 200` (so Blast Furnace / Smoker at 100 ticks burn 2x faster) and placing
+    ///   `fuel_remainder` (e.g. empty bucket for lava bucket) when the fuel stack empties;
+    /// - Decrements `burn_remaining`, advances `cook_progress` and completes smelting **before**
+    ///   extinguishing on the final burn tick (so 1 coal = 1600 ticks smelts all 8 items);
+    /// - Resets `cook_progress = 0` immediately whenever `!can_smelt` while burning;
+    /// - Preserves `cook_progress` across consecutive fuel units (e.g. 2 sticks = 200 ticks),
+    ///   resetting on the following idle tick if no fuel remains.
     pub fn advance(
         &self,
         output: Option<&ItemStack>,
         fuel_ticks: u32,
         max_stack: u16,
+    ) -> crate::furnace::TickOutcome {
+        self.advance_with_remainder(output, fuel_ticks, max_stack, None)
+    }
+
+    pub fn advance_with_remainder(
+        &self,
+        output: Option<&ItemStack>,
+        fuel_ticks: u32,
+        max_stack: u16,
+        fuel_remainder: Option<&ItemStack>,
     ) -> crate::furnace::TickOutcome {
         use crate::furnace::TickOutcome;
         let mut data = self.inner.write();
@@ -186,6 +199,8 @@ impl BlockProcessState {
                 !data.slots[input].is_empty()
                     && (data.slots[result].is_empty()
                         || (data.slots[result].runtime_id == out.runtime_id
+                            && data.slots[result].damage == out.damage
+                            && data.slots[result].tag == out.tag
                             && data.slots[result].count.saturating_add(out.count)
                                 <= max_stack.max(1)))
             }),
@@ -195,19 +210,26 @@ impl BlockProcessState {
             if let Some(fuel) = fuel {
                 if !data.slots[fuel].is_empty() {
                     data.slots[fuel].count = data.slots[fuel].count.saturating_sub(1);
-                    data.slots[fuel].clear_if_empty();
-                    data.burn_remaining = fuel_ticks;
-                    data.burn_max = fuel_ticks;
+                    if data.slots[fuel].count == 0 {
+                        if let Some(rem) = fuel_remainder {
+                            data.slots[fuel] = rem.clone();
+                        } else {
+                            data.slots[fuel].clear_if_empty();
+                        }
+                    }
+                    // 参照 PowerNukkitX `BlockEntityFurnace::checkFuel`：
+                    // `ceil(burnTime / speedMultiplier)`，即按 `cook_total / 200` 缩放燃料时长
+                    // （高炉/烟熏炉 cook_total=100 时燃烧速度 2x，1 个煤仍烧 8 件而非 16 件）。
+                    let scaled_fuel = ((fuel_ticks as u64 * data.cook_total as u64).div_ceil(200))
+                        .clamp(1, u32::MAX as u64) as u32;
+                    data.burn_remaining = scaled_fuel;
+                    data.burn_max = scaled_fuel;
                     outcome.consumed_fuel = true;
                 }
             }
         }
         if data.burn_remaining > 0 {
             data.burn_remaining = data.burn_remaining.saturating_sub(1);
-            if data.burn_remaining == 0 {
-                data.burn_max = 0;
-                data.cook_progress = 0;
-            }
             if can_smelt {
                 if let Some(out) = output {
                     data.cook_progress = data.cook_progress.saturating_add(1);
@@ -226,6 +248,13 @@ impl BlockProcessState {
                         }
                     }
                 }
+            } else {
+                // 参照 PowerNukkitX `BlockEntityFurnace::onUpdate`：
+                // 燃烧中若输入被拿走/不可烧或产物槽已满，立即归零烧制进度。
+                data.cook_progress = 0;
+            }
+            if data.burn_remaining == 0 {
+                data.burn_max = 0;
             }
         } else {
             // Out of fuel with nothing burning: progress resets (furnace turn-off).

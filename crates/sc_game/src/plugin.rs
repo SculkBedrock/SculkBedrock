@@ -158,8 +158,8 @@ impl Plugin for SCGamePlugin {
             .add_systems(sc_ecs::schedule::Update, crate::respawn::respawn_tick)
             .add_systems(sc_ecs::schedule::Update, demo_cross_world_transfer)
             .add_systems(sc_ecs::schedule::Update, update_player_region)
-            // Authoritative break timing from block data; the server lands
-            // breaks itself when time expires.
+            // Authoritative block timing & scheduled/fluid updates; runs in Update before break checks.
+            .add_systems(sc_ecs::schedule::Update, crate::block::block_tick)
             .add_systems(sc_ecs::schedule::Update, crate::block::advance_block_break)
             .add_systems(sc_utils::schedule::SCMovementBroadcast, movement_broadcast)
             .add_systems(sc_ecs::schedule::PostUpdate, crate::entity::removal_tick)

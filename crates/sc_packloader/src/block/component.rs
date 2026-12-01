@@ -151,13 +151,82 @@ pub struct Replaceable(pub bool);
 /// 液体种类（原版液体方块不可自定义）。
 ///
 /// Liquid kind (vanilla liquid blocks are not customizable).
+/// 下界维度的流体参数覆盖（如熔岩在下界流速更快、蔓延更远）。
+///
+/// Nether-dimension overrides for a liquid (e.g. faster, further lava flow).
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LiquidNetherOverride {
+    /// 下界流体更新间隔（tick，至少 1）。
+    #[serde(default)]
+    pub tick_rate: Option<u32>,
+    /// 下界每扩散一格递增的 depth。
+    #[serde(default)]
+    pub decay_per_block: Option<u8>,
+}
+
+fn default_liquid_tick_rate() -> u32 {
+    5
+}
+
+fn default_liquid_decay() -> u8 {
+    1
+}
+
+/// 液体方块及其流变物理、混合与含水能力定义（`sc:liquid`）。
+///
+/// Liquid block definition carrying flow physics, mixing reactions and
+/// waterlogging capability (`sc:liquid`).
 #[derive(Clone, Component, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Liquid {
-    /// 液体种类标识。
+    /// 流体家族标识（如 `"water"`、`"lava"`）。
     ///
     /// Liquid kind identifier.
     pub kind: String,
+    /// 默认维度更新周期（tick）：水=5，主世界熔岩=30。
+    #[serde(default = "default_liquid_tick_rate")]
+    pub tick_rate: u32,
+    /// 每水平扩散 1 格增加的 `liquid_depth`：水=1，主世界熔岩=2。
+    #[serde(default = "default_liquid_decay")]
+    pub decay_per_block: u8,
+    /// 相邻至少 N 个同族水源（且底面稳固）时转化为新水源（水=2，熔岩=0）。
+    #[serde(default)]
+    pub source_neighbors: u8,
+    /// 是否允许放入 `sc:can_contain_liquid` 方块的 Layer 1（水=true，熔岩=false）。
+    #[serde(default)]
+    pub can_waterlog: bool,
+    /// 静止/源方块标识符（可选，如 `minecraft:water`）。
+    #[serde(default)]
+    pub still_block: Option<String>,
+    /// 流动/扩散变体方块标识符（可选，如 `minecraft:flowing_water`）。
+    #[serde(default)]
+    pub flowing_block: Option<String>,
+    /// 本流体处于**源头**（`depth == 0`）并与邻接其他流体接触时自身变成的方块标识（如 `water` -> `minecraft:obsidian`）。
+    #[serde(default)]
+    pub source_merges_with: std::collections::BTreeMap<String, String>,
+    /// 本流体处于**流动**（`depth > 0`）并与邻接其他流体接触时自身变成的方块标识（如 `water` -> `minecraft:cobblestone`）。
+    #[serde(default)]
+    pub merges_with: std::collections::BTreeMap<String, String>,
+    /// 本流体向下流入（`-Y`）其他流体时将下方目标方块替换成的方块标识（如 `water` -> `minecraft:stone`）。
+    #[serde(default)]
+    pub falling_merges_with: std::collections::BTreeMap<String, String>,
+    /// 下界维度流速/衰减覆盖（可选）。
+    #[serde(default)]
+    pub nether: Option<LiquidNetherOverride>,
+}
+
+/// 非流体方块的固定延迟调度组件（`sc:block_tick`）。
+///
+/// Scheduled fixed-delay tick component for non-liquid blocks (`sc:block_tick`).
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BlockTick {
+    /// 触发邻接或自身变化后的延迟 tick 数（至少 1）。
+    pub delay: u32,
+    /// 调度优先级（数值越小越先出队）。
+    #[serde(default)]
+    pub priority: i8,
 }
 
 /// 是否参与随机刻候选过滤（服务端专有概念）。
@@ -532,6 +601,7 @@ mod tests {
                 "minecraft:light_dampening",
                 "minecraft:light_emission",
                 "minecraft:loot",
+                "sc:block_tick",
                 "sc:can_contain_liquid",
                 "sc:chest",
                 "sc:crafting_table",

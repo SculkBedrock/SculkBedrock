@@ -628,6 +628,10 @@ fn load_block_bundle(
                 error!("{}", t_log!("console.block.bundle_compile_fail", error = e));
                 return;
             }
+            if let Err(e) = sc_game::block::validate_block_updates(&snapshot) {
+                error!("{}", t_log!("console.block.bundle_compile_fail", error = e));
+                return;
+            }
             let state_count = snapshot.states.len();
             let type_count = snapshot.types.len();
             let fingerprint = snapshot.fingerprint;

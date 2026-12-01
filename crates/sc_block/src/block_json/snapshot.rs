@@ -128,6 +128,18 @@ pub struct BlockJsonSnapshot {
     ///
     /// `sc:liquid` kind.
     pub liquid: Vec<Option<Box<str>>>,
+    /// 编译后的 `sc:liquid` 流体配置（与 `states` 等长）。
+    ///
+    /// Compiled `sc:liquid` fluid configuration (same length as `states`).
+    pub fluids: Vec<Option<crate::fluid::FluidCompiled>>,
+    /// 编译后的 `sc:block_tick` 固定延迟调度配置（与 `states` 等长）。
+    ///
+    /// Compiled `sc:block_tick` scheduled tick configuration (same length as `states`).
+    pub block_ticks: Vec<Option<crate::fluid::BlockTickCompiled>>,
+    /// 是否对邻接或自身调度变更作出反应（`fluids[i].is_some() || block_ticks[i].is_some()`）。
+    ///
+    /// Whether this block state schedules or reacts to neighbor/block ticks.
+    pub reacts_to_neighbor: Vec<bool>,
     /// `sc:random_tick`。
     ///
     /// `sc:random_tick`.
@@ -362,19 +374,23 @@ impl BlockJsonSnapshot {
         };
         let idx = index as usize;
         let mut bits = 0u64;
-        if type_view.identifier.as_ref() == "minecraft:air" {
+        let is_air = type_view.identifier.as_ref() == "minecraft:air";
+        let is_unknown = type_view.identifier.as_ref() == "minecraft:unknown";
+        if is_air {
             bits |= flags::IS_AIR;
         }
-        if type_view.identifier.as_ref() == "minecraft:unknown" {
+        if is_unknown {
             bits |= flags::IS_UNKNOWN;
         }
         if !state.props.is_empty() {
             bits |= flags::HAS_STATES;
         }
-        if self.replaceable.get(idx).copied().flatten() == Some(true) {
+        let is_replaceable = self.replaceable.get(idx).copied().flatten() == Some(true);
+        if is_replaceable {
             bits |= flags::REPLACEABLE;
         }
-        if self.liquid.get(idx).and_then(Option::as_ref).is_some() {
+        let is_liquid = self.liquid.get(idx).and_then(Option::as_ref).is_some();
+        if is_liquid {
             bits |= flags::LIQUID;
         }
         if self.random_tick.get(idx).copied().flatten() == Some(true) {
@@ -388,18 +404,41 @@ impl BlockJsonSnapshot {
         {
             bits |= flags::NEEDS_SUPPORT;
         }
-        if self.can_contain_liquid.get(idx).copied().flatten() == Some(true) {
+        let can_contain = self.can_contain_liquid.get(idx).copied().flatten() == Some(true);
+        if can_contain {
             bits |= flags::CAN_CONTAIN_LIQUID;
         }
         if self.unbreakable.get(idx).copied().unwrap_or(false) {
             bits |= flags::UNBREAKABLE;
         }
-        if self
+        let is_no_collision = self
             .collision
             .get(idx)
-            .is_some_and(|c| c.as_ref().is_some_and(Vec::is_empty))
-        {
+            .is_some_and(|c| c.as_ref().is_some_and(Vec::is_empty));
+        if is_no_collision {
             bits |= flags::NO_COLLISION;
+        }
+        let light_dampening = self.light_dampening_of(index);
+
+        if is_air || is_unknown || is_liquid || is_no_collision || is_replaceable {
+            bits |= flags::TRANSPARENT;
+        } else if let Some(boxes) = self.collision_of(index) {
+            let full_cube = boxes
+                .iter()
+                .any(|b| b[3] >= 16.0 && b[4] >= 16.0 && b[5] >= 16.0);
+            if full_cube {
+                bits |= flags::SOLID;
+            }
+            if !full_cube || light_dampening == Some(0) {
+                bits |= flags::TRANSPARENT;
+            }
+        } else if can_contain {
+            bits |= flags::TRANSPARENT;
+        } else {
+            bits |= flags::SOLID;
+            if light_dampening == Some(0) {
+                bits |= flags::TRANSPARENT;
+            }
         }
         bits
     }
@@ -477,6 +516,39 @@ impl BlockJsonSnapshot {
     /// - `index`: 状态稠密下标
     pub fn liquid_of(&self, index: u32) -> Option<&str> {
         self.liquid.get(index as usize)?.as_deref()
+    }
+
+    /// 编译后的 `sc:liquid` 流体配置（热路径只读）。
+    ///
+    /// Compiled `sc:liquid` fluid configuration (hot-path read-only).
+    pub fn fluid_of(&self, index: u32) -> Option<&crate::fluid::FluidCompiled> {
+        self.fluids.get(index as usize)?.as_ref()
+    }
+
+    /// 编译后的 `sc:block_tick` 调度配置（热路径只读）。
+    ///
+    /// Compiled `sc:block_tick` tick configuration (hot-path read-only).
+    pub fn block_tick_of(&self, index: u32) -> Option<&crate::fluid::BlockTickCompiled> {
+        self.block_ticks.get(index as usize)?.as_ref()
+    }
+
+    /// 状态是否对邻接/定时更新作出反应。
+    ///
+    /// Whether this state reacts to neighbor updates or scheduled block ticks.
+    #[inline]
+    pub fn reacts_to_neighbor(&self, index: u32) -> bool {
+        self.reacts_to_neighbor
+            .get(index as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 解析方块标识符对应的默认状态运行时 hash（用于流体混合目标等 O(1) 解析）。
+    ///
+    /// Resolves a block identifier's default state runtime id (`FNV1a hash` or packed id).
+    pub fn resolve_default_runtime_id(&self, identifier: &str) -> Option<u32> {
+        let typ = self.type_by_identifier(identifier)?;
+        self.state(typ.default_state).map(|st| st.hash)
     }
 
     /// 是否随机刻。

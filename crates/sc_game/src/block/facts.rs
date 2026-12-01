@@ -289,12 +289,38 @@ pub fn block_changed_to_outbox(
             });
         }
 
+        // Branch A non-cascading neighbor & scheduled derivation (before early continues).
+        crate::block::update::schedule_updates_from_fact(&world, &change);
+
         let air = sc_world::block_dictionary::air_runtime_id();
-        let is_break = change.previous.0 != air && change.current.0 == air;
+        let prev_is_liquid = crate::block::update::fluid::liquid_props_of(
+            &block_registry,
+            json_registry.get().as_deref().unwrap_or(&Default::default()),
+            change.previous,
+        )
+        .is_some();
+        let curr_is_liquid = crate::block::update::fluid::liquid_props_of(
+            &block_registry,
+            json_registry.get().as_deref().unwrap_or(&Default::default()),
+            change.current,
+        )
+        .is_some();
+        let is_break = change.layer == 0
+            && change.previous.0 != air
+            && !prev_is_liquid
+            && change.previous != change.current
+            && (change.break_context.is_some()
+                || (change.current.0 == air
+                    && matches!(
+                        change.cause,
+                        BlockChangeCause::Player(_) | BlockChangeCause::Command
+                    )));
         if !is_break {
             // Placement success broadcasts the place sound event; break sounds stay
-            // client-predicted. Player placements only.
-            if change.current.0 != air
+            // client-predicted, and bucket liquid placement emits dedicated bucket cues.
+            if change.layer == 0
+                && change.current.0 != air
+                && !curr_is_liquid
                 && change.previous != change.current
                 && change.flags & update_flags::NO_GRAPHIC == 0
                 && matches!(change.cause, BlockChangeCause::Player(_))
