@@ -2,123 +2,184 @@
   <a href="https://github.com/SculkBedrock/SculkBedrock">
     <img src="repo_banner.svg" alt="SculkBedrock">
   </a>
-  <h3 align="center">The next-gen Minecraft: Bedrock Edition server software written in Rust</h3>
 
-  ### English | [简体中文](README_zh_CN.md)
+  <h3>The next-gen Minecraft: Bedrock Edition server software written in Rust</h3>
+
+  [![English](https://img.shields.io/badge/English-2769da?style=for-the-badge)](README.md)
+  [![简体中文](https://img.shields.io/badge/简体中文-1e293b?style=for-the-badge)](README_zh_CN.md)
+
+  <p>
+    <a href="https://feedback.minecraft.net/hc/en-us/sections/360001186971-Release-Changelogs">
+      <img src="https://img.shields.io/badge/Minecraft-v26.40_(Bedrock)-2ea44f?style=flat-square" alt="Minecraft">
+    </a>
+    <a href="https://www.rust-lang.org/">
+      <img src="https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust">
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/sculkbedrock/sculkbedrock?style=flat-square" alt="GitHub License">
+    </a>
+    <a href="https://app.codacy.com/gh/SculkBedrock/SculkBedrock/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade">
+      <img src="https://app.codacy.com/project/badge/Grade/83187f62d59b4e8fa88455021ea2fe5a" alt="Codacy Badge">
+    </a>
+  </p>
+
+  <p>
+    <a href="#-introduction">Introduction</a> •
+    <a href="#-features">Features</a> •
+    <a href="#-getting-started">Getting Started</a> •
+    <a href="#-current-progress">Progress</a> •
+    <a href="DOCS.md">Developer Docs</a> •
+    <a href="#-special-thanks">Thanks</a>
+  </p>
 </div>
 
-## 🎉 Introduction 🎉
+---
 
-### SculkBedrock is a third-party server software for Minecraft: Bedrock Edition written in Rust.
+## 🎉 Introduction
 
-### ECS architecture, data-driven, hot-loading and ultra-fast chunk generator... and many more features to discover
+**SculkBedrock** is a third-party server software for **Minecraft: Bedrock Edition** written in Rust.
+
+Built around an **ECS architecture**, **data-driven definitions**, **hot-loading**, and an **ultra-fast chunk generator**, it aims to bring modern concurrency and modular design to Bedrock servers.
 
 > [!IMPORTANT]
-> This project is in a very early stage of development.
+> **Early Development Notice**
 >
-> It contains **unknown bugs** and **many unimplemented features**. There is no official release. Do not use it in **production**.
+> This project is in a very early stage of development. It contains **unknown bugs** and **many unimplemented features**. There is no official release yet — **do not use it in production**.
 >
-> Due to the **long development timeline of the project, the author's own skill level, and school commitments**, this project may have **some architectural design / logic flaws**. Welcome to submit PRs or issues to fix them!
+> Due to the **long development timeline, the author's own skill level, and school commitments**, this project may have **architectural or logic flaws**. PRs and issues to improve and fix them are very welcome!
 
-📚 Detailed architecture and capability guide: [developer documentation](DOCS.md)
+> [!TIP]
+> 📚 **Want to dive deeper?** Check out the detailed architecture and capability guide in [DOCS.md](DOCS.md).
 
-## 🎶 Features 🎶
+---
 
-- **ECS architecture**: Compared with **traditional servers**, the **ECS architecture** fits the design style of modern MCBE servers much better (especially as Mojang increasingly uses ECS for game development). On this basis, this project adds **async / multi-threading** support to fully exploit CPU performance. (SC ECS code design partially references Bevy ECS and hecs)
-- **Version packs**: No need to download multiple server versions repeatedly; switch the server's game version with one click via version packs. Modify data freely and easily customize your own server.
-- **Data-driven blocks/items**: Compatible with MCBE's official **data-driven** formats, plus a separately designed **Block JSON** format, etc.
-- **Vanilla feature support**: SculkBedrock supports vanilla features as much as possible, aiming for a near-vanilla gameplay experience.
-- **Multi-threaded chunk pipeline**: Ultra-fast chunk generation system (with an generation speed of up to 1987 CPS *)
-- **Multi-threading / async support**: natively supported. Network / game logic run concurrently through the scheduler, ensuring smooth gameplay.
-- **Intent-based network system**: decouples the game logic layer from the network layer via intents, preventing mutual interference.
-- **MCBE addon compatibility**: run official MCBE addons easily via a **Molang interpreter and a JavaScript interpreter**. May further support Minecraft: China Edition Python plugins in the future.
-- **Plugin system**: **Rust built-in plugins** and **C-ABI dynamic library plugins** coexist; may support TypeScript plugins, etc. in the future (depends on the actual situation, not guaranteed).
-- **Beautiful TUI interface**: no idea what it's for, but it looks awesome anyway.
-- **More for you to discover**
+## 🎶 Features
 
-(* The current chunk generation system has not yet fully developed all its features, and the speed may decrease once all features are completed)
+| Category | Highlights |
+| :--- | :--- |
+| **🧩 ECS Architecture** | Designed around ECS to match modern MCBE server patterns (as Mojang increasingly adopts ECS), enhanced with **async / multi-threading** to utilize multi-core CPUs. *(SC ECS partially references Bevy ECS and hecs.)* |
+| **📦 Version Packs** | Switch server game versions effortlessly via `.scver` version packs without downloading separate server binaries. Customize game data freely. |
+| **🧱 Data-Driven Blocks & Items** | Compatible with official MCBE **data-driven** formats, plus a dedicated **Block JSON** format. |
+| **🌿 Vanilla Gameplay** | Strives to support vanilla mechanics as closely as possible for a near-vanilla experience. |
+| **⚡ Multi-Threaded Chunk Pipeline** | Ultra-fast chunk generation pipeline reaching up to **1,987 CPS**\* in early benchmarks. |
+| **🧵 Native Async & Multi-Threading** | Network I/O and game logic execute concurrently through the scheduler for smooth tick pacing. |
+| **📡 Intent-Based Networking** | Decouples gameplay logic from wire/protocol handling via intents, preventing cross-layer interference. |
+| **🔌 MCBE Addon Compatibility** | Built-in **Molang** and **JavaScript** interpreters for running official MCBE addons, with potential future support for *Minecraft: China Edition* Python plugins. |
+| **🛠️ Dual Plugin System** | Coexisting **Rust built-in plugins** and **C-ABI dynamic library plugins**, with TypeScript plugin support under consideration. |
+| **🖥️ Sleek TUI Interface** | No idea what it's for, but it looks awesome anyway. |
 
-(* This test result is based on the Apple M6 chip and does not represent its ultimate generation speed)
+> <sup>\* The chunk generation system does not yet implement all planned features; throughput may decrease once feature-complete.</sup><br>
+> <sup>\* Benchmark measured on an Apple M6 chip and does not represent its ultimate generation speed.</sup>
 
-## 🎆 Getting Started 🎆
+---
 
-You need Cargo to build it.
-[Download Rust](https://www.rust-lang.org/learn/get-started)
+## 🎆 Getting Started
 
-### 1. Get the version pack (required)
+### Prerequisites
+
+You need **Cargo** and the Rust toolchain to build SculkBedrock: [Download Rust](https://www.rust-lang.org/learn/get-started).
+
+### 1. Get a Version Pack *(Required)*
 
 The server **requires a version pack** to start and accept players.
 
-- Version packs: [VersionPack](https://github.com/SculkBedrock/VersionPacks)
-- Put the downloaded `.scver` file into the `version_packs/` directory.
-- Plugin sources inside the version-pack repository live under `crates/sc_vanilla`, and you need to compile it yourself and package it into the version-pack's plugins directory.
+1. Download a pack from [VersionPack](https://github.com/SculkBedrock/VersionPacks).
+2. Place the `.scver` file into the `version_packs/` directory.
+3. Plugin sources inside the version-pack repository live under `crates/sc_vanilla` — compile and package them into the version pack's `plugins` directory.
 
-### 2. Run / Build
+### 2. Prepare World & Configuration
+
+- Configure ports, MOTD, view distance, per-tick chunk budget, and spawn threshold in [`server_properties.toml`](server_properties.toml).
+
+> [!NOTE]
+> You currently need to generate a `level.dat` using Minecraft and place it into your world folder (for example, `worlds/OverWorld/level.dat`) before starting the server.
+
+### 3. Build & Run
 
 ```shell
+# Run directly
 cargo run -p sc_bootstrap
 ```
 
 ```shell
+# Type-check or build only
 cargo check -p sc_bootstrap
 cargo build -p sc_bootstrap
 ```
 
-Settings live in `server_properties.toml` (ports, MOTD, view distance, per-tick chunk budget, spawn threshold).
+---
 
-> [!NOTE]
-> You currently need to generate a `level.dat` with Minecraft and place it into the world folder (e.g. `worlds/OverWorld/level.dat`) before starting the server.
+## ✅ Current Progress
 
-## ✅ Current Progress ✅
-
-### Network:
+<details open>
+<summary><strong>🌐 Network</strong></summary>
 
 - [x] Basic protocol packet implementation
 - [x] Login and spawn
-- [x] Chunk subscribe / encode / ordered-delivery loop with receipts **(partially complete, to be evaluated)**
-- [ ] ⏸️ **(in progress)** **(major feature, to be evaluated)** Data-driven, ECS-based ProtoBuf network protocol format
+- [x] Chunk subscribe / encode / ordered-delivery loop with receipts *(partially complete, to be evaluated)*
+- [ ] ⏸️ **(in progress, major feature, to be evaluated)** Data-driven, ECS-based ProtoBuf network protocol format
 - [ ] Complete protocol packet implementation
 
-### Game logic:
+</details>
 
-- [x] Item recipe crafting **(partially complete)**
-- [x] Entity fall damage calculation / hunger **(partially complete)**
+<details open>
+<summary><strong>🎮 Game Logic</strong></summary>
+
+- [x] Item recipe crafting *(partially complete)*
+- [x] Entity fall damage calculation / hunger *(partially complete)*
 - [x] ⏸️ **(in progress)** Crafting table / furnace / stonecutter block functions
 - [x] ⏸️ **(in progress)** Item durability
 - [x] ⏸️ **(in progress)** Ender chest / chest / dispenser / dropper container block functions
 - [ ] ⏸️ **(in progress)** Item drop collision
 - [ ] Item enchantments / values
 
-### Blocks:
+</details>
+
+<details open>
+<summary><strong>🧱 Blocks & Other Features</strong></summary>
+
 - [x] ⏸️ **(in progress)** Block Entity support
 - [ ] Functional blocks
-
-### Other features:
 - [ ] ⏸️ **(in progress)** Plugin system
 - [ ] Molang interpreter
 
-#### For more content, please refer to the docs: [DOCS.md](DOCS.md)
+</details>
 
-## 🙏 Special thanks 🙏
+For full module-by-module status and technical architecture details, please refer to [DOCS.md](DOCS.md).
 
-Thanks to the following open-source projects for reference and inspiration on protocols, storage, worldgen, and server architecture (in no particular order):
+---
+
+## 🙏 Special Thanks
+
+Thanks to the following open-source projects for reference and inspiration on protocols, storage, worldgen, and server architecture *(in no particular order)*:
 
 - [Nukkit](https://github.com/CloudburstMC/Nukkit)
 - [PowerNukkit](https://github.com/PowerNukkit/PowerNukkit)
 - [PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX)
 - [PocketMine-MP](https://github.com/pmmp/PocketMine-MP)
 - [JSPrismarine](https://github.com/JSPrismarine/JSPrismarine)
-- [NetrexMC](https://github.com/NetrexMC) (rak-rs & binary-utils)
-- [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)
+- [NetrexMC](https://github.com/NetrexMC) *(rak-rs & binary-utils)*
+- [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin) *(world generator)*
 - [Bevy](https://github.com/bevyengine/bevy)
-## 👉 Feedback 👈
 
-Bug reports and suggestions are welcome. Please include the version-pack identity, protocol version, logs, and reproduction steps. Do not paste login tokens from logs.
+---
 
-## 📄 License 📄
+## 👉 Feedback
 
-If not otherwise specified, project content is open source under the LGPL-3.0 license, see `LICENSE`.
+Bug reports and suggestions are always welcome! When opening an issue, please include:
 
-## ⚖️ Disclaimer ⚖️
+- Version-pack identity & protocol version
+- Relevant logs and reproduction steps
 
-**This project is not affiliated with Mojang AB, Microsoft, or NetEase. No decompilation/cracking of their games/software was performed. All code is based on public documentation / open-source projects.**
+> [!CAUTION]
+> **Never** paste login tokens from logs into public issues or discussions.
+
+---
+
+## 📄 License
+
+Unless otherwise specified, this project is open-source under the **LGPL-3.0** license. See [`LICENSE`](LICENSE) for details.
+
+## ⚖️ Disclaimer
+
+> **This project is not affiliated with Mojang AB, Microsoft, or NetEase. No decompilation or cracking of their games/software was performed. All code is based on public documentation and open-source projects.**
