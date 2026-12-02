@@ -386,12 +386,17 @@ pub(crate) fn order_chunks(
         let Some(connection) = world.get_component::<PlayerConnection>(&entity) else {
             continue;
         };
-        if !connection.get_status().can_send_chunks() {
+        if !connection.get_status().can_send_chunks()
+            || connection.is_dimension_transition_active()
+        {
             continue;
         }
         let Some(view) = world.get_component::<ChunkView>(&entity) else {
             continue;
         };
+        if view.is_paused() {
+            continue;
+        }
         let Some(center) = player_center(&world, &entity) else {
             continue;
         };
@@ -694,12 +699,17 @@ pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
         let Some(connection) = world.get_component::<PlayerConnection>(&entity) else {
             continue;
         };
-        if !connection.get_status().can_send_chunks() {
+        if !connection.get_status().can_send_chunks()
+            || connection.is_dimension_transition_active()
+        {
             continue;
         }
         let Some(view) = world.get_component::<ChunkView>(&entity) else {
             continue;
         };
+        if view.is_paused() {
+            continue;
+        }
         has_players = true;
         let (epoch, pending) = {
             let mut data = view.inner.write();
@@ -1139,7 +1149,7 @@ async fn send_chunks_batch(
     spawn_threshold: u32,
     chunks_per_tick: u32,
 ) {
-    let Some((world_id, dimension)) = chunk_view_context(&view, epoch) else {
+    let Some((world_id, _dimension)) = chunk_view_context(&view, epoch) else {
         release_batch(&view, epoch, &pending);
         return;
     };
@@ -1169,6 +1179,7 @@ async fn send_chunks_batch(
         minecraft_world
     };
     let (min_y, max_y) = minecraft_world.vertical_bounds();
+    let wire_dimension = minecraft_world.wire_dimension_id();
     let provider = minecraft_world.chunk_provider.clone();
     let executor = world.get_resource::<WorldChunkExecutor>().map(|res| (*res).clone());
     let encoder = world.get_resource::<ChunkEncodeExecutor>().map(|res| (*res).clone());
@@ -1215,7 +1226,7 @@ async fn send_chunks_batch(
                 task_encoder,
                 task_budget,
                 task_world_id,
-                dimension,
+                wire_dimension,
                 min_y,
                 max_y,
                 epoch,

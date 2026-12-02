@@ -96,7 +96,7 @@ pub fn is_head_submerged_in_drowning_water(
     let eye_offset = if height < 1.0 { 0.4 * height } else { 0.85 * height };
     let head_y = (pos.y + eye_offset).floor() as i32;
 
-    let dimension = minecraft_world.world_data.get_dimension();
+    let dimension = minecraft_world.storage_dimension_id();
     let key = ChunkKey::new(dimension, ChunkPosition::from_world(bx, bz));
     let Some(column) = minecraft_world.chunk_provider.cached_chunk(key) else {
         return false;

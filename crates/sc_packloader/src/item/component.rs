@@ -481,27 +481,97 @@ pub struct SpawnEgg {
     pub entity: String,
 }
 
-/// 流体桶组件：SC 自定义组件，BDS 不可用。
+/// 流体桶（空桶拾取）组件：SC 自定义组件，BDS 不可用。
 ///
-/// Fluid-bucket component: SC custom component, not usable in BDS.
+/// Empty-bucket fluid pickup component: SC custom component, not usable in BDS.
+/// 倒出流体已统一迁至通用 [`UsePlaceBlock`]（`sc:use_place_block`）组件。
 #[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
-    /// 放置出来的流体方块标识符（如 `"minecraft:water"`、`"minecraft:lava"`）；
-    /// 为 `None` 表示空桶（仅用于舀取流体，不可放置）。
-    #[serde(default)]
-    pub fluid: Option<String>,
-    /// 是否无限使用（默认 `false`）：
-    /// - 满桶为 `true`：倒出流体或作为熔炉燃料时不消耗自身、不返还空桶；
-    /// - 空桶为 `true`：舀走流体源后不变为满桶。
+    /// 是否无限使用（默认 `false`）：空桶为 `true` 时舀走流体源后不变为满桶。
     #[serde(default)]
     pub infinite: bool,
-    /// 非无限满桶倒出流体或在熔炉中燃尽后返还的容器物品标识符（如 `"minecraft:bucket"`）。
-    #[serde(default)]
-    pub empty_bucket: Option<String>,
     /// 空桶舀取流体源后转化的满桶映射：`流体 kind 或源方块标识 -> 满桶物品标识`。
     #[serde(default)]
     pub fills: BTreeMap<String, String>,
+}
+
+/// 使用 [`UsePlaceBlock`] 放置方块时的物品代价模式。
+///
+/// Cost policy when placing a block with [`UsePlaceBlock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UsePlaceCost {
+    /// 消耗 1 个手持物品（默认）。
+    #[default]
+    Consume,
+    /// 按 `minecraft:durability` / `WearTable` 扣除 1 次耐久并在耗尽时破损（如打火石）。
+    Durability,
+    /// 将 1 个手持物品替换为 [`UsePlaceBlock::replace_with`] 指定的物品（如水桶 -> 空桶）。
+    Replace,
+    /// 无限使用，不修改背包与耐久。
+    None,
+}
+
+/// [`UsePlaceBlock`] 的目标方块坐标选取策略。
+///
+/// Target coordinate selection mode for [`UsePlaceBlock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UsePlaceTargetMode {
+    /// 若点击方块自身为非液体可替换方块（如草）则原地替换，否则放到点击面相邻格（默认）。
+    #[default]
+    Auto,
+    /// 仅放到点击面偏移后的相邻格（如打火石点火/水桶在实心面旁放水）。
+    Adjacent,
+    /// 直接针对被点击格（需配合可替换性或含水层逻辑）。
+    Clicked,
+}
+
+/// 使用物品在点击位置放置指定方块的通用组件：SC 自定义组件，BDS 不可用。
+///
+/// Generic item-use block placement component (`sc:use_place_block`): places a configured
+/// block on click, with optional custom sound, inventory cost/replacement policy, and
+/// placement preconditions. Unifies flint & steel ignition, filled fluid buckets, and
+/// custom use-to-place items.
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UsePlaceBlock {
+    /// 点击时要放置的方块标识符（如 `"minecraft:fire"`、`"minecraft:water"`）。
+    pub block: String,
+    /// 放置成功后播放的音效名称（如 `"fire.ignite"`、`"bucket.empty.water"`）。
+    #[serde(default)]
+    pub sound: Option<String>,
+    /// 物品代价策略；缺省时若配置了 `replace_with` 则自动为 `replace`，否则为 `consume`。
+    #[serde(default)]
+    pub cost: Option<UsePlaceCost>,
+    /// 当策略为 `replace` 时转换成的目标物品标识符（如 `"minecraft:bucket"`）。
+    #[serde(default)]
+    pub replace_with: Option<String>,
+    /// 目标位置选取方式（默认 `auto`）。
+    #[serde(default)]
+    pub target: UsePlaceTargetMode,
+    /// 是否要求放置格下方直接为非液体实心支撑方块（例如火焰点火）。
+    #[serde(default)]
+    pub require_solid_below: bool,
+    /// 非液体方块放置时是否允许直接覆盖液体（默认 `false`）。
+    #[serde(default)]
+    pub allow_replace_liquid: bool,
+    /// 可选目标方块状态属性键值对。
+    #[serde(default)]
+    pub states: BTreeMap<String, String>,
+}
+
+impl UsePlaceBlock {
+    /// 解析生效中的物品代价策略。
+    #[inline]
+    pub fn effective_cost(&self) -> UsePlaceCost {
+        match self.cost {
+            Some(c) => c,
+            None if self.replace_with.is_some() => UsePlaceCost::Replace,
+            None => UsePlaceCost::Consume,
+        }
+    }
 }
 
 fn default_sword_flag() -> bool {
@@ -540,3 +610,10 @@ impl<'de> Deserialize<'de> for Sword {
         }
     }
 }
+
+/// 末地传送门框架填充物组件：SC 自定义组件（例如 `minecraft:ender_eye`），BDS 不可用。
+///
+/// End-portal eye component: SC custom component, not usable in BDS.
+#[derive(Clone, Copy, Component, Deserialize, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EndPortalEye {}

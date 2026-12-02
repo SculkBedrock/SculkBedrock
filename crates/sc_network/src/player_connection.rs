@@ -434,10 +434,10 @@ pub struct PlayerConnection {
     send_cipher: Arc<RwLock<Option<SendCipher>>>,
     outbound_failed: Arc<AtomicBool>,
     outbound_cleanup_scheduled: Arc<AtomicBool>,
-    /// 单次连接的硬投递上下文代次。
-    ///
-    /// Hard delivery-context generation.
+    /// 硬投递上下文代次。
     delivery_barrier: Arc<DeliveryBarrier>,
+    /// 跨维度网络切换屏障状态（含同视觉维双跳板 状态）。
+    dimension_transition: DimensionTransitionBarrier,
     /// 入站解密状态：仅由接收路径访问。
     ///
     /// Inbound decryption state: only touched by the receive path.
@@ -533,6 +533,106 @@ impl Default for DeliveryBarrier {
     }
 }
 
+/// 在途跨维度切换状态机（支持跨世界组同视觉维度双跳板）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveDimensionTransition {
+    pub operation_id: u64,
+    pub transit_wire_dimension: Option<i32>,
+    pub final_wire_dimension: i32,
+    pub target_position: (f32, f32, f32),
+    pub respawn: bool,
+    pub loading_screen_id: Option<u32>,
+}
+
+/// 客户端 `PlayerAction(DIMENSION_CHANGE_ACK)` 推进网络切换屏障的返回值。
+#[derive(Clone, Debug, PartialEq)]
+pub enum DimensionAckStep {
+    Inactive,
+    SendFinal(crate::protocol::server::world::ChangeDimension),
+    Complete {
+        operation_id: u64,
+        confirmed_wire_dimension: i32,
+    },
+}
+
+/// 跨维度网络层屏障：挂起 Chunk 流并序列化 `ChangeDimension` / `DIMENSION_CHANGE_ACK` 握手。
+#[derive(Clone, Debug, Default)]
+pub struct DimensionTransitionBarrier {
+    active: Arc<RwLock<Option<ActiveDimensionTransition>>>,
+}
+
+impl DimensionTransitionBarrier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.read().is_some()
+    }
+
+    pub fn begin(
+        &self,
+        operation_id: u64,
+        to_wire_dimension: i32,
+        target_position: (f32, f32, f32),
+        needs_transit_bounce: bool,
+        respawn: bool,
+    ) -> crate::protocol::server::world::ChangeDimension {
+        let bounce_dim = if needs_transit_bounce {
+            Some(if to_wire_dimension == 1 { 0 } else { 1 })
+        } else {
+            None
+        };
+        let loading_screen_id = None;
+        let first_dim = bounce_dim.unwrap_or(to_wire_dimension);
+        *self.active.write() = Some(ActiveDimensionTransition {
+            operation_id,
+            transit_wire_dimension: bounce_dim,
+            final_wire_dimension: to_wire_dimension,
+            target_position,
+            respawn,
+            loading_screen_id,
+        });
+        crate::protocol::server::world::ChangeDimension {
+            dimension: first_dim,
+            position: target_position,
+            respawn,
+            loading_screen_id,
+        }
+    }
+
+    pub fn on_ack(&self) -> DimensionAckStep {
+        let mut guard = self.active.write();
+        let Some(state) = guard.as_mut() else {
+            return DimensionAckStep::Inactive;
+        };
+        if state.transit_wire_dimension.take().is_some() {
+            return DimensionAckStep::SendFinal(crate::protocol::server::world::ChangeDimension {
+                dimension: state.final_wire_dimension,
+                position: state.target_position,
+                respawn: state.respawn,
+                loading_screen_id: state.loading_screen_id,
+            });
+        }
+        let finished = guard.take().expect("state checked above");
+        DimensionAckStep::Complete {
+            operation_id: finished.operation_id,
+            confirmed_wire_dimension: finished.final_wire_dimension,
+        }
+    }
+
+    pub fn abort(&self, operation_id: u64) -> bool {
+        let mut guard = self.active.write();
+        if let Some(state) = guard.as_ref() {
+            if operation_id == 0 || state.operation_id == operation_id {
+                *guard = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 impl PlayerConnection {
     pub fn new(connection: Connection, world: World, entity: EntityId) -> Self {
         Self {
@@ -543,6 +643,7 @@ impl PlayerConnection {
             outbound_failed: Arc::new(AtomicBool::new(false)),
             outbound_cleanup_scheduled: Arc::new(AtomicBool::new(false)),
             delivery_barrier: Arc::new(DeliveryBarrier::new()),
+            dimension_transition: DimensionTransitionBarrier::new(),
             recv_cipher: Arc::new(RwLock::new(None)),
             encoder: Arc::new(RwLock::new(PackerEncoder::new())),
             decoder: Arc::new(RwLock::new(PackerDecoder::new())),
@@ -594,6 +695,44 @@ impl PlayerConnection {
     /// Whether a preparation started under `barrier` may still be admitted.
     pub fn barrier_is_current(&self, barrier: u64) -> bool {
         self.delivery_barrier.is_current(barrier)
+    }
+
+    pub fn is_dimension_transition_active(&self) -> bool {
+        self.dimension_transition.is_active()
+    }
+
+    pub fn begin_dimension_transition(
+        &self,
+        operation_id: u64,
+        to_wire_dimension: i32,
+        target_position: (f32, f32, f32),
+        needs_transit_bounce: bool,
+        respawn: bool,
+    ) -> crate::protocol::server::world::ChangeDimension {
+        self.delivery_barrier.begin();
+        self.dimension_transition.begin(
+            operation_id,
+            to_wire_dimension,
+            target_position,
+            needs_transit_bounce,
+            respawn,
+        )
+    }
+
+    pub fn on_dimension_change_ack(&self) -> DimensionAckStep {
+        let step = self.dimension_transition.on_ack();
+        if !matches!(step, DimensionAckStep::Inactive) {
+            self.delivery_barrier.begin();
+        }
+        step
+    }
+
+    pub fn abort_dimension_transition(&self, operation_id: u64) -> bool {
+        let cleared = self.dimension_transition.abort(operation_id);
+        if cleared {
+            self.delivery_barrier.begin();
+        }
+        cleared
     }
 
     pub fn enable_compression(&self, compression: CompressionAlgorithm) {
@@ -1345,5 +1484,51 @@ mod barrier_tests {
         );
         assert!(seen.iter().all(|generation| *generation > before));
         assert!(!barrier.is_current(before));
+    }
+
+    #[test]
+    fn dimension_transition_barrier_handles_direct_and_bounce_handshakes() {
+        use crate::player_connection::{DimensionAckStep, DimensionTransitionBarrier};
+        let barrier = DimensionTransitionBarrier::new();
+        assert!(!barrier.is_active());
+        assert_eq!(barrier.on_ack(), DimensionAckStep::Inactive);
+
+        // 1) Direct cross-dimension switch (Overworld 0 -> Nether 1): single ACK completes.
+        let pkt = barrier.begin(10, 1, (12.0, 64.0, -4.0), false, false);
+        assert_eq!(pkt.dimension, 1);
+        assert!(barrier.is_active());
+        assert_eq!(
+            barrier.on_ack(),
+            DimensionAckStep::Complete {
+                operation_id: 10,
+                confirmed_wire_dimension: 1,
+            }
+        );
+        assert!(!barrier.is_active());
+
+        // 2) Same-wire-dimension cross-group switch (Overworld 0 -> Overworld 0): requires transit bounce + two ACKs.
+        let bounce = barrier.begin(11, 0, (100.0, 70.0, 200.0), true, false);
+        assert_ne!(bounce.dimension, 0);
+        assert!(barrier.is_active());
+        match barrier.on_ack() {
+            DimensionAckStep::SendFinal(final_pkt) => assert_eq!(final_pkt.dimension, 0),
+            other => panic!("expected SendFinal, got {other:?}"),
+        }
+        assert!(barrier.is_active());
+        assert_eq!(
+            barrier.on_ack(),
+            DimensionAckStep::Complete {
+                operation_id: 11,
+                confirmed_wire_dimension: 0,
+            }
+        );
+        assert!(!barrier.is_active());
+
+        // 3) Abort clears mismatched or matching barrier safely.
+        barrier.begin(12, 2, (0.0, 64.0, 0.0), false, false);
+        assert!(!barrier.abort(999));
+        assert!(barrier.is_active());
+        assert!(barrier.abort(12));
+        assert!(!barrier.is_active());
     }
 }

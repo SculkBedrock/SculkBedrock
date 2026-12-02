@@ -16,13 +16,46 @@ pub use bus::{
     AnnouncementBus, CrossWorldBus, CrossWorldEvent, CrossWorldPing, PingBus, PingMailbox,
     RegionPing, RegionPingBus, TeleportBus, TeleportRequest, WorldAnnouncement, WorldMailbox,
 };
-pub use ids::{RegionEpoch, RegionShardId, RegionTick, WorldInstanceId};
+pub use ids::{
+    ProfileDomainId, RegionEpoch, RegionShardId, RegionTick, WorldGroupId, WorldInstanceId,
+};
 
 use sc_ecs::component::Component;
 use sc_ecs::resource::Resource;
 use sc_ecs::world::World;
+use sc_world::dimension::DimensionTypeId;
 use sc_world::manager::MinecraftWorldId;
+use sc_world::world::MinecraftWorld;
 use std::collections::HashMap;
+
+/// 实体的规范逻辑世界 + 维度 + 物理挂载实例归属组件。
+///
+/// Canonical entity ownership binding: links the logical `WorldGroup`, compiled
+/// `DimensionTypeId`, physical `WorldInstanceId`, `MinecraftWorldId` space, and `GameWorldId`.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct EntityLocation {
+    pub world_group: WorldGroupId,
+    pub dimension_type: DimensionTypeId,
+    pub wire_dimension: i32,
+    pub storage_dimension: i32,
+    pub space_id: MinecraftWorldId,
+    pub instance_id: WorldInstanceId,
+    pub game_world_id: GameWorldId,
+}
+
+impl EntityLocation {
+    pub fn from_world(mc_world: &MinecraftWorld, game_world_id: GameWorldId) -> Self {
+        Self {
+            world_group: mc_world.group_id,
+            dimension_type: mc_world.dimension_type.type_id,
+            wire_dimension: mc_world.wire_dimension_id(),
+            storage_dimension: mc_world.storage_dimension_id(),
+            space_id: mc_world.world_id.clone(),
+            instance_id: mc_world.instance_id,
+            game_world_id,
+        }
+    }
+}
 
 /// 世界实例 id（0=主世界，1=下界，2=末地，更大值为自定义）。
 ///
@@ -203,14 +236,35 @@ pub struct GameWorldMap {
 /// Save info for one GameWorld.
 #[derive(Clone, Debug)]
 pub struct GameWorldEntry {
-    /// 维度 id。
+    /// 协议视觉维度 id（0/1/2）。
     ///
-    /// Dimension id.
+    /// Wire dimension id (`0 | 1 | 2`).
     pub dimension: i32,
+    /// 存储层维度键前缀 id（SingleDb 为 0/1/2，SplitDb 为 0）。
+    pub storage_dimension: i32,
+    /// 所属逻辑世界组。
+    pub world_group: WorldGroupId,
+    /// 编译期维度类型索引。
+    pub dimension_type: DimensionTypeId,
+    /// 物理挂载实例生成号（围栏用）。
+    pub instance_id: WorldInstanceId,
     /// 关联的 Minecraft 存档世界 id。
     ///
     /// Linked Minecraft save-world id.
     pub minecraft_world_id: MinecraftWorldId,
+}
+
+impl GameWorldEntry {
+    pub fn from_world(mc_world: &MinecraftWorld) -> Self {
+        Self {
+            dimension: mc_world.wire_dimension_id(),
+            storage_dimension: mc_world.storage_dimension_id(),
+            world_group: mc_world.group_id,
+            dimension_type: mc_world.dimension_type.type_id,
+            instance_id: mc_world.instance_id,
+            minecraft_world_id: mc_world.world_id.clone(),
+        }
+    }
 }
 
 impl GameWorldMap {
@@ -243,6 +297,23 @@ impl GameWorldMap {
             .iter()
             .find(|(_, entry)| entry.minecraft_world_id == *minecraft_world_id)
             .map(|(id, _)| *id)
+    }
+
+    /// 按 `(WorldGroupId, DimensionTypeId)` 反查 `GameWorldId`。
+    pub fn find_by_group_and_dimension(
+        &self,
+        group: WorldGroupId,
+        dimension_type: DimensionTypeId,
+    ) -> Option<(GameWorldId, &GameWorldEntry)> {
+        self.entries
+            .iter()
+            .find(|(_, e)| e.world_group == group && e.dimension_type == dimension_type)
+            .map(|(id, e)| (*id, e))
+    }
+
+    /// 遍历全部注册表条目。
+    pub fn iter(&self) -> impl Iterator<Item = (&GameWorldId, &GameWorldEntry)> {
+        self.entries.iter()
     }
 
     /// 移除一条映射。

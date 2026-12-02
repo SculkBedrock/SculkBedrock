@@ -217,6 +217,10 @@ impl<'a> IntentPublisher<'a> {
         self.outbox.admits(reliability)
     }
 
+    pub fn outbox_mut(&mut self) -> &mut NetworkOutbox {
+        self.outbox
+    }
+
     /// Publish one intent payload, handling admission rejection by category.
     ///
     /// Takes the bare payload (`publisher.publish(PlaySound { .. })`),

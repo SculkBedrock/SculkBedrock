@@ -39,7 +39,6 @@ use sc_utils::game::structs::server::Server;
 use sc_utils::game::structs::server_properties::ServerProperties;
 use sc_utils::schedule::{SCLoad, SCPostLoad, SCStartup};
 use sc_utils::tempdir::SCTempDir;
-use sc_utils::world::r#type::WorldType;
 use sc_world::chunk::{BlockRuntimeId, Chunk};
 use sc_world::leveldb::block_hash::block_state_hash;
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
@@ -238,6 +237,7 @@ impl Plugin for SCBootStrapPlugin {
             .add_event::<sc_utils::event::SCExit>()
             .add_systems(PreStartup, (init_log, init_properties))
             .add_systems(SCStartup, startup)
+            .add_systems(SCLoad, load_dimension_registry_and_mount_groups)
             .add_systems(SCLoad, load_block_bundle)
             .add_systems(SCLoad, load_block_palette)
             .add_systems(SCLoad, load_item_registry)
@@ -574,6 +574,75 @@ fn filter_recipe_groups_by_registry(
             }
         })
         .collect()
+}
+
+/// 从版本包/行为包编译 `DimensionRegistrySnapshot`，并将其按组挂载到 `MinecraftWorldManager`（`SCLoad` 最先运行，先于 `SCGamePlugin::spawn_dimensions`）。
+///
+/// Compiles `DimensionRegistrySnapshot` from version/behavior pack `sc:dimension` JSONs and
+/// mounts sibling dimensions per `WorldGroup` before `SCGamePlugin::spawn_dimensions`.
+fn load_dimension_registry_and_mount_groups(world: World) {
+    use sc_utils::event::{SCExit, SCExitReason, SCExitType};
+    use sc_world::dimension::{DimensionCompileInput, DimensionRegistrySnapshot};
+
+    let bundle = world
+        .get_resource_mut::<SCVersionPack>()
+        .map(|mut pack| pack.take_dimensions())
+        .unwrap_or_default();
+
+    let snapshot = if bundle.entries.is_empty() && bundle.errors.is_empty() {
+        log::info!(
+            "dimension registry: no definitions/dimensions found in version pack; using builtin vanilla dimensions"
+        );
+        DimensionRegistrySnapshot::vanilla_builtin()
+    } else {
+        let inputs: Vec<DimensionCompileInput> = bundle
+            .entries
+            .into_values()
+            .map(|entry| DimensionCompileInput {
+                relative_key: entry.relative_key,
+                source_path: entry.source_path,
+                pack_name: entry.pack_name,
+                layer_order: entry.layer_order,
+                raw_bytes: entry.raw_bytes,
+            })
+            .collect();
+        match DimensionRegistrySnapshot::compile(&inputs, &bundle.errors) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                error!("dimension registry compile failed (fail-closed): {err}");
+                world.send_event(SCExit::new(
+                    SCExitReason::Error(Box::new(err)),
+                    SCExitType::Shutdown,
+                ));
+                return;
+            }
+        }
+    };
+
+    log::info!(
+        "dimension registry: compiled {} dimension(s) (fingerprint={:#x})",
+        snapshot.len(),
+        snapshot.fingerprint()
+    );
+    world.insert_resource(snapshot.clone());
+
+    if let Some(mut manager) = world.get_resource_mut::<MinecraftWorldManager>() {
+        match manager.mount_sibling_dimensions(&snapshot) {
+            Ok(mounted) => {
+                log::info!(
+                    "world registry: mounted {mounted} sibling dimension space(s) across {} group(s)",
+                    manager.groups().count()
+                );
+            }
+            Err(detail) => {
+                error!("world registry failed to mount dimensions (fail-closed): {detail}");
+                world.send_event(SCExit::new(
+                    SCExitReason::Error(Box::new(std::io::Error::other(detail))),
+                    SCExitType::Shutdown,
+                ));
+            }
+        }
+    }
 }
 
 /// 方块 bundle：从版本包 `definitions/blocks/**/*.block.json` 编译不可变
@@ -1011,69 +1080,122 @@ fn prepare_worldgen(
     }
 }
 
-/// 把编译后的世界生成资源绑定到已加载的主世界/下界/末地实例。
+/// 把编译后的世界生成资源按 `DimensionType.worldgen` 动态装配到已挂载世界组与全部维度空间。
 ///
-/// Binds compiled worldgen assets to loaded Overworld / Nether / End instances.
+/// Dynamically binds compiled worldgen assets to every mounted space across all
+/// [`WorldGroup`]s according to `DimensionType.worldgen`.
 fn bind_worldgen(
     mut manager: ResMut<MinecraftWorldManager>,
     prepared: Res<WorldgenPreparedData>,
 ) {
-    let bindings = [
-        (WorldType::Overworld, 0i32, prepared.compiled.as_ref(), true),
-        (WorldType::TheNether, 1i32, prepared.nether_compiled.as_ref(), false),
-        (WorldType::TheEnd, 2i32, prepared.end_compiled.as_ref(), false),
-    ];
+    use sc_world::dimension::DimensionWorldgenKind;
 
     if prepared.compiled.is_none() {
         log::error!("worldgen: compiled worldgen missing; generation stays refused");
         return;
     }
 
-    for (world_ty, dimension_id, compiled_opt, calibrate_spawn) in bindings {
+    let targets: Vec<(
+        MinecraftWorldId,
+        i64,
+        sc_world::dimension::DimensionType,
+    )> = manager
+        .worlds()
+        .map(|w| (w.world_id.clone(), w.world_data.world_seed, w.dimension_type.clone()))
+        .collect();
+
+    for (world_id, seed, dim_type) in targets {
+        if dim_type.worldgen.generator_kind != DimensionWorldgenKind::Noise {
+            log::info!(
+                "worldgen >> '{}' ({}) 使用 {:?} 生成模式，跳过噪声生成器装配",
+                dim_type.identifier,
+                world_id.world_id,
+                dim_type.worldgen.generator_kind
+            );
+            continue;
+        }
+
+        let noise_key = dim_type
+            .worldgen
+            .noise_settings
+            .as_deref()
+            .unwrap_or(match dim_type.wire_dimension_id {
+                1 => "minecraft:nether",
+                2 => "minecraft:end",
+                _ => "minecraft:overworld",
+            });
+
+        let compiled_opt = match noise_key {
+            "minecraft:overworld" => prepared.compiled.as_ref(),
+            "minecraft:nether" => prepared.nether_compiled.as_ref(),
+            "minecraft:end" => prepared.end_compiled.as_ref(),
+            other => {
+                log::warn!(
+                    "worldgen >> 维度 '{}' 请求未知的 noise_settings '{}'；保持拒绝生成",
+                    dim_type.identifier,
+                    other
+                );
+                None
+            }
+        };
+
         let Some(compiled) = compiled_opt else {
             continue;
         };
-        let world_infos: Vec<(MinecraftWorldId, i64)> = manager
-            .get_worlds_by_type(&world_ty)
-            .iter()
-            .map(|w| (w.world_id.clone(), w.world_data.world_seed))
-            .collect();
 
-        for (world_id, seed) in world_infos {
-            let generator = Arc::new(sc_worldgen::BuiltinWorldGenerator::new(compiled, seed));
-            let descriptor = generator.descriptor().clone();
-            let land_spawn = if calibrate_spawn {
-                generator.find_land_spawn()
-            } else {
-                None
-            };
+        let generator = Arc::new(sc_worldgen::BuiltinWorldGenerator::new(compiled, seed));
+        let descriptor = generator.descriptor().clone();
+        let desc_max_y = descriptor.cell.min_y + descriptor.cell.world_height as i32 - 1;
+        if descriptor.cell.min_y != dim_type.min_y || desc_max_y != dim_type.max_y {
+            log::error!(
+                "worldgen >> 维度 '{}' 定义高度 [{}, {}] 与 noise_settings '{}' 的高度 [{}, {}] 不一致；拒绝装配生成器",
+                dim_type.identifier,
+                dim_type.min_y,
+                dim_type.max_y,
+                noise_key,
+                descriptor.cell.min_y,
+                desc_max_y
+            );
+            continue;
+        }
 
-            match manager.set_world_generator_with_descriptor(
-                &world_id,
-                generator,
-                descriptor,
-                dimension_id,
-            ) {
-                Ok(true) => {
-                    log::info!(
-                        "worldgen >> 已为世界 {:?} (dim={dimension_id}) 装配原生 3-Layer + RegionOwner 生成器 (seed={seed})",
-                        world_ty
-                    );
-                    if let Some((x, y, z)) = land_spawn {
-                        if let Some(world) = manager.get_world_mut(&world_id) {
-                            world.world_data.spawn_x = x;
-                            world.world_data.spawn_y = y;
-                            world.world_data.spawn_z = z;
-                            log::info!("worldgen >> 出生点已校准: ({x}, {y}, {z})");
-                        }
+        let calibrate_spawn = dim_type.identifier == "minecraft:overworld";
+        let land_spawn = if calibrate_spawn {
+            generator.find_land_spawn()
+        } else {
+            None
+        };
+        let storage_dim_id = dim_type.leveldb_dimension_id();
+
+        match manager.set_world_generator_with_descriptor(
+            &world_id,
+            generator,
+            descriptor,
+            storage_dim_id,
+        ) {
+            Ok(true) => {
+                log::info!(
+                    "worldgen >> 已为维度 '{}' (storage_dim={storage_dim_id}, wire_dim={}) 装配原生 3-Layer + RegionOwner 生成器 (seed={seed})",
+                    dim_type.identifier,
+                    dim_type.wire_dimension_id
+                );
+                if let Some((x, y, z)) = land_spawn {
+                    if let Some(world) = manager.get_world_mut(&world_id) {
+                        world.world_data.spawn_x = x;
+                        world.world_data.spawn_y = y;
+                        world.world_data.spawn_z = z;
+                        log::info!("worldgen >> 出生点已校准: ({x}, {y}, {z})");
                     }
                 }
-                Ok(false) => {
-                    log::warn!("worldgen >> 未找到世界实例: {world_id:?}");
-                }
-                Err(error) => {
-                    log::error!("worldgen >> 世界装配生成器失败: {error}");
-                }
+            }
+            Ok(false) => {
+                log::warn!("worldgen >> 未找到世界实例: {world_id:?}");
+            }
+            Err(error) => {
+                log::error!(
+                    "worldgen >> 维度 '{}' 装配生成器失败: {error}",
+                    dim_type.identifier
+                );
             }
         }
     }
@@ -1461,6 +1583,44 @@ mod tests {
             "非法 log_level 必须拒绝"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vanilla_version_pack_dimension_jsons_compile_cleanly() {
+        use sc_world::dimension::{DimensionCompileInput, DimensionRegistrySnapshot};
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/dimensions");
+        let files = ["overworld.json", "the_nether.json", "the_end.json"];
+        let mut inputs = Vec::new();
+        for f in files {
+            let p = root.join(f);
+            let raw_bytes = std::fs::read(&p)
+                .unwrap_or_else(|e| panic!("missing vanilla dim JSON {}: {e}", p.display()));
+            inputs.push(DimensionCompileInput {
+                relative_key: f.to_string(),
+                source_path: p.to_string_lossy().into_owned(),
+                pack_name: "Vanilla-1.26.40".to_string(),
+                layer_order: 0,
+                raw_bytes,
+            });
+        }
+        let snapshot = DimensionRegistrySnapshot::compile(&inputs, &[])
+            .expect("vanilla version pack dimension JSONs must compile");
+        let ow = snapshot.by_identifier("minecraft:overworld").unwrap();
+        assert_eq!((ow.wire_dimension_id, ow.min_y, ow.max_y), (0, -64, 319));
+        assert!(!ow.capabilities.water_evaporates);
+
+        let nether = snapshot.by_identifier("minecraft:the_nether").unwrap();
+        assert_eq!(
+            (nether.wire_dimension_id, nether.min_y, nether.max_y),
+            (1, 0, 127)
+        );
+        assert!(nether.capabilities.water_evaporates);
+        assert!(nether.capabilities.lava_fast_flow);
+        assert_eq!(nether.coordinate_scale, 8.0);
+
+        let end = snapshot.by_identifier("minecraft:the_end").unwrap();
+        assert_eq!((end.wire_dimension_id, end.min_y, end.max_y), (2, 0, 255));
     }
 
 }

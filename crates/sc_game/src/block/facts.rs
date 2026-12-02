@@ -291,6 +291,7 @@ pub fn block_changed_to_outbox(
 
         // Branch A non-cascading neighbor & scheduled derivation (before early continues).
         crate::block::update::schedule_updates_from_fact(&world, &change);
+        crate::portal::record_portal_block_change(&world, &change);
 
         let air = sc_world::block_dictionary::air_runtime_id();
         let prev_is_liquid = crate::block::update::fluid::liquid_props_of(

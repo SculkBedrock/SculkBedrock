@@ -22,7 +22,9 @@ use serde_inline_default::serde_inline_default;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-pub use crate::item::component::{Bucket, DurabilityCosts, Sword};
+pub use crate::item::component::{
+    Bucket, DurabilityCosts, EndPortalEye, Sword, UsePlaceBlock, UsePlaceCost, UsePlaceTargetMode,
+};
 pub use spawn_egg::{SpawnEggProfile, SpawnEggTable};
 pub use wear::{WearProfile, WearTable};
 
@@ -143,8 +145,10 @@ components_export![
     CanPlaceOn = "sc:can_place_on",
     CanDestroy = "sc:can_destroy",
     DurabilityCosts = "sc:durability_costs",
+    EndPortalEye = "sc:end_portal_eye",
     SpawnEgg = "sc:spawn_egg",
     Sword = "sc:sword",
+    UsePlaceBlock = "sc:use_place_block",
 ];
 
 impl ItemComponents {
@@ -1538,14 +1542,13 @@ mod tests {
         // The packet-side identity must agree: sc_item's ItemRegistry uses the same id space.
         assert_eq!(apple, 285, "apple is item id 285 on the wire");
 
-        // Verify real vanilla pack sc:bucket + minecraft:fuel + sc:sword definitions load cleanly.
+        // Verify real vanilla pack sc:bucket + sc:use_place_block + minecraft:fuel + sc:sword definitions load cleanly.
         let empty_bucket_id = manager
             .get_runtime_id("minecraft:bucket")
             .expect("bucket runtime id") as u16;
         let empty_bucket = table
             .get::<crate::item::component::Bucket>(empty_bucket_id)
             .expect("empty bucket sc:bucket");
-        assert_eq!(empty_bucket.fluid, None);
         assert!(!empty_bucket.infinite);
         assert_eq!(
             empty_bucket.fills.get("water").map(String::as_str),
@@ -1560,11 +1563,13 @@ mod tests {
             .get_runtime_id("minecraft:water_bucket")
             .expect("water_bucket runtime id") as u16;
         let water_bucket = table
-            .get::<crate::item::component::Bucket>(water_bucket_id)
-            .expect("water_bucket sc:bucket");
-        assert_eq!(water_bucket.fluid.as_deref(), Some("minecraft:water"));
+            .get::<crate::item::component::UsePlaceBlock>(water_bucket_id)
+            .expect("water_bucket sc:use_place_block");
+        assert_eq!(water_bucket.block, "minecraft:water");
+        assert_eq!(water_bucket.sound.as_deref(), Some("bucket.empty.water"));
+        assert_eq!(water_bucket.effective_cost(), UsePlaceCost::Replace);
         assert_eq!(
-            water_bucket.empty_bucket.as_deref(),
+            water_bucket.replace_with.as_deref(),
             Some("minecraft:bucket")
         );
 
@@ -1572,11 +1577,24 @@ mod tests {
             .get_runtime_id("minecraft:lava_bucket")
             .expect("lava_bucket runtime id") as u16;
         let lava_bucket = table
-            .get::<crate::item::component::Bucket>(lava_bucket_id)
-            .expect("lava_bucket sc:bucket");
-        assert_eq!(lava_bucket.fluid.as_deref(), Some("minecraft:lava"));
-        assert_eq!(lava_bucket.empty_bucket.as_deref(), Some("minecraft:bucket"));
+            .get::<crate::item::component::UsePlaceBlock>(lava_bucket_id)
+            .expect("lava_bucket sc:use_place_block");
+        assert_eq!(lava_bucket.block, "minecraft:lava");
+        assert_eq!(lava_bucket.sound.as_deref(), Some("bucket.empty.lava"));
+        assert_eq!(lava_bucket.effective_cost(), UsePlaceCost::Replace);
+        assert_eq!(lava_bucket.replace_with.as_deref(), Some("minecraft:bucket"));
         assert!(table.has::<crate::item::component::Fuel>(lava_bucket_id));
+
+        let flint_id = manager
+            .get_runtime_id("minecraft:flint_and_steel")
+            .expect("flint_and_steel runtime id") as u16;
+        let flint = table
+            .get::<crate::item::component::UsePlaceBlock>(flint_id)
+            .expect("flint_and_steel sc:use_place_block");
+        assert_eq!(flint.block, "minecraft:fire");
+        assert_eq!(flint.sound.as_deref(), Some("fire.ignite"));
+        assert_eq!(flint.effective_cost(), UsePlaceCost::Durability);
+        assert!(flint.require_solid_below);
 
         for sword_name in [
             "minecraft:wooden_sword",
@@ -1616,7 +1634,6 @@ mod tests {
         );
         let comps = empty.components.as_ref().unwrap();
         let b = comps.get::<Bucket>().expect("sc:bucket parses");
-        assert_eq!(b.fluid, None);
         assert!(!b.infinite);
         assert_eq!(b.fills.get("water").map(String::as_str), Some("test:custom_water_bucket"));
         let empty_net = empty.to_network_component_tag();
@@ -1631,19 +1648,21 @@ mod tests {
                     "description": { "identifier": "test:inf_lava_bucket" },
                     "components": {
                         "minecraft:fuel": { "duration": 1000.0 },
-                        "sc:bucket": {
-                            "fluid": "minecraft:lava",
-                            "infinite": true
+                        "sc:use_place_block": {
+                            "block": "minecraft:lava",
+                            "sound": "bucket.empty.lava",
+                            "cost": "none"
                         }
                     }
                 }
             }"#,
         );
         let ic = inf_lava.components.as_ref().unwrap();
-        let ib = ic.get::<Bucket>().expect("infinite bucket parses");
-        assert_eq!(ib.fluid.as_deref(), Some("minecraft:lava"));
-        assert!(ib.infinite);
-        assert_eq!(ib.empty_bucket, None);
+        let ib = ic.get::<UsePlaceBlock>().expect("sc:use_place_block parses");
+        assert_eq!(ib.block, "minecraft:lava");
+        assert_eq!(ib.sound.as_deref(), Some("bucket.empty.lava"));
+        assert_eq!(ib.effective_cost(), UsePlaceCost::None);
+        assert_eq!(ib.replace_with, None);
         let net_comps = inf_lava
             .to_network_component_tag()
             .get("components")
@@ -1651,7 +1670,7 @@ mod tests {
             .as_compound()
             .unwrap()
             .clone();
-        assert!(!net_comps.contains_key("sc:bucket"));
+        assert!(!net_comps.contains_key("sc:use_place_block"));
 
         let sword_bool = parse_item(
             r#"{

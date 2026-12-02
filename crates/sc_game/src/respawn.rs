@@ -40,6 +40,18 @@ pub struct RespawnPoint {
     pub z: i32,
 }
 
+/// 跨世界/跨维度权威重生锚点（保存目标 WorldGroup + Dimension identifier + 坐标）。
+///
+/// Cross-world / cross-dimension authoritative respawn anchor (`RespawnAnchor`).
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct RespawnAnchor {
+    pub world_group: sc_world::dimension::WorldGroupId,
+    pub dimension_identifier: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
 /// 网络域提交的重生按钮请求。
 ///
 /// Respawn button request submitted by the network domain.
@@ -110,9 +122,40 @@ pub fn ensure_respawn_point(
     Some((point.x, point.y, point.z))
 }
 
+/// 解析本次重生的目标 `(MinecraftWorldId, (x, y, z))`：
+/// 1. 显式 `RespawnAnchor`（解析至目标组+维度；失效时回退主世界重生点）；
+/// 2. 在主世界死亡或单世界测试环境时沿用 `RespawnPoint`；
+/// 3. 在下界/末地等副维度死亡且无锚点时回退所属世界组的主世界出生点。
+pub fn resolve_respawn_target(
+    world: &World,
+    entity: &EntityId,
+    current_world_id: &sc_world::manager::MinecraftWorldId,
+) -> Option<(sc_world::manager::MinecraftWorldId, (i32, i32, i32))> {
+    let manager = world.get_resource::<sc_world::manager::MinecraftWorldManager>()?;
+    if let Some(anchor) = world.get_component::<RespawnAnchor>(entity) {
+        if let Some(target) = manager.resolve_in_group(&anchor.world_group, &anchor.dimension_identifier) {
+            return Some((target.world_id.clone(), (anchor.x, anchor.y, anchor.z)));
+        }
+    }
+    let current_world = manager.get_world(current_world_id)?;
+    let is_overworld = current_world.dimension_identifier() == "minecraft:overworld";
+    if is_overworld {
+        let coords = ensure_respawn_point(world, entity, current_world_id)?;
+        return Some((current_world_id.clone(), coords));
+    }
+    if let Some(ow) = manager.resolve_sibling(current_world_id, "minecraft:overworld") {
+        return Some((
+            ow.world_id.clone(),
+            (ow.world_data.spawn_x, ow.world_data.spawn_y, ow.world_data.spawn_z),
+        ));
+    }
+    let coords = ensure_respawn_point(world, entity, current_world_id)?;
+    Some((current_world_id.clone(), coords))
+}
+
 /// Execute one respawn. Returns false (no state touched, no intents) unless
 /// the player is `Dead` with health attributes, a transform, and a
-/// resolvable spawn.
+/// resolvable spawn. Supports cross-dimension respawn via `TransferRequest`.
 pub fn execute_respawn(
     world: &World,
     entity: &EntityId,
@@ -125,7 +168,7 @@ pub fn execute_respawn(
     let Some(world_id) = world.get_component::<sc_world::manager::MinecraftWorldId>(entity) else {
         return false;
     };
-    let Some((x, y, z)) = ensure_respawn_point(world, entity, &world_id) else {
+    let Some((target_world_id, (x, y, z))) = resolve_respawn_target(world, entity, &world_id) else {
         return false;
     };
     let (Some(attributes), Some(transform)) = (
@@ -167,8 +210,31 @@ pub fn execute_respawn(
     }
     world.remove_component::<Dead>(entity);
 
-    // Authoritative teleport: Transform write plus movement reset arming.
     let feet = Position::new(x as f32, y as f32, z as f32);
+    if target_world_id != *world_id.as_ref() {
+        // Cross-dimension respawn routes through the 5-stage TransferCoordinator
+        // (`ChangeDimension(respawn = true)` -> ACK -> target chunk stream -> Teleport).
+        publisher.publish(SyncHealth {
+            entity_id: runtime_id,
+        });
+        publisher.publish(RespawnPlayer {
+            entity_id: runtime_id,
+            x: feet.x,
+            y: feet.y,
+            z: feet.z,
+        });
+        world.send_event(crate::transfer::TransferRequest {
+            entity: *entity,
+            target_space_id: target_world_id,
+            target_position: feet,
+            yaw: Some(0.0),
+            pitch: Some(0.0),
+            respawn: true,
+        });
+        return true;
+    }
+
+    // Same-world authoritative teleport: Transform write plus movement reset arming.
     {
         let mut tf = transform.inner.write();
         tf.position = feet;
@@ -407,5 +473,127 @@ mod tests {
         // Living players ignore the button.
         world.remove_component::<Dead>(&entity);
         assert!(!execute_respawn(&world, &entity, 9, &mut publisher));
+    }
+
+    #[test]
+    fn cross_dimension_respawn_routes_via_transfer_request_and_respects_anchor() {
+        use sc_ecs::event::reader::ManualEventReader;
+        use sc_ecs::event::{EnumEvents, Events};
+        use sc_utils::world::r#type::WorldType;
+        use sc_world::dimension::{DimensionRegistrySnapshot, ProfileDomainId, WorldGroupId};
+        use sc_world::manager::WorldGroupPolicy;
+        use std::sync::Arc;
+
+        let app = sc_ecs::app::App::new();
+        crate::plugin::GameEvents::add_events(&app);
+        let world = app.world();
+
+        let reg = DimensionRegistrySnapshot::vanilla_builtin();
+        let mut manager = sc_world::manager::MinecraftWorldManager::new();
+        let group_id = WorldGroupId::from_group_name("default");
+        manager.ensure_group(
+            group_id,
+            "default",
+            std::path::PathBuf::new(),
+            WorldGroupPolicy {
+                profile_domain: ProfileDomainId::default_domain(),
+                ..Default::default()
+            },
+            true,
+        );
+
+        let mk_world = |wtype: WorldType, name: &str, spawn: (i32, i32, i32)| {
+            let mut d = sc_utils::world::data::MinecraftWorldData::default();
+            d.world_type = Some(wtype);
+            d.difficulty = Difficulty::Normal;
+            d.spawn_x = spawn.0;
+            d.spawn_y = spawn.1;
+            d.spawn_z = spawn.2;
+            let p = sc_world::storage::WorldChunkProvider::new(Arc::new(
+                sc_world::storage::EmptyWorldStorage,
+            ));
+            sc_world::world::MinecraftWorld::new(
+                sc_world::manager::MinecraftWorldId::random(),
+                name.into(),
+                std::path::PathBuf::new(),
+                d,
+                p,
+            )
+        };
+
+        let ow_dim = reg.by_identifier("minecraft:overworld").unwrap().clone();
+        let nether_dim = reg.by_identifier("minecraft:the_nether").unwrap().clone();
+        let end_dim = reg.by_identifier("minecraft:the_end").unwrap().clone();
+
+        let ow_id = manager.push_world_in_group(
+            group_id,
+            WorldType::Overworld,
+            mk_world(WorldType::Overworld, "overworld", (10, 72, -20)),
+        );
+        assert!(manager.rebind_world_dimension(&ow_id, group_id, ow_dim));
+        let nether_id = manager.push_world_in_group(
+            group_id,
+            WorldType::TheNether,
+            mk_world(WorldType::TheNether, "nether", (0, 64, 0)),
+        );
+        assert!(manager.rebind_world_dimension(&nether_id, group_id, nether_dim));
+        let end_id = manager.push_world_in_group(
+            group_id,
+            WorldType::TheEnd,
+            mk_world(WorldType::TheEnd, "the_end", (100, 50, 0)),
+        );
+        assert!(manager.rebind_world_dimension(&end_id, group_id, end_dim));
+        world.insert_resource(manager);
+
+        let entity = world.spawn(sc_utils::components::DisplayName("cross-respawn-test".into()));
+        world.add_component(&entity, nether_id.clone());
+        world.add_component(&entity, Dead(true));
+        let mut map = std::collections::HashMap::new();
+        map.insert(EntityAttributes::MAX_HEALTH.to_string(), attribute(0.0, 20.0));
+        map.insert(EntityAttributes::MAX_HUNGER.to_string(), attribute(3.0, 20.0));
+        map.insert(EntityAttributes::SATURATION.to_string(), attribute(0.0, 20.0));
+        map.insert(EntityAttributes::EXHAUSTION.to_string(), attribute(2.0, 40.0));
+        world.add_component(&entity, EntityAttributes::from_map(map));
+        world.add_component(
+            &entity,
+            Transform::new(Position::new(5.0, 40.0, 5.0), Default::default()),
+        );
+
+        let mut reader = ManualEventReader::<crate::transfer::TransferRequest>::default();
+        let mut outbox = crate::net::NetworkOutbox::default();
+        let mut publisher = IntentPublisher::new(&mut outbox);
+
+        // 1) Death in Nether with NO anchor resolves to sibling Overworld spawn and queues TransferRequest.
+        assert!(execute_respawn(&world, &entity, 9, &mut publisher));
+        assert!(world.get_component::<Dead>(&entity).is_none());
+        let events = world
+            .get_resource::<Events<crate::transfer::TransferRequest>>()
+            .unwrap();
+        let reqs: Vec<_> = reader.read(&events).cloned().collect();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].target_space_id, ow_id);
+        assert_eq!(
+            (
+                reqs[0].target_position.x,
+                reqs[0].target_position.y,
+                reqs[0].target_position.z
+            ),
+            (10.0, 72.0, -20.0)
+        );
+        assert!(reqs[0].respawn);
+
+        // 2) With explicit RespawnAnchor set to End in this group, resolve_respawn_target selects the anchor.
+        world.add_component(
+            &entity,
+            RespawnAnchor {
+                world_group: group_id,
+                dimension_identifier: "minecraft:the_end".to_string(),
+                x: 120,
+                y: 66,
+                z: -12,
+            },
+        );
+        let resolved = resolve_respawn_target(&world, &entity, &nether_id).unwrap();
+        assert_eq!(resolved, (end_id, (120, 66, -12)));
     }
 }

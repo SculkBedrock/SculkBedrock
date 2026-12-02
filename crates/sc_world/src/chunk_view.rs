@@ -168,8 +168,12 @@ pub struct ChunkViewData {
     pub world_id: MinecraftWorldId,
     /// 世界维度 id（用于构造 ChunkKey）。
     ///
-    /// World dimension id (used to build ChunkKey).
+    /// World storage dimension id (used to build ChunkKey).
     pub dimension: i32,
+    /// 协议发包使用的 Bedrock 视觉维度 id（0=主世界 / 1=下界 / 2=末地）。
+    ///
+    /// Bedrock wire/protocol dimension id (`0 | 1 | 2`).
+    pub wire_dimension: i32,
     /// 当前视野半径（区块数）。
     ///
     /// Current view radius (chunk count).
@@ -244,6 +248,10 @@ pub struct ChunkViewData {
     ///
     /// Whether PlayStatus::PLAYER_SPAWN has been sent.
     pub has_spawn_chunks: bool,
+    /// 维度切换事务期间暂停重排与下发区块（`SourceFenced` 置 true，`reset_subscription_with_wire` 清 false）。
+    ///
+    /// Suspends chunk reordering and streaming while an active dimension transfer awaits ACK.
+    pub paused: bool,
     /// 本硬上下文是否已诊断过一次达不到的 PLAYER_SPAWN 阈值。
     /// 防止重复半径请求刷日志。
     ///
@@ -513,6 +521,17 @@ impl ChunkView {
         radius: i32,
         center: ChunkPosition,
     ) -> Self {
+        Self::new_with_wire(world_id, dimension, dimension, radius, center)
+    }
+
+    /// 构造带独立发包维度 id 的视野组件（SplitDb 自定义维度用）。
+    pub fn new_with_wire(
+        world_id: MinecraftWorldId,
+        dimension: i32,
+        wire_dimension: i32,
+        radius: i32,
+        center: ChunkPosition,
+    ) -> Self {
         let (context_epoch_tx, _) = tokio::sync::watch::channel(1);
         Self {
             inner: Arc::new(parking_lot::RwLock::new(ChunkViewData {
@@ -520,6 +539,7 @@ impl ChunkView {
                 view_revision: 1,
                 world_id,
                 dimension,
+                wire_dimension,
                 radius,
                 center,
                 desired_chunks: HashSet::new(),
@@ -537,6 +557,7 @@ impl ChunkView {
                 chunks_sent: 0,
                 equipment_container_sync_sent: false,
                 has_spawn_chunks: false,
+                paused: false,
                 spawn_threshold_warning_emitted: false,
                 unloading: HashMap::new(),
                 waiting_ticks: 0,
@@ -581,6 +602,18 @@ impl ChunkView {
         radius: i32,
         center: ChunkPosition,
     ) -> u64 {
+        self.reset_subscription_with_wire(world_id, dimension, dimension, radius, center)
+    }
+
+    /// 重启区块订阅上下文并同时更新存储维度与发包维度。
+    pub fn reset_subscription_with_wire(
+        &self,
+        world_id: MinecraftWorldId,
+        dimension: i32,
+        wire_dimension: i32,
+        radius: i32,
+        center: ChunkPosition,
+    ) -> u64 {
         let mut data = self.inner.write();
         data.epoch = data.epoch.wrapping_add(1).max(1);
         self.context_epoch_tx.send_replace(data.epoch);
@@ -588,6 +621,7 @@ impl ChunkView {
         data.publisher_in_flight = None;
         data.world_id = world_id;
         data.dimension = dimension;
+        data.wire_dimension = wire_dimension;
         data.radius = radius;
         data.center = center;
         data.desired_chunks.clear();
@@ -604,6 +638,7 @@ impl ChunkView {
         data.chunks_sent = 0;
         data.equipment_container_sync_sent = false;
         data.has_spawn_chunks = false;
+        data.paused = false;
         data.spawn_threshold_warning_emitted = false;
         data.waiting_ticks = 0;
         data.last_served_waiting_ticks = 0;
@@ -682,7 +717,26 @@ impl ChunkView {
     ///
     /// - `epoch`: 结果所属代际
     pub fn context_is_current(&self, epoch: u64) -> bool {
-        self.inner.read().epoch == epoch
+        let data = self.inner.read();
+        data.epoch == epoch && !data.paused
+    }
+
+    /// 挂起/恢复区块管线（`paused = true` 时同时推进代际围栏以终止在飞行旧任务）。
+    pub fn set_paused(&self, paused: bool) {
+        let mut data = self.inner.write();
+        data.paused = paused;
+        if paused {
+            data.epoch = data.epoch.wrapping_add(1).max(1);
+            self.context_epoch_tx.send_replace(data.epoch);
+            data.load_queue.clear();
+            data.in_flight.clear();
+            data.publisher_in_flight = None;
+        }
+    }
+
+    /// 区块管线当前是否因维度事务而暂停。
+    pub fn is_paused(&self) -> bool {
+        self.inner.read().paused
     }
 
     /// 该键是否仍属于同一订阅上下文且在视野内。
@@ -693,7 +747,7 @@ impl ChunkView {
     /// - `key`: 区块键
     pub fn accepts(&self, epoch: u64, key: &ChunkKey) -> bool {
         let data = self.inner.read();
-        data.epoch == epoch && data.desired_chunks.contains(key)
+        data.epoch == epoch && !data.paused && data.desired_chunks.contains(key)
     }
 
     /// 区块是否已订阅（已发送）。

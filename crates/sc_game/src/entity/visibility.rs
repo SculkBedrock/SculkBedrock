@@ -462,7 +462,7 @@ pub(crate) fn sync_viewers(
         manager
             .as_ref()
             .and_then(|manager| manager.get_world(world_id))
-            .map(|minecraft_world| minecraft_world.world_data.get_dimension())
+            .map(|minecraft_world| minecraft_world.storage_dimension_id())
     };
     let mut plan = VisibilityPlan::default();
     resync_moved_entities(
@@ -791,6 +791,82 @@ fn entity_runtime_id(world: &World, entity: &EntityId) -> Option<u64> {
 /// A player's runtime id.
 fn player_runtime_id(world: &World, player: &EntityId) -> Option<u64> {
     entity_runtime_id(world, player)
+}
+
+/// 跨维度/传送信道 Stage 2 (`SourceFenced`) 清理实体的旧空间可见性镜像与空间索引条目。
+///
+/// Detaches an entity's visibility state cleanly when fencing the source world:
+/// drops its entry from `ChunkEntityIndex`, clears `ViewedChunks` and `EntityChunkKey`,
+/// removes bilateral `SpawnedFor` / `ViewersOf` mirrors, and emits `HideEntityFromViewers`
+/// where admitted.
+pub fn fence_entity_visibility(
+    world: &World,
+    entity: &EntityId,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    let old_world_id = world
+        .get_component::<MinecraftWorldId>(entity)
+        .map(|w| w.as_ref().clone());
+    let old_chunk = world
+        .get_component::<EntityChunkKey>(entity)
+        .and_then(|c| c.0);
+
+    if let (Some(world_id), Some(chunk)) = (old_world_id.as_ref(), old_chunk) {
+        if let Some(mut index) = world.get_resource_mut::<ChunkEntityIndex>() {
+            index.remove(world_id, chunk, entity);
+        }
+    }
+    world.add_component(entity, EntityChunkKey(None));
+    world.remove_component::<ViewedChunks>(entity);
+
+    // 1) If other players were seeing this entity, revoke their view cleanly.
+    if let (Some(world_id), Some(self_rt)) = (old_world_id.clone(), entity_runtime_id(world, entity))
+    {
+        if let Some(spawned) = world.get_component::<SpawnedFor>(entity) {
+            let viewers: Vec<(EntityId, u64)> = spawned
+                .players
+                .iter()
+                .filter_map(|viewer| player_runtime_id(world, viewer).map(|rt| (*viewer, rt)))
+                .collect();
+            drop(spawned);
+            if !viewers.is_empty() {
+                for (viewer, _) in &viewers {
+                    remove_viewer_link(world, *viewer, *entity);
+                }
+                remove_spawned_for(world, entity, viewers.iter().map(|(v, _)| *v));
+                if publisher.admits(IntentReliability::ReliableFact) {
+                    publisher.publish(crate::net::HideEntityFromViewers {
+                        world_id,
+                        runtime_id: self_rt,
+                        viewers: runtime_ids(&viewers),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2) If this player was seeing other entities, drop bilateral links & notify player to despawn them.
+    if let (Some(self_rt), Some(world_id), Some(mirror)) = (
+        player_runtime_id(world, entity),
+        old_world_id,
+        world.get_component::<ViewersOf>(entity),
+    ) {
+        let seen_entities: Vec<EntityId> = mirror.entities.iter().copied().collect();
+        drop(mirror);
+        for target in seen_entities {
+            remove_spawned_for(world, &target, std::iter::once(*entity));
+            remove_viewer_link(world, *entity, target);
+            if let Some(target_rt) = entity_runtime_id(world, &target) {
+                if publisher.admits(IntentReliability::ReliableFact) {
+                    publisher.publish(crate::net::HideEntityFromViewers {
+                        world_id: world_id.clone(),
+                        runtime_id: target_rt,
+                        viewers: std::sync::Arc::from([self_rt]),
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// 往实体可见集里加玩家。

@@ -41,6 +41,18 @@ pub trait FluidWorldView {
     fn vertical_bounds(&self) -> (i32, i32);
     /// World dimension id (`0` Overworld, `1` Nether, `2` End).
     fn dimension(&self) -> i32;
+
+    /// Data-driven capability flags for the dimension hosting this view.
+    fn capabilities(&self) -> sc_world::dimension::DimensionCapabilities {
+        let is_nether = self.dimension() == 1;
+        sc_world::dimension::DimensionCapabilities {
+            ultrawarm: is_nether,
+            water_evaporates: is_nether,
+            lava_fast_flow: is_nether,
+            lava_flow_push_strength: if is_nether { 0.007 } else { 0.0023 },
+            ..Default::default()
+        }
+    }
     /// Air runtime id sentinel for this world.
     fn air_runtime_id(&self) -> BlockRuntimeId;
     /// Reads already-cached cell at `pos`; returns `None` when out of bounds or unloaded.
@@ -66,7 +78,7 @@ pub struct PlannedBlockWrite {
 }
 
 /// Non-blocking cosmetic effect produced alongside world mutations (Branch B).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlannedEffect {
     pub pos: BlockPosition,
     pub sound: Option<SoundCue>,
@@ -544,8 +556,8 @@ pub fn fluid_step_decision<V: FluidWorldView>(
         return plan;
     }
 
-    let is_nether = view.dimension() == 1;
-    let (_, step_decay) = ef.fluid.effective_flow_params(is_nether);
+    let fast_lava = view.capabilities().lava_fast_flow;
+    let (_, step_decay) = ef.fluid.effective_flow_params(fast_lava);
     let air = view.air_runtime_id();
 
     let mut active_depth = ef.depth;
@@ -856,7 +868,7 @@ pub fn flow_velocity_at<V: FluidWorldView>(
     if horiz_len_sq > 1e-6 {
         let inv = 1.0 / horiz_len_sq.sqrt();
         let speed = if kind == "lava" {
-            if view.dimension() == 1 { 0.007 } else { 0.0023 }
+            view.capabilities().lava_flow_push_strength
         } else {
             0.014
         };

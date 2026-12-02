@@ -42,8 +42,11 @@ pub mod movement;
 pub mod net;
 pub mod oxygen;
 pub mod plugin;
+pub mod portal;
+pub mod profile;
 pub mod region;
 pub mod respawn;
+pub mod transfer;
 pub mod world;
 
 pub use block::{
@@ -77,17 +80,30 @@ pub use net::{
     request_column_refresh, FactBackpressure, PendingInventoryResync,
 };
 pub use oxygen::{oxygen_tick, OxygenClock, OxygenClockData};
+pub use portal::{
+    portal_cleanup_tick, portal_transit_tick, PortalKind, PortalNeighborQueue, PortalPlayerState,
+    PortalTransitCoordinator,
+};
 pub use net::{escalate_fact_to_connection_fault, ConnectionFault, PendingConnectionFaults};
 pub use plugin::SCGamePlugin;
 pub use region::{
     region_tick, BoundedRegionScheduler, EntityRegion, OperationId, Region, RegionCommands,
     RegionDriver, RegionGrid, RegionHub, RegionId, RegionPhysicsCommand, TransactionCoordinator,
 };
+pub use profile::{
+    PlayerProfileSnapshot, PlayerProfileStore, ProfileStoreError, SavedItemSlot, SavedRespawnAnchor,
+};
+pub use respawn::{RespawnAnchor, RespawnPoint, RespawnRequest};
+pub use transfer::{
+    DimensionChangeAckEvent, TransferAbortReason, TransferCoordinator, TransferOutcome,
+    TransferReceipt, TransferRequest,
+};
 pub use world::{
-    AnnouncementBus, CrossWorldBus, CrossWorldEvent, CrossWorldPing, GameWorld, GameWorldEntry,
-    GameWorldId, GameWorldMap, PingBus, PingMailbox, PlayerGameWorld, RegionEpoch, RegionShardId,
-    RegionTick, TeleportBus, TeleportRequest, TickCounter, WorldAnnouncement, WorldHub,
-    WorldInstanceId, WorldMailbox, WorldStatus,
+    AnnouncementBus, CrossWorldBus, CrossWorldEvent, CrossWorldPing, EntityLocation, GameWorld,
+    GameWorldEntry, GameWorldId, GameWorldMap, PingBus, PingMailbox, PlayerGameWorld,
+    ProfileDomainId, RegionEpoch, RegionShardId, RegionTick, TeleportBus, TeleportRequest,
+    TickCounter, WorldAnnouncement, WorldGroupId, WorldHub, WorldInstanceId, WorldMailbox,
+    WorldStatus,
 };
 
 // ---------------------------------------------------------------------------

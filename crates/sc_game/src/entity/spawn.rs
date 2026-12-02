@@ -243,7 +243,7 @@ pub fn spawn_entity(
     if !(feet_y.is_finite() && feet_y >= min_y as f32 && feet_y <= max_y as f32) {
         return Err(SpawnError::OutOfWorld);
     }
-    let dimension = minecraft_world.world_data.get_dimension();
+    let dimension = minecraft_world.storage_dimension_id();
     let key = ChunkKey::new(
         dimension,
         ChunkPosition::from_world(

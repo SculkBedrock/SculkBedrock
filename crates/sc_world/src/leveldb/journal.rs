@@ -18,19 +18,24 @@ use crate::storage::{
 pub(super) struct SpilloverJournal {
     total: usize,
     targets: HashMap<ChunkKey, usize>,
+    bounds_override: Option<(i32, i32)>,
 }
 
 fn backend(status: impl std::fmt::Display) -> WorldStorageError {
     WorldStorageError::backend(format!("spillover journal: {status}"))
 }
 
-fn decode(key: &[u8], value: &[u8]) -> Result<SpilloverJournalEntry, WorldStorageError> {
+fn decode(
+    key: &[u8],
+    value: &[u8],
+    bounds_override: Option<(i32, i32)>,
+) -> Result<SpilloverJournalEntry, WorldStorageError> {
     let (target, operation_id) = parse_spillover_journal_key(key).ok_or_else(|| {
         WorldStorageError::unsupported("invalid or unsupported spillover journal key".into())
     })?;
     let write = decode_spillover_journal_value(target, value)
         .ok_or_else(|| WorldStorageError::corrupt("invalid spillover journal value".into()))?;
-    let (min_y, max_y) = dimension_bounds(target.dimension);
+    let (min_y, max_y) = bounds_override.unwrap_or_else(|| dimension_bounds(target.dimension));
     if operation_id.source.dimension != target.dimension
         || ChunkPosition::from_world(write.x, write.z) != target.position
         || write.layer > 1
@@ -49,6 +54,7 @@ fn decode(key: &[u8], value: &[u8]) -> Result<SpilloverJournalEntry, WorldStorag
 pub(super) fn read_target(
     db: &mut DB,
     target: ChunkKey,
+    bounds_override: Option<(i32, i32)>,
 ) -> Result<Vec<SpilloverJournalEntry>, WorldStorageError> {
     let prefix = spillover_journal_target_prefix(target);
     let mut iterator = db.new_iter().map_err(backend)?;
@@ -62,7 +68,7 @@ pub(super) fn read_target(
                 "target journal replay limit exceeded".into(),
             ));
         }
-        entries.push(decode(&key, &value)?);
+        entries.push(decode(&key, &value, bounds_override)?);
         if !iterator.advance() {
             break;
         }
@@ -72,15 +78,21 @@ pub(super) fn read_target(
 }
 
 impl SpilloverJournal {
-    pub(super) fn open(db: &mut DB) -> Result<Self, WorldStorageError> {
-        let mut journal = Self::default();
+    pub(super) fn open(
+        db: &mut DB,
+        bounds_override: Option<(i32, i32)>,
+    ) -> Result<Self, WorldStorageError> {
+        let mut journal = Self {
+            bounds_override,
+            ..Self::default()
+        };
         let mut iterator = db.new_iter().map_err(backend)?;
         iterator.seek(SPILLOVER_JOURNAL_NAMESPACE);
         let mut key = Vec::new();
         let mut value = Vec::new();
         while iterator.current(&mut key, &mut value) && key.starts_with(SPILLOVER_JOURNAL_NAMESPACE)
         {
-            let entry = decode(&key, &value)?;
+            let entry = decode(&key, &value, bounds_override)?;
             let target_count = journal.targets.entry(entry.write.key).or_default();
             if journal.total >= MAX_STORED_SPILLOVER_WRITES
                 || *target_count >= MAX_GENERATED_SPILLOVER_WRITES
@@ -115,7 +127,7 @@ impl SpilloverJournal {
         for entry in &entries {
             let key = spillover_journal_key(entry.write.key, entry.operation_id);
             let value = encode_spillover_journal_value(entry.write);
-            decode(&key, &value)?;
+            decode(&key, &value, self.bounds_override)?;
             if let Some(existing) = db.get_at(&snapshot, &key).map_err(backend)? {
                 if existing != value {
                     return Err(WorldStorageError::corrupt(format!(

@@ -805,7 +805,7 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
                         let (min_y, max_y) = minecraft_world.vertical_bounds();
                         BlockChangeLoadContext {
                             provider: minecraft_world.chunk_provider.clone(),
-                            dimension: minecraft_world.world_data.get_dimension(),
+                            dimension: minecraft_world.storage_dimension_id(),
                             min_y,
                             max_y,
                         }
@@ -1022,7 +1022,7 @@ pub fn apply_block_changes(
         }
 
         let key = ChunkKey::new(
-            minecraft_world.world_data.get_dimension(),
+            minecraft_world.storage_dimension_id(),
             change.position.chunk_position(),
         );
         if let Some(column) = minecraft_world.chunk_provider.cached_chunk(key) {

@@ -60,7 +60,7 @@ pub fn is_water_block_at(
     let Some(minecraft_world) = world_manager.get_world(world_id) else {
         return false;
     };
-    let dimension = minecraft_world.world_data.get_dimension();
+    let dimension = minecraft_world.storage_dimension_id();
     let key = ChunkKey::new(dimension, ChunkPosition::from_world(bx, bz));
     let Some(column) = minecraft_world.chunk_provider.cached_chunk(key) else {
         return false;

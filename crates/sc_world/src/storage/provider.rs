@@ -476,6 +476,14 @@ impl WorldChunkProvider {
     /// writeback or released external handles make room.
     const DEFAULT_CACHE_CAPACITY: usize = 1024;
 
+    /// 共享只读底层存储后端句柄（同数据库多维度共享用）。
+    ///
+    /// Returns a cloned `Arc` handle to the underlying storage backend (used
+    /// when multiple dimensions share one `SingleDb` LevelDB instance).
+    pub fn storage_arc(&self) -> Arc<dyn WorldStorage> {
+        Arc::clone(&self.storage)
+    }
+
     /// 写回区块：委托给后端存储（LevelDB/内存）。
     ///
     /// Writes a chunk back: delegates to the backend storage (LevelDB/memory).

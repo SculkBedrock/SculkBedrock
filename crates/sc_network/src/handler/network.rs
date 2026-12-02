@@ -86,6 +86,7 @@ impl Plugin for SCNetworkHandlerPlugin {
                 crate::handler::command::gamemode_command,
                 crate::handler::command::give_command,
                 crate::handler::command::summon_command,
+                crate::handler::command::dimension_command,
                 crate::handler::command::command_feedback,
             ),
         );

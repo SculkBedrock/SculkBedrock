@@ -410,10 +410,10 @@ fn begin_item_use(
         );
         return false;
     }
-    let is_empty_bucket = world
-        .get_resource::<ItemComponentTable>()
-        .and_then(|table| table.get::<sc_packloader::item::Bucket>(stack.runtime_id))
-        .is_some_and(|bucket| bucket.fluid.is_none());
+    let is_empty_bucket = world.get_resource::<ItemComponentTable>().is_some_and(|table| {
+        table.has::<sc_packloader::item::Bucket>(stack.runtime_id)
+            && !table.has::<sc_packloader::item::UsePlaceBlock>(stack.runtime_id)
+    });
     if is_empty_bucket {
         if let (Some(mut queue), Some(mut reservations)) = (
             world.get_resource_mut::<sc_block::write::BlockChangeQueue>(),

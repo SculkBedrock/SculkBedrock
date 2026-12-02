@@ -764,7 +764,7 @@ pub(crate) fn world_collides_with_flags(
     let Some(minecraft_world) = world_manager.get_world(world_id) else {
         return false;
     };
-    let dimension = minecraft_world.world_data.get_dimension();
+    let dimension = minecraft_world.storage_dimension_id();
     let air = air_runtime_id();
 
     let min_x = aabb.min_x.floor() as i32;
@@ -893,7 +893,7 @@ fn landing_material(
     let Some(minecraft_world) = world_manager.get_world(world_id) else {
         return LandingMaterial::Normal;
     };
-    let dimension = minecraft_world.world_data.get_dimension();
+    let dimension = minecraft_world.storage_dimension_id();
     let bx = feet.x.floor() as i32;
     let bz = feet.z.floor() as i32;
     let by = feet.y.floor() as i32;

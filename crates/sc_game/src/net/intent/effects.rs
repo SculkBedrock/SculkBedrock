@@ -2,13 +2,15 @@
 //!
 //! Cosmetic effect intents (tolerate one miss, always overwritable state).
 
+use std::sync::Arc;
+
 use sc_game_macros::GameIntent;
 use sc_world::manager::MinecraftWorldId;
 
 /// 语义声音提示（协议 id 保留在 `sc_network`）。
 ///
 /// Semantic sound cue; protocol ids stay in `sc_network`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoundCue {
     /// 方块破坏。
     ///
@@ -65,6 +67,57 @@ pub enum SoundCue {
     ///
     /// Emptying a lava bucket.
     BucketEmptyLava,
+    /// 打火石点火/激活地狱传送门声（`fire.ignite`）。
+    ///
+    /// Flint-and-steel ignite sound (`fire.ignite`).
+    FlintAndSteelUse,
+    /// 将末影之眼放入末地传送门框架（`block.end_portal_frame.fill`）。
+    ///
+    /// Inserting an Eye of Ender into an end portal frame.
+    EndPortalEyePlace,
+    /// 末地传送门 3x3 激活声（`block.end_portal.spawn`）。
+    ///
+    /// End portal 3x3 ring ignition sound.
+    EndPortalSpawn,
+    /// 玩家站在传送门内蓄力时的环境/触发提示音（`portal.trigger`）。
+    ///
+    /// Ambient portal charging cue while standing inside a portal.
+    PortalTrigger,
+    /// 完成传送门跨维度传送时的音效（`portal.travel`）。
+    ///
+    /// Sound played upon completing a portal dimension travel.
+    PortalTravel,
+    /// 数据驱动组件（如 `sc:use_place_block`）声明的自定义具名音效。
+    ///
+    /// Custom named sound declared by data-driven item/block components.
+    Custom(Arc<str>),
+}
+
+impl SoundCue {
+    /// 将版本包组件字符串规范化为 [`SoundCue`]：已知核心音效复用强类型变体，
+    /// 其余自定义键保留为 [`SoundCue::Custom`] 并走 Bedrock `PlaySound (0x56)`。
+    pub fn from_spec(name: &str) -> Self {
+        match name {
+            "break" => Self::BlockBreak,
+            "place" => Self::BlockPlace,
+            "pickup" => Self::ItemPickup,
+            "random.chestopen" => Self::ChestOpen,
+            "random.chestclosed" => Self::ChestClose,
+            "random.break" => Self::ItemBreak,
+            "random.burp" => Self::Burp,
+            "fizz" => Self::Fizz,
+            "bucket.fill.water" => Self::BucketFillWater,
+            "bucket.empty.water" => Self::BucketEmptyWater,
+            "bucket.fill.lava" => Self::BucketFillLava,
+            "bucket.empty.lava" => Self::BucketEmptyLava,
+            "fire.ignite" => Self::FlintAndSteelUse,
+            "block.end_portal_frame.fill" => Self::EndPortalEyePlace,
+            "block.end_portal.spawn" => Self::EndPortalSpawn,
+            "portal.trigger" => Self::PortalTrigger,
+            "portal.travel" => Self::PortalTravel,
+            other => Self::Custom(Arc::from(other)),
+        }
+    }
 }
 
 /// 语义粒子提示。

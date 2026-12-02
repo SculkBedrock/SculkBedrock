@@ -893,63 +893,11 @@ impl ZippedVersionPack {
             &mut bundle.features,
         );
 
-        #[derive(serde::Deserialize)]
-        struct BpHeader {
-            #[serde(default)]
-            name: String,
-            #[serde(default)]
-            version: Vec<u64>,
-        }
-        #[derive(serde::Deserialize)]
-        struct BpManifest {
-            header: Option<BpHeader>,
-        }
-
-        let mut ranked_indices: Vec<(u8, (u64, u64, u64), String, usize)> = Vec::new();
-        for (idx, bp) in behavior_packs.iter_mut().enumerate() {
-            let (name, ver) = bp
-                .read_file("manifest.json")
-                .and_then(|bytes| {
-                    serde_json::from_reader::<_, BpManifest>(StripComments::new(bytes.as_slice()))
-                        .ok()
-                })
-                .and_then(|m| m.header)
-                .map(|h| {
-                    let v = (
-                        h.version.first().copied().unwrap_or(0),
-                        h.version.get(1).copied().unwrap_or(0),
-                        h.version.get(2).copied().unwrap_or(0),
-                    );
-                    (h.name, v)
-                })
-                .unwrap_or_else(|| (String::new(), (0, 0, 0)));
-
-            let dir_hint = match bp {
-                PackSource::Dir(p) => p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase(),
-                PackSource::Zip { .. } => name.to_ascii_lowercase(),
-            };
-            if dir_hint.starts_with("experimental_")
-                || dir_hint.starts_with("chemistry")
-                || dir_hint.starts_with("editor")
-                || dir_hint.starts_with("server_")
-            {
-                continue;
-            }
-            let tier = if dir_hint == "vanilla" || dir_hint.starts_with("vanilla_") {
-                0
-            } else {
-                1
-            };
-            ranked_indices.push((tier, ver, dir_hint, idx));
-        }
-        ranked_indices.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let ranked_indices = Self::rank_behavior_packs(behavior_packs);
 
         let mut structure_bytes_total = 0usize;
-        for (_, _, _, idx) in ranked_indices {
+        for (_, bp_name_or_idx, idx) in ranked_indices {
+            let _ = bp_name_or_idx;
             let bp = &mut behavior_packs[idx];
             insert_prefixed_json(
                 bp,
@@ -1019,6 +967,176 @@ impl ZippedVersionPack {
         bundle
     }
 
+    /// 对内嵌行为包按层叠优先级排序（基础 `vanilla*` 在前，高版本与非原版包在后，跳过实验/编辑/服务端包）。
+    ///
+    /// Orders embedded behavior packs deterministically by overlay precedence
+    /// (vanilla base first, higher version / custom packs later; skips experimental/editor/server packs).
+    fn rank_behavior_packs(behavior_packs: &mut [PackSource]) -> Vec<(u32, String, usize)> {
+        #[derive(serde::Deserialize)]
+        struct BpHeader {
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            version: Vec<u64>,
+        }
+        #[derive(serde::Deserialize)]
+        struct BpManifest {
+            header: Option<BpHeader>,
+        }
+
+        let mut ranked: Vec<(u8, (u64, u64, u64), String, usize)> = Vec::new();
+        for (idx, bp) in behavior_packs.iter_mut().enumerate() {
+            let (name, ver) = bp
+                .read_file("manifest.json")
+                .and_then(|bytes| {
+                    serde_json::from_reader::<_, BpManifest>(StripComments::new(bytes.as_slice()))
+                        .ok()
+                })
+                .and_then(|m| m.header)
+                .map(|h| {
+                    let v = (
+                        h.version.first().copied().unwrap_or(0),
+                        h.version.get(1).copied().unwrap_or(0),
+                        h.version.get(2).copied().unwrap_or(0),
+                    );
+                    (h.name, v)
+                })
+                .unwrap_or_else(|| (String::new(), (0, 0, 0)));
+
+            let dir_hint = match bp {
+                PackSource::Dir(p) => p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                PackSource::Zip { .. } => name.to_ascii_lowercase(),
+            };
+            if dir_hint.starts_with("experimental_")
+                || dir_hint.starts_with("chemistry")
+                || dir_hint.starts_with("editor")
+                || dir_hint.starts_with("server_")
+            {
+                continue;
+            }
+            let tier = if dir_hint == "vanilla" || dir_hint.starts_with("vanilla_") {
+                0
+            } else {
+                1
+            };
+            ranked.push((tier, ver, dir_hint, idx));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        ranked
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (_, _, label, idx))| (rank as u32 + 1, label, idx))
+            .collect()
+    }
+
+    /// 读取版本包 `definitions/dimensions/*.json` 与行为包 `dimensions/*.json`（新包覆盖旧包）。
+    /// 超出文件数或字节预算时显式记录错误到 `DimensionDataBundle.errors`，不静默丢弃。
+    ///
+    /// Loads version-pack `definitions/dimensions/*.json` layered with ranked
+    /// `behavior_packs/*/dimensions/*.json` (newer packs override base entries).
+    /// Budget violations are recorded explicitly into `DimensionDataBundle.errors`.
+    fn get_dimensions_with_behavior_packs(
+        pack: &mut PackSource,
+        pack_name: &str,
+        behavior_packs: &mut [PackSource],
+    ) -> super::DimensionDataBundle {
+        const MAX_DIMENSION_FILES: usize = 256;
+        const MAX_DIMENSION_FILE_BYTES: usize = 256 * 1024;
+        const MAX_DIMENSION_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+        let mut bundle = super::DimensionDataBundle::default();
+        let mut total_bytes: usize = 0;
+
+        fn collect_dir(
+            source: &mut PackSource,
+            dir: &str,
+            prefix: &str,
+            pack_label: &str,
+            layer_order: u32,
+            total_bytes: &mut usize,
+            bundle: &mut super::DimensionDataBundle,
+        ) {
+            let mut files = source.dir_files_bytes(dir);
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (path, bytes) in files {
+                let lower = path.to_ascii_lowercase();
+                if !lower.ends_with(".json") {
+                    continue;
+                }
+                if bytes.len() > MAX_DIMENSION_FILE_BYTES || !json_entry_is_allowed(bytes.len() as u64)
+                {
+                    bundle.errors.push(format!(
+                        "{pack_label}:{path}: dimension JSON exceeds per-file budget ({}B)",
+                        bytes.len()
+                    ));
+                    continue;
+                }
+                let next_total = total_bytes.saturating_add(bytes.len());
+                if next_total > MAX_DIMENSION_TOTAL_BYTES {
+                    bundle.errors.push(format!(
+                        "{pack_label}:{path}: total dimension JSON bytes exceed budget ({MAX_DIMENSION_TOTAL_BYTES}B)"
+                    ));
+                    continue;
+                }
+                *total_bytes = next_total;
+                let rel = path.strip_prefix(prefix).unwrap_or(&path);
+                let relative_key = rel.strip_suffix(".json").unwrap_or(rel).to_string();
+                let is_new_key = !bundle.entries.contains_key(&relative_key);
+                if is_new_key && bundle.entries.len() >= MAX_DIMENSION_FILES {
+                    bundle.errors.push(format!(
+                        "{pack_label}:{path}: dimension definition count exceeds limit ({MAX_DIMENSION_FILES})"
+                    ));
+                    continue;
+                }
+                bundle.entries.insert(
+                    relative_key.clone(),
+                    super::DimensionSourceEntry {
+                        relative_key,
+                        source_path: path,
+                        pack_name: pack_label.to_string(),
+                        layer_order,
+                        raw_bytes: bytes,
+                    },
+                );
+            }
+        }
+
+        collect_dir(
+            pack,
+            "definitions/dimensions",
+            "definitions/dimensions/",
+            pack_name,
+            0,
+            &mut total_bytes,
+            &mut bundle,
+        );
+
+        let ranked = Self::rank_behavior_packs(behavior_packs);
+        for (layer_order, label, idx) in ranked {
+            let bp = &mut behavior_packs[idx];
+            let bp_label = if label.is_empty() {
+                format!("behavior_pack#{idx}")
+            } else {
+                label
+            };
+            collect_dir(
+                bp,
+                "dimensions",
+                "dimensions/",
+                &bp_label,
+                layer_order,
+                &mut total_bytes,
+                &mut bundle,
+            );
+        }
+
+        bundle
+    }
+
     /// 解析完整版本包：读取清单与各段数据，组装为 [`SCVersionPack`]。
     ///
     /// Parses a complete version pack: reads the manifest and every section,
@@ -1043,6 +1161,11 @@ impl ZippedVersionPack {
         let block_palette = Self::get_block_palette(pack);
         let creative_items = Self::get_creative_items(pack);
         let worldgen = Self::get_worldgen_with_behavior_packs(pack, &mut behavior_packs);
+        let dimensions = Self::get_dimensions_with_behavior_packs(
+            pack,
+            &manifest.name,
+            &mut behavior_packs,
+        );
         // New block bundle: only loaded when the manifest declares `block_data`; any failure after declaration
         // returns Err directly (the whole pack is skipped; no fallback to the legacy format).
         let pack_id = manifest.name.clone();
@@ -1071,6 +1194,7 @@ impl ZippedVersionPack {
             recipe_groups,
             biome_features,
             worldgen,
+            dimensions,
             block_json_bundle,
             block_json_declared,
         })
@@ -1275,6 +1399,64 @@ mod tests {
         let mut source = PackSource::from_bytes(bytes).expect("pack source 打开失败");
         let e = ZippedVersionPack::get_version(&mut source).expect_err("坏文件必须整包失败");
         assert!(e.to_string().contains("air.json"), "实际：{e}");
+    }
+
+    #[test]
+    fn dimension_definitions_layer_base_and_behavior_packs_by_rank() {
+        let dir = make_mini_pack_dir("dims_layered", false);
+        std::fs::create_dir_all(dir.join("definitions/dimensions")).unwrap();
+        std::fs::write(
+            dir.join("definitions/dimensions/overworld.json"),
+            br#"{"format_version":"1.26.40","sc:dimension":{"description":{"identifier":"minecraft:overworld","wire_dimension_id":0},"bounds":{"min_y":-64,"max_y":319,"logical_height":384},"coordinate_scale":1.0,"storage":{"mode":"single_db","leveldb_dimension_id":0,"folder_name":"OverWorld"},"worldgen":{"generator_kind":"noise"},"capabilities":{},"portal":{}}}"#,
+        )
+        .unwrap();
+
+        let vanilla_bp = dir.join("behavior_packs/vanilla");
+        std::fs::create_dir_all(vanilla_bp.join("dimensions")).unwrap();
+        std::fs::write(
+            vanilla_bp.join("manifest.json"),
+            r#"{"format_version":2,"header":{"name":"vanilla","uuid":"00000000-0000-0000-0000-000000000002","version":[1,0,0]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            vanilla_bp.join("dimensions/overworld.json"),
+            br#"{"base":"vanilla"}"#,
+        )
+        .unwrap();
+
+        let custom_bp = dir.join("behavior_packs/custom_realm");
+        std::fs::create_dir_all(custom_bp.join("dimensions")).unwrap();
+        std::fs::write(
+            custom_bp.join("manifest.json"),
+            r#"{"format_version":2,"header":{"name":"custom_realm","uuid":"00000000-0000-0000-0000-000000000003","version":[1,2,0]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            custom_bp.join("dimensions/overworld.json"),
+            br#"{"base":"custom_override"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            custom_bp.join("dimensions/custom_sky.json"),
+            br#"{"base":"custom_sky"}"#,
+        )
+        .unwrap();
+
+        let mut source = PackSource::from_dir(dir.clone());
+        let mut pack = ZippedVersionPack::get_version(&mut source).expect("目录包应可加载");
+        assert!(pack.has_dimensions());
+        let bundle = pack.take_dimensions();
+        assert!(bundle.errors.is_empty(), "errors: {:?}", bundle.errors);
+        assert_eq!(bundle.entries.len(), 2);
+        let overworld = bundle.entries.get("overworld").expect("overworld entry");
+        assert_eq!(overworld.pack_name, "custom_realm");
+        assert!(std::str::from_utf8(&overworld.raw_bytes)
+            .unwrap()
+            .contains("custom_override"));
+        let sky = bundle.entries.get("custom_sky").expect("custom_sky entry");
+        assert_eq!(sky.pack_name, "custom_realm");
+        assert!(!pack.has_dimensions());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
 }

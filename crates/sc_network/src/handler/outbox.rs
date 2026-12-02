@@ -35,11 +35,15 @@ use crate::protocol::server::inventory::{
     ContainerOpen, ContainerSetData, InventoryContent, InventorySlot, MobEquipment,
 };
 use crate::protocol::server::entity::AddEntity;
+use crate::protocol::server::game::SetPlayerGameType;
 use crate::protocol::server::item_entity::{AddItemEntity, TakeItemEntity};
-use crate::protocol::server::misc::{EntityMetadataEntry, Respawn, SetEntityData};
+use crate::protocol::server::misc::{
+    EntityMetadataEntry, Respawn, SetDifficulty, SetEntityData, SetSpawnPosition, SetTime,
+};
 use crate::protocol::server::movement::{
     MoveEntityAbsolute, MovePlayer, MovePlayerMode, RemoveEntity, SetEntityMotion,
 };
+use crate::protocol::server::world::ChangeDimension;
 use sc_world::chunk::ChunkPosition;
 use sc_world::chunk_view::ChunkView;
 use sc_world::storage::ChunkKey;
@@ -76,6 +80,11 @@ enum OutPacket {
     MobEquipment(MobEquipment),
     ContainerSetData(ContainerSetData),
     SetEntityData(SetEntityData),
+    ChangeDimension(ChangeDimension),
+    SetPlayerGameType(SetPlayerGameType),
+    SetSpawnPosition(SetSpawnPosition),
+    SetTime(SetTime),
+    SetDifficulty(SetDifficulty),
 }
 
 #[derive(Clone)]
@@ -553,9 +562,9 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 // Named sounds (eating, burping) ride 0x56, where the client resolves
                 // the `sounds.json` name; 0x7b is the level-sound-event channel whose
                 // names must hit the event table to make any noise.
-                if sound_is_named(cue) {
+                if sound_is_named(&cue) {
                     let packet = PlaySound {
-                        name: sound_name(cue).to_owned(),
+                        name: sound_name(&cue).to_owned(),
                         x,
                         y,
                         z,
@@ -568,7 +577,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     continue;
                 }
                 let packet = LevelSoundEvent {
-                    sound: sound_name(cue).to_owned(),
+                    sound: sound_name(&cue).to_owned(),
                     x,
                     y,
                     z,
@@ -1392,6 +1401,81 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     }
                 }
             }
+            NetworkIntent::BeginDimensionTransition(sc_game::net::BeginDimensionTransition {
+                entity_id,
+                operation_id,
+                to_wire_dimension,
+                target_x,
+                target_y,
+                target_z,
+                needs_transit_bounce,
+                respawn,
+                ..
+            }) => {
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    if let Some(connection) = world.get_component::<PlayerConnection>(&player) {
+                        let pkt = connection.begin_dimension_transition(
+                            operation_id,
+                            to_wire_dimension,
+                            (target_x, target_y, target_z),
+                            needs_transit_bounce,
+                            respawn,
+                        );
+                        sends.push((player, OutPacket::ChangeDimension(pkt)));
+                    }
+                }
+            }
+            NetworkIntent::AbortDimensionTransition(sc_game::net::AbortDimensionTransition {
+                entity_id,
+                operation_id,
+            }) => {
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    if let Some(connection) = world.get_component::<PlayerConnection>(&player) {
+                        connection.abort_dimension_transition(operation_id);
+                    }
+                }
+            }
+            NetworkIntent::SyncGamemode(sc_game::net::SyncGamemode {
+                entity_id,
+                gamemode,
+            }) => {
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    sends.push((
+                        player,
+                        OutPacket::SetPlayerGameType(SetPlayerGameType { gamemode }),
+                    ));
+                }
+            }
+            NetworkIntent::SyncSpawnAndTime(sc_game::net::SyncSpawnAndTime {
+                entity_id,
+                wire_dimension,
+                spawn_x,
+                spawn_y,
+                spawn_z,
+                time,
+                difficulty,
+            }) => {
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    sends.push((
+                        player,
+                        OutPacket::SetSpawnPosition(SetSpawnPosition {
+                            spawn_type: SetSpawnPosition::TYPE_WORLD_SPAWN,
+                            x: spawn_x,
+                            y: spawn_y,
+                            z: spawn_z,
+                            dimension: wire_dimension,
+                            spawn_block_position: None,
+                        }),
+                    ));
+                    sends.push((player, OutPacket::SetTime(SetTime { time })));
+                    sends.push((
+                        player,
+                        OutPacket::SetDifficulty(SetDifficulty {
+                            difficulty: difficulty.max(0) as u32,
+                        }),
+                    ));
+                }
+            }
         }
     }
 
@@ -1456,6 +1540,11 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             OutPacket::MobEquipment(p) => connection.send_packet(p, true).await,
             OutPacket::ContainerSetData(p) => connection.send_packet(p, true).await,
             OutPacket::SetEntityData(p) => connection.send_packet(p, true).await,
+            OutPacket::ChangeDimension(p) => connection.send_packet(p, true).await,
+            OutPacket::SetPlayerGameType(p) => connection.send_packet(p, true).await,
+            OutPacket::SetSpawnPosition(p) => connection.send_packet(p, true).await,
+            OutPacket::SetTime(p) => connection.send_packet(p, true).await,
+            OutPacket::SetDifficulty(p) => connection.send_packet(p, true).await,
         };
         if let Err(error) = result {
             failed_targets += 1;
@@ -1646,6 +1735,16 @@ fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
         })
         | NetworkIntent::CompleteItemUse(sc_game::net::CompleteItemUse { entity_id, .. })
         | NetworkIntent::SyncAirSupply(sc_game::net::SyncAirSupply { entity_id, .. })
+        | NetworkIntent::BeginDimensionTransition(sc_game::net::BeginDimensionTransition {
+            entity_id,
+            ..
+        })
+        | NetworkIntent::AbortDimensionTransition(sc_game::net::AbortDimensionTransition {
+            entity_id,
+            ..
+        })
+        | NetworkIntent::SyncGamemode(sc_game::net::SyncGamemode { entity_id, .. })
+        | NetworkIntent::SyncSpawnAndTime(sc_game::net::SyncSpawnAndTime { entity_id, .. })
         | NetworkIntent::ClosePlayerInventory(sc_game::net::ClosePlayerInventory {
             entity_id,
             ..
@@ -1854,8 +1953,17 @@ fn item_actor_metadata() -> Vec<EntityMetadataEntry> {
 ///
 /// Whether a cue belongs to the named-sound channel (0x56) rather than the
 /// level-sound-event channel (0x7b).
-fn sound_is_named(cue: SoundCue) -> bool {
-    matches!(cue, SoundCue::Burp)
+fn sound_is_named(cue: &SoundCue) -> bool {
+    matches!(
+        cue,
+        SoundCue::Burp
+            | SoundCue::FlintAndSteelUse
+            | SoundCue::EndPortalEyePlace
+            | SoundCue::EndPortalSpawn
+            | SoundCue::PortalTrigger
+            | SoundCue::PortalTravel
+            | SoundCue::Custom(_)
+    )
 }
 
 /// 写玩家"状态类" actor flags。key 0 是整张 64 位掩码：任何一次 `SetEntityData`
@@ -1891,7 +1999,7 @@ fn write_player_state_flags(
     metadata.set_float(EntityKeys::BOUNDING_BOX_HEIGHT, if is_swimming { 0.6 } else { 1.8 });
 }
 
-fn sound_name(cue: SoundCue) -> &'static str {
+fn sound_name(cue: &SoundCue) -> &str {
     match cue {
         SoundCue::BlockBreak => "break",
         SoundCue::BlockPlace => "place",
@@ -1905,6 +2013,12 @@ fn sound_name(cue: SoundCue) -> &'static str {
         SoundCue::BucketEmptyWater => "bucket.empty.water",
         SoundCue::BucketFillLava => "bucket.fill.lava",
         SoundCue::BucketEmptyLava => "bucket.empty.lava",
+        SoundCue::FlintAndSteelUse => "fire.ignite",
+        SoundCue::EndPortalEyePlace => "block.end_portal_frame.fill",
+        SoundCue::EndPortalSpawn => "block.end_portal.spawn",
+        SoundCue::PortalTrigger => "portal.trigger",
+        SoundCue::PortalTravel => "portal.travel",
+        SoundCue::Custom(name) => name.as_ref(),
     }
 }
 

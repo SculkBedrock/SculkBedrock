@@ -101,6 +101,24 @@ fn drop_connection(
         if let Some(connection) = world.get_component::<PlayerConnection>(&event.entity) {
             let data = connection.get_data();
             if !data.uuid.is_nil() {
+                if let Some(world_id) = world.get_component::<MinecraftWorldId>(&event.entity) {
+                    let domain = world
+                        .get_resource::<sc_world::manager::MinecraftWorldManager>()
+                        .map(|m| m.profile_domain_of(&world_id))
+                        .unwrap_or_else(sc_world::dimension::ProfileDomainId::default_domain);
+                    if let Some(snapshot) =
+                        sc_game::profile::PlayerProfileSnapshot::capture(&world, &event.entity)
+                    {
+                        if let Some(store) = world.get_resource::<sc_game::PlayerProfileStore>() {
+                            if let Err(err) = store.try_enqueue_save(data.uuid, &domain, snapshot) {
+                                log::warn!(
+                                    "[connection] profile save on disconnect dropped/deferred for {}: {err}",
+                                    data.uuid
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Some(mut server) = Server::global_mut() {
                     server.remove_client(data.uuid);
                 }

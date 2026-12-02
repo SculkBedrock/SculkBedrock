@@ -83,30 +83,33 @@ pub fn fuel_ticks(components: &sc_packloader::item::ItemComponentTable, stack: &
         .unwrap_or(0)
 }
 
-/// 基于物品组件决定燃料消耗与桶归还策略：
-/// 当物品**同时**具备 `minecraft:fuel` 与 `sc:bucket` 组件时：
-/// - `bucket.infinite == true`：不消耗燃料物品、不归还空桶 `(false, None)`；
-/// - `bucket.infinite == false` 且 `bucket.empty_bucket == Some(name)`：消耗 1 个并返还指定容器物品 `(true, Some(empty))`；
+/// 基于物品组件决定燃料消耗与容器归还策略：
+/// 当物品**同时**具备 `minecraft:fuel` 与 `sc:use_place_block` 组件时：
+/// - `cost == UsePlaceCost::None`：无限燃料，不消耗燃料物品、不归还容器 `(false, None)`；
+/// - `cost == UsePlaceCost::Replace` 且 `replace_with == Some(name)`：消耗 1 个并返还指定容器物品 `(true, Some(empty))`；
 /// - 其余情形：正常消耗、无返还 `(true, None)`。
 pub fn fuel_policy(
     items: &ItemRegistry,
     components: &ItemComponentTable,
     fuel: &ItemStack,
 ) -> (bool, Option<ItemStack>) {
-    use sc_packloader::item::component::{Bucket, Fuel};
+    use sc_packloader::item::component::{Fuel, UsePlaceBlock, UsePlaceCost};
     if fuel.is_empty() {
         return (true, None);
     }
     let Some(_fuel_comp) = components.get::<Fuel>(fuel.runtime_id) else {
         return (true, None);
     };
-    let Some(bucket) = components.get::<Bucket>(fuel.runtime_id) else {
+    let Some(place) = components.get::<UsePlaceBlock>(fuel.runtime_id) else {
         return (true, None);
     };
-    if bucket.infinite {
+    if place.effective_cost() == UsePlaceCost::None {
         return (false, None);
     }
-    let Some(empty_name) = bucket.empty_bucket.as_deref() else {
+    if place.effective_cost() != UsePlaceCost::Replace {
+        return (true, None);
+    }
+    let Some(empty_name) = place.replace_with.as_deref() else {
         return (true, None);
     };
     let Some(bucket_id) = items.runtime_id_by_name(empty_name) else {
@@ -1601,10 +1604,10 @@ mod tests {
             8,
             serde_json::from_value::<ItemComponents>(json!({
                 "minecraft:fuel": { "duration": 1000.0 },
-                "sc:bucket": {
-                    "fluid": "minecraft:lava",
-                    "infinite": false,
-                    "empty_bucket": "custom:empty_flask"
+                "sc:use_place_block": {
+                    "block": "minecraft:lava",
+                    "sound": "bucket.empty.lava",
+                    "replace_with": "custom:empty_flask"
                 }
             }))
             .unwrap(),
@@ -1613,10 +1616,11 @@ mod tests {
             10,
             serde_json::from_value::<ItemComponents>(json!({
                 "minecraft:fuel": { "duration": 1000.0 },
-                "sc:bucket": {
-                    "fluid": "minecraft:lava",
-                    "infinite": true,
-                    "empty_bucket": "custom:empty_flask"
+                "sc:use_place_block": {
+                    "block": "minecraft:lava",
+                    "sound": "bucket.empty.lava",
+                    "cost": "none",
+                    "replace_with": "custom:empty_flask"
                 }
             }))
             .unwrap(),
@@ -1625,15 +1629,15 @@ mod tests {
             11,
             serde_json::from_value::<ItemComponents>(json!({
                 "minecraft:fuel": { "duration": 100.0 },
-                "sc:bucket": {
-                    "fluid": "minecraft:lava",
-                    "infinite": false
+                "sc:use_place_block": {
+                    "block": "minecraft:lava",
+                    "cost": "consume"
                 }
             }))
             .unwrap(),
         );
 
-        // 1. Finite bucket with empty_bucket -> consumes 1 & leaves empty_flask.
+        // 1. Replaceable container with replace_with -> consumes 1 & leaves empty_flask.
         let state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
         state.set_slot(SlotRole::Input, ItemStack::new(4, 1));
         state.set_slot(SlotRole::Fuel, ItemStack::new(8, 1));
@@ -1647,7 +1651,7 @@ mod tests {
         assert_eq!(
             state.slot(SlotRole::Fuel),
             Some(ItemStack::new(9, 1)),
-            "sc:bucket + minecraft:fuel must return declared empty_bucket when burned"
+            "sc:use_place_block + minecraft:fuel must return declared replace_with when burned"
         );
 
         // 2. Infinite bucket fuel -> burns without consuming fuel stack or returning empty bucket.

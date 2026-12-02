@@ -136,4 +136,58 @@ pub struct SyncAirSupply {
     pub is_breathing: bool,
 }
 
+/// 通知网络层发起客户端维度切换（发送 `ChangeDimension` 并挂起区块流直到 ACK）。
+///
+/// Instructs the network domain to issue Bedrock `ChangeDimension` (including
+/// same-visual-dimension transit bounce when `needs_transit_bounce` is true) and
+/// suspend chunk streaming until client acknowledgement.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct BeginDimensionTransition {
+    pub entity_id: u64,
+    pub operation_id: u64,
+    pub from_wire_dimension: i32,
+    pub to_wire_dimension: i32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub target_z: f32,
+    pub needs_transit_bounce: bool,
+    pub respawn: bool,
+}
+
+/// 通知网络层中止未完成的维度切换屏障。
+///
+/// Clears an in-flight network dimension transition barrier on abort or timeout.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct AbortDimensionTransition {
+    pub entity_id: u64,
+    pub operation_id: u64,
+}
+
+/// 跨世界组 Profile 切换或游戏模式变更时同步客户端游戏模式。
+///
+/// Synchronizes player gamemode on cross-domain profile swap.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct SyncGamemode {
+    pub entity_id: u64,
+    pub gamemode: i32,
+}
+
+/// 跨维度提交后同步出生点、时间与难度（不耦合协议字节细节）。
+///
+/// Synchronizes world spawn position, time, and difficulty after transfer commit.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct SyncSpawnAndTime {
+    pub entity_id: u64,
+    pub wire_dimension: i32,
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub spawn_z: i32,
+    pub time: i32,
+    pub difficulty: i32,
+}
+
 

@@ -987,9 +987,65 @@ fn number_f32_value(value: &NbtValue) -> Option<f32> {
     }
 }
 
+/// ChangeDimensionPacket (0x3d): 服务端通知客户端切换世界维度并弹出过渡界面。
+#[derive(Clone, Debug, PartialEq, MinecraftPacket)]
+pub struct ChangeDimension {
+    /// 目标网络层维度 id（0 = Overworld, 1 = Nether, 2 = End）。
+    pub dimension: i32,
+    /// 目标脚底坐标 `(x, y, z)`。
+    pub position: (f32, f32, f32),
+    /// 是否因死亡重生触发维度切换。
+    pub respawn: bool,
+    /// 可选加载界面 ID（protocol >= 748 / 2168 携带存在标志与可选 u32）。
+    pub loading_screen_id: Option<u32>,
+}
+
+impl Writer for ChangeDimension {
+    fn write(&self, buf: &mut ByteWriter) -> Result<(), Error> {
+        buf.write_var_i32(self.dimension)?;
+        buf.write_f32_le(self.position.0)?;
+        buf.write_f32_le(self.position.1)?;
+        buf.write_f32_le(self.position.2)?;
+        buf.write_bool(self.respawn)?;
+        if crate::protocol::version::current_protocol_version() >= 748 {
+            buf.write_bool(self.loading_screen_id.is_some())?;
+            if let Some(id) = self.loading_screen_id {
+                buf.write_u32_le(id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Reader<ChangeDimension> for ChangeDimension {
+    fn read(buf: &mut ByteReader) -> Result<ChangeDimension, Error> {
+        let dimension = buf.read_var_i32()?;
+        let x = buf.read_f32_le()?;
+        let y = buf.read_f32_le()?;
+        let z = buf.read_f32_le()?;
+        let respawn = buf.read_bool()?;
+        let loading_screen_id = if crate::protocol::version::current_protocol_version() >= 748 {
+            let has_id = buf.read_bool()?;
+            if has_id {
+                Some(buf.read_u32_le()?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            dimension,
+            position: (x, y, z),
+            respawn,
+            loading_screen_id,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::BiomeDefinitionList;
+    use super::{BiomeDefinitionList, ChangeDimension};
     use sc_binary::interfaces::Writer;
     use sc_binary::ByteWriter;
 
@@ -1001,5 +1057,65 @@ mod tests {
             .unwrap();
 
         assert_eq!(writer.as_slice(), &[0, 0]);
+    }
+
+    #[test]
+    fn change_dimension_v2168_round_trip_and_truncation() {
+        use crate::protocol::version::{with_protocol_version, PROTOCOL_VERSION_1_26_40};
+        use sc_binary::interfaces::{Reader, Writer};
+        use sc_binary::{ByteReader, ByteWriter};
+
+        let pkt_none = ChangeDimension {
+            dimension: 1,
+            position: (12.5, 64.0, -3.5),
+            respawn: false,
+            loading_screen_id: None,
+        };
+        let encoded_none: Vec<u8> = with_protocol_version(PROTOCOL_VERSION_1_26_40, || {
+            let mut w = ByteWriter::new();
+            pkt_none.write(&mut w).unwrap();
+            w.into()
+        });
+        assert_eq!(encoded_none.len(), 1 + 4 * 3 + 1 + 1);
+        assert_eq!(encoded_none[0], 0x02); // zigzag var_i32(1)
+        assert_eq!(encoded_none[13], 0x00); // respawn = false
+        assert_eq!(encoded_none[14], 0x00); // loading_screen_id = None
+
+        let decoded_none = with_protocol_version(PROTOCOL_VERSION_1_26_40, || {
+            let mut r = ByteReader::from(&encoded_none[..]);
+            ChangeDimension::read(&mut r).unwrap()
+        });
+        assert_eq!(decoded_none, pkt_none);
+
+        let pkt_some = ChangeDimension {
+            dimension: 2,
+            position: (100.0, 50.0, 0.0),
+            respawn: true,
+            loading_screen_id: Some(0x1234_5678),
+        };
+        let encoded_some: Vec<u8> = with_protocol_version(PROTOCOL_VERSION_1_26_40, || {
+            let mut w = ByteWriter::new();
+            pkt_some.write(&mut w).unwrap();
+            w.into()
+        });
+        assert_eq!(encoded_some.len(), 1 + 4 * 3 + 1 + 1 + 4);
+        assert_eq!(encoded_some[0], 0x04); // zigzag var_i32(2)
+        assert_eq!(encoded_some[13], 0x01); // respawn = true
+        assert_eq!(encoded_some[14], 0x01); // has_id = true
+        assert_eq!(&encoded_some[15..19], &0x1234_5678u32.to_le_bytes());
+
+        let decoded_some = with_protocol_version(PROTOCOL_VERSION_1_26_40, || {
+            let mut r = ByteReader::from(&encoded_some[..]);
+            ChangeDimension::read(&mut r).unwrap()
+        });
+        assert_eq!(decoded_some, pkt_some);
+
+        for prefix_len in 0..encoded_some.len() {
+            let err = with_protocol_version(PROTOCOL_VERSION_1_26_40, || {
+                let mut r = ByteReader::from(&encoded_some[..prefix_len]);
+                ChangeDimension::read(&mut r)
+            });
+            assert!(err.is_err(), "prefix len {prefix_len} must fail decoding");
+        }
     }
 }

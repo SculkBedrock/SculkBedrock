@@ -41,7 +41,7 @@ pub fn chest_facing_at(
     let minecraft_world = manager.get_world(world_id)?;
     let target = BlockPosition::new(pos.0, pos.1, pos.2);
     let key = ChunkKey::new(
-        minecraft_world.world_data.get_dimension(),
+        minecraft_world.storage_dimension_id(),
         target.chunk_position(),
     );
     let column = minecraft_world.chunk_provider.cached_chunk(key)?;

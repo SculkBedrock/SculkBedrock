@@ -151,6 +151,7 @@ pub enum MinecraftPackets {
     Respawn(Respawn) = 0x2d,
     SetCommandsEnabled(SetCommandsEnabled) = 0x3b,
     SetDifficulty(SetDifficulty) = 0x3c,
+    ChangeDimension(ChangeDimension) = 0x3d,
     PlayerList(PlayerList) = 0x3f,
     AvailableEntityIdentifiers(AvailableEntityIdentifiers) = 0x77,
     GameRulesChanged(GameRulesChanged) = 0x48,

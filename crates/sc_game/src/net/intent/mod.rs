@@ -60,7 +60,8 @@ pub use item::{
 };
 pub use player::{
     MoveEntityAbsolute, MovePlayer, PlayerMoveMode, RemoveEntity, RespawnPlayer, SetEntityMotion,
-    SyncAirSupply, SyncPlayerSwimming,
+    SyncAirSupply, SyncGamemode, SyncPlayerSwimming, SyncSpawnAndTime, BeginDimensionTransition,
+    AbortDimensionTransition,
 };
 
 
@@ -222,6 +223,10 @@ pub enum NetworkIntent {
     ///
     /// Sync player air supply and breathing state to the player and same-world viewers.
     SyncAirSupply(SyncAirSupply),
+    BeginDimensionTransition(BeginDimensionTransition),
+    AbortDimensionTransition(AbortDimensionTransition),
+    SyncGamemode(SyncGamemode),
+    SyncSpawnAndTime(SyncSpawnAndTime),
 }
 
 // The enum itself is a payload (identity conversion), so generic publishers

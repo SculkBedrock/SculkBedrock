@@ -36,6 +36,48 @@ fn directory_has_database_state(db_path: &std::path::Path) -> bool {
 pub struct DirectoryWorld;
 
 impl DirectoryWorld {
+    /// 打开或创建指定的 LevelDB 世界存储目录（支持 SplitDb 自定义竖直边界覆盖）。
+    pub fn open_storage(
+        db_path: PathBuf,
+        display_name: &str,
+        bounds_override: Option<(i32, i32)>,
+    ) -> Result<Arc<dyn WorldStorage>, WorldDataReaderError> {
+        if !db_path.exists() {
+            let _ = fs::create_dir_all(&db_path);
+        }
+        if db_path.is_dir() {
+            let create = !directory_has_database_state(&db_path);
+            let opened = if create {
+                info!("{}", t_log!("console.world.db_create", name = display_name));
+                LevelDbWorldStorage::open_or_create_with_bounds(db_path, bounds_override)
+            } else {
+                LevelDbWorldStorage::open_with_bounds(db_path, bounds_override)
+            };
+            match opened {
+                Ok(storage) => {
+                    info!("{}", t_log!("console.world.db_opened", name = display_name));
+                    Ok(Arc::new(storage))
+                }
+                Err(error) => {
+                    warn!(
+                        "{}",
+                        t_log!(
+                            "console.world.db_open_fail",
+                            name = display_name,
+                            error = error
+                        )
+                    );
+                    Err(WorldDataReaderError::io(std::io::Error::other(format!(
+                        "cannot open world {display_name} database: {error}"
+                    ))))
+                }
+            }
+        } else {
+            info!("{}", t_log!("console.world.db_no_dir", name = display_name));
+            Ok(Arc::new(NoSaveWorldStorage))
+        }
+    }
+
     /// 在不触碰 `level.dat` 或 LevelDB 的情况下取世界目录显示名
     /// （`levelname.txt`，回退规则与 [`DirectoryWorld::get_world`] 完全一致）。
     ///
@@ -63,57 +105,18 @@ impl DirectoryWorld {
         level_dat_path.push("level.dat");
         let world_data = WorldDataReader::new(level_dat_path)?;
 
-        // Storage selection:
-        // - no `db` directory at all -> intentionally unsaved world;
-        // - `db` present but without LevelDB state -> a freshly prepared world
-        //   directory; create the database so the world is actually persisted;
-        // - `db` with existing state -> open strictly, never create, so a wrong
-        //   world path cannot silently produce an empty save.
         let mut db_path = path.clone();
         db_path.push("db");
-        if !db_path.exists() {
-            let _ = fs::create_dir_all(&db_path);
-        }
-        let storage: Arc<dyn WorldStorage> = if db_path.is_dir() {
-            let create = !directory_has_database_state(&db_path);
-            let opened = if create {
-                info!("{}", t_log!("console.world.db_create", name = world_name));
-                LevelDbWorldStorage::open_or_create(db_path)
-            } else {
-                LevelDbWorldStorage::open(db_path)
-            };
-            match opened {
-                Ok(storage) => {
-                    info!("{}", t_log!("console.world.db_opened", name = world_name));
-                    Arc::new(storage)
-                }
-                Err(error) => {
-                    warn!(
-                        "{}",
-                        t_log!(
-                            "console.world.db_open_fail",
-                            name = world_name,
-                            error = error
-                        )
-                    );
-                    return Err(WorldDataReaderError::io(std::io::Error::other(
-                        format!("cannot open world {world_name} database: {error}"),
-                    )));
-                }
-            }
-        } else {
-            info!("{}", t_log!("console.world.db_no_dir", name = world_name));
-            Arc::new(NoSaveWorldStorage)
-        };
+        let storage = Self::open_storage(db_path, &world_name, None)?;
         let chunk_provider = WorldChunkProvider::new(storage);
 
-        Ok(MinecraftWorld {
-            world_id: MinecraftWorldId::random(),
+        Ok(MinecraftWorld::new(
+            MinecraftWorldId::random(),
             world_name,
-            world_path: path,
+            path,
             world_data,
             chunk_provider,
-        })
+        ))
     }
 }
 

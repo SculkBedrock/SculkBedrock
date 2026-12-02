@@ -63,14 +63,17 @@ pub(crate) fn request_chunk_radius(
             let Some(world_id) = world.get_component::<MinecraftWorldId>(&entity) else {
                 return;
             };
-            let dimension = {
+            let (dimension, wire_dimension) = {
                 let Some(manager) = world.get_resource::<MinecraftWorldManager>() else {
                     return;
                 };
                 let Some(minecraft_world) = manager.get_world(world_id.as_ref()) else {
                     return;
                 };
-                minecraft_world.world_data.get_dimension()
+                (
+                    minecraft_world.storage_dimension_id(),
+                    minecraft_world.wire_dimension_id(),
+                )
             };
             let pos = client.data.read().position;
             let center = ChunkPosition::from_world(pos.x.floor() as i32, pos.z.floor() as i32);
@@ -84,7 +87,9 @@ pub(crate) fn request_chunk_radius(
                 Some(view) => {
                     let context_changed = {
                         let data = view.read();
-                        data.world_id != *world_id.as_ref() || data.dimension != dimension
+                        data.world_id != *world_id.as_ref()
+                            || data.dimension != dimension
+                            || data.wire_dimension != wire_dimension
                     };
                     if context_changed {
                         // §11.4: a world/dimension switch is an ordered barrier on
@@ -94,9 +99,10 @@ pub(crate) fn request_chunk_radius(
                         if let Some(connection) = world.get_component::<PlayerConnection>(&entity) {
                             connection.begin_context_barrier();
                         }
-                        view.reset_subscription(
+                        view.reset_subscription_with_wire(
                             world_id.as_ref().clone(),
                             dimension,
+                            wire_dimension,
                             requested,
                             center,
                         );
@@ -109,7 +115,13 @@ pub(crate) fn request_chunk_radius(
                 None => {
                     world.add_component(
                         &entity,
-                        ChunkView::new(world_id.as_ref().clone(), dimension, requested, center),
+                        ChunkView::new_with_wire(
+                            world_id.as_ref().clone(),
+                            dimension,
+                            wire_dimension,
+                            requested,
+                            center,
+                        ),
                     );
                 }
             }

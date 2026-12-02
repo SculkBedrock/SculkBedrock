@@ -32,6 +32,7 @@ pub mod chunk;
 pub mod chunk_executor;
 pub mod chunk_view;
 pub mod data_reader;
+pub mod dimension;
 pub mod leveldb;
 pub mod manager;
 pub mod storage;
@@ -371,26 +372,89 @@ fn load_world(world: World, server_properties: Res<ServerProperties>) {
         worlds = waited;
     }
     let mut world_manager = MinecraftWorldManager::new();
-
+    let primary_group_id = dimension::WorldGroupId::from_group_name(&overworld_name);
     let mut has_overworld = false;
 
-    for mut world in worlds.clone() {
-        let world_name = world.world_name.clone();
-        trace!("World Name(FILE) >> {}", &world.world_name);
+    for mut mc_world in worlds.clone() {
+        let world_name = mc_world.world_name.clone();
+        trace!("World Name(FILE) >> {}", &mc_world.world_name);
         trace!("World Name(NBT) >> {}", &world_name);
-        let ty = if world_name == overworld_name {
-            has_overworld = true;
-            WorldType::Overworld
-        } else if world_name == the_nether_name {
-            WorldType::TheNether
-        } else if world_name == the_end_name {
-            WorldType::TheEnd
-        } else {
-            WorldType::Custom(Box::new(WorldType::Overworld))
-        };
-        world.world_data.world_type = Some(ty.clone());
+        let (group_id, group_name, is_primary, ty, dim_type, default_domain) =
+            if world_name == overworld_name {
+                has_overworld = true;
+                (
+                    primary_group_id,
+                    overworld_name.clone(),
+                    true,
+                    WorldType::Overworld,
+                    dimension::DimensionType::vanilla_overworld(),
+                    dimension::ProfileDomainId::default_domain(),
+                )
+            } else if world_name == the_nether_name {
+                (
+                    primary_group_id,
+                    overworld_name.clone(),
+                    false,
+                    WorldType::TheNether,
+                    dimension::DimensionType::vanilla_the_nether(),
+                    dimension::ProfileDomainId::default_domain(),
+                )
+            } else if world_name == the_end_name {
+                (
+                    primary_group_id,
+                    overworld_name.clone(),
+                    false,
+                    WorldType::TheEnd,
+                    dimension::DimensionType::vanilla_the_end(),
+                    dimension::ProfileDomainId::default_domain(),
+                )
+            } else {
+                (
+                    dimension::WorldGroupId::from_group_name(&world_name),
+                    world_name.clone(),
+                    false,
+                    WorldType::Overworld,
+                    dimension::DimensionType::vanilla_overworld(),
+                    dimension::ProfileDomainId::new(format!("group:{world_name}")),
+                )
+            };
+
+        if ty == WorldType::Overworld {
+            let policy = match manager::WorldGroupPolicy::load_from_group_dir(
+                &mc_world.world_path,
+                default_domain,
+            ) {
+                Ok(policy) => policy,
+                Err(detail) => {
+                    error!("world_group.json validation failed: {detail}");
+                    world.send_event(SCExit::new(
+                        SCExitReason::Error(Box::new(Error::other(detail))),
+                        SCExitType::Shutdown,
+                    ));
+                    return;
+                }
+            };
+            world_manager.ensure_group(
+                group_id,
+                group_name,
+                mc_world.world_path.clone(),
+                policy,
+                is_primary,
+            );
+        } else if world_manager.get_group(&group_id).is_none() {
+            world_manager.ensure_group(
+                group_id,
+                group_name,
+                mc_world.world_path.clone(),
+                manager::WorldGroupPolicy::default(),
+                is_primary,
+            );
+        }
+
+        mc_world.world_data.world_type = Some(ty.clone());
+        let mc_world = mc_world.with_dimension_binding(group_id, dim_type);
         trace!("World Type: {:?}", &ty);
-        world_manager.push_world(ty, world);
+        world_manager.push_world_in_group(group_id, ty, mc_world);
     }
 
     // Shut the server down when no overworld is found.

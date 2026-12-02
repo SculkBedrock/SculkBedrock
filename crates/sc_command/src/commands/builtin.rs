@@ -134,6 +134,26 @@ pub fn register_builtin_commands(registry: &mut CommandRegistry) {
             ],
         }),
     );
+    let _ = registry.register(
+        CommandDefinition::new(
+            "dimension",
+            "Teleports to a dimension in the current or specified world group",
+            CommandSource::BuiltIn,
+        )
+        .with_permission(CommandPermissionLevel::Any)
+        .with_overload(crate::registry::CommandOverload {
+            parameters: vec![
+                crate::registry::CommandParameter::required(
+                    "identifier",
+                    crate::registry::CommandParamType::String,
+                ),
+                crate::registry::CommandParameter::optional(
+                    "worldGroup",
+                    crate::registry::CommandParamType::String,
+                ),
+            ],
+        }),
+    );
 }
 
 pub fn help_command(world: World, mut reader: EventReader<CommandInvocation>) {

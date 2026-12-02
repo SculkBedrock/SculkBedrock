@@ -40,9 +40,12 @@
 use sc_block::position::BlockPosition;
 use sc_ecs::app::plugin::Plugin;
 use sc_ecs::app::App;
+use sc_ecs::async_manager::SCECSAsync;
 use sc_ecs::params::event::EventReader;
 use sc_ecs::world::World;
 use sc_utils::schedule::SCEventUpdate;
+
+use crate::player_connection::{DimensionAckStep, PlayerConnection};
 
 use crate::protocol::client::container::ContainerClose;
 use crate::protocol::client::interact::{Interact, InteractAction};
@@ -64,6 +67,7 @@ impl Plugin for SCInteractionHandlerPlugin {
                 handle_interact,
                 handle_container_close,
                 handle_player_action_respawn,
+                handle_player_action_dimension_change_ack,
                 handle_player_action_swimming,
                 handle_respawn_packet,
             ),
@@ -240,6 +244,58 @@ fn handle_player_action_respawn(
         world.send_event(sc_game::respawn::RespawnRequest {
             entity: event.entity,
         });
+    }
+}
+
+/// 客户端确认维度切换屏幕（`PlayerAction(DIMENSION_CHANGE_ACK)`）：
+/// 若处于同维双跳板阶段，先下发最终维度 `ChangeDimension`；否则向游戏域发送 `DimensionChangeAckEvent` 提交 Stage 4 切换。
+fn handle_player_action_dimension_change_ack(
+    world: World,
+    mut reader: EventReader<MinecraftPacketReceiver<crate::protocol::client::action::PlayerAction>>,
+) {
+    use crate::protocol::client::action::PlayerActionType;
+    for event in reader.read() {
+        if event.packet.action != PlayerActionType::DIMENSION_CHANGE_ACK {
+            continue;
+        }
+        let Some(connection) = world.get_component::<PlayerConnection>(&event.entity) else {
+            continue;
+        };
+        match connection.on_dimension_change_ack() {
+            DimensionAckStep::Inactive => {
+                log::debug!(
+                    "[interaction] Ignoring unsolicited DIMENSION_CHANGE_ACK from {:?}",
+                    event.entity
+                );
+            }
+            DimensionAckStep::SendFinal(packet) => {
+                let world_clone = world.clone();
+                let entity = event.entity;
+                SCECSAsync::runtime().spawn(async move {
+                    if let Some(conn) = world_clone.get_component::<PlayerConnection>(&entity) {
+                        if let Err(err) = conn.send_packet(packet, true).await {
+                            log::warn!(
+                                "[interaction] Failed to send bounce final ChangeDimension to {entity:?}: {err}"
+                            );
+                        }
+                    }
+                });
+            }
+            DimensionAckStep::Complete {
+                operation_id,
+                confirmed_wire_dimension,
+            } => {
+                log::debug!(
+                    "[interaction] DIMENSION_CHANGE_ACK completed op={operation_id} wire_dim={confirmed_wire_dimension} for {:?}",
+                    event.entity
+                );
+                world.send_event(sc_game::DimensionChangeAckEvent {
+                    entity: event.entity,
+                    operation_id,
+                    confirmed_wire_dimension: Some(confirmed_wire_dimension),
+                });
+            }
+        }
     }
 }
 

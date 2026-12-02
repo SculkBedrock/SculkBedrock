@@ -203,6 +203,7 @@ fn pre_encode_chunk_write(
     block_entities_dirty: bool,
     biomes_dirty: bool,
     heightmap_dirty: bool,
+    bounds_override: Option<(i32, i32)>,
 ) -> Result<PreEncodedChunkWrite, WorldStorageError> {
     let mut subchunks = Vec::with_capacity(chunk.subchunks.len());
     for subchunk in &chunk.subchunks {
@@ -228,7 +229,7 @@ fn pre_encode_chunk_write(
     };
 
     let (data_3d, heightmap_only, biomes_without_heightmap) = if biomes_dirty && heightmap_dirty {
-        let (min_y, max_y) = dimension_bounds(key.dimension);
+        let (min_y, max_y) = bounds_override.unwrap_or_else(|| dimension_bounds(key.dimension));
         let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
         let heightmap = heightmap_prefix_from_chunk(&chunk);
         let encoded = encode_data_3d(&heightmap, &chunk.biomes, section_count)?;
@@ -349,13 +350,22 @@ impl LevelDbMailbox {
 pub struct LevelDbWorldStorage {
     mailbox: Arc<LevelDbMailbox>,
     thread: Option<JoinHandle<()>>,
+    bounds_override: Option<(i32, i32)>,
 }
 
 impl LevelDbWorldStorage {
     /// Opens an **existing** `<world>/db`. Fails fast (before returning) when the
     /// database cannot be opened or its journal cannot be safely replayed.
     pub fn open(db_path: PathBuf) -> Result<Self, WorldStorageError> {
-        Self::open_with(db_path, false)
+        Self::open_with(db_path, false, None)
+    }
+
+    /// Opens an existing DB with explicit vertical bounds (used by `SplitDb` custom dimensions).
+    pub fn open_with_bounds(
+        db_path: PathBuf,
+        bounds_override: Option<(i32, i32)>,
+    ) -> Result<Self, WorldStorageError> {
+        Self::open_with(db_path, false, bounds_override)
     }
 
     /// Opens `<world>/db`, creating a fresh database when the directory carries
@@ -366,10 +376,22 @@ impl LevelDbWorldStorage {
     /// database is still opened read-strict, so a typo in a world path never
     /// silently replaces real save data.
     pub fn open_or_create(db_path: PathBuf) -> Result<Self, WorldStorageError> {
-        Self::open_with(db_path, true)
+        Self::open_with(db_path, true, None)
     }
 
-    fn open_with(db_path: PathBuf, create_if_missing: bool) -> Result<Self, WorldStorageError> {
+    /// Opens or creates a LevelDB directory with explicit vertical bounds (used by `SplitDb` custom dimensions).
+    pub fn open_or_create_with_bounds(
+        db_path: PathBuf,
+        bounds_override: Option<(i32, i32)>,
+    ) -> Result<Self, WorldStorageError> {
+        Self::open_with(db_path, true, bounds_override)
+    }
+
+    fn open_with(
+        db_path: PathBuf,
+        create_if_missing: bool,
+        bounds_override: Option<(i32, i32)>,
+    ) -> Result<Self, WorldStorageError> {
         const READ_QUEUE_CAPACITY: usize = 128;
         const WRITE_QUEUE_CAPACITY: usize = 128;
         let mailbox = Arc::new(LevelDbMailbox::new(
@@ -393,7 +415,7 @@ impl LevelDbWorldStorage {
                         return;
                     }
                 };
-                let mut journal = match SpilloverJournal::open(&mut db) {
+                let mut journal = match SpilloverJournal::open(&mut db, bounds_override) {
                     Ok(journal) => journal,
                     Err(error) => {
                         let _ = startup_sender.send(Err(error));
@@ -405,15 +427,18 @@ impl LevelDbWorldStorage {
                 while let Some(request) = worker_mailbox.recv() {
                     match request {
                         Request::LoadChunk { key, reply } => {
-                            let _ = reply.send(load_chunk_blocking(&mut db, key));
+                            let _ = reply.send(load_chunk_blocking(&mut db, key, bounds_override));
                         }
                         Request::LoadSpilloverJournal { key, reply } => {
-                            let _ = reply.send(journal::read_target(&mut db, key));
+                            let _ = reply.send(journal::read_target(&mut db, key, bounds_override));
                         }
                         Request::LoadChunkWithSpillover { key, reply } => {
-                            let result = load_chunk_blocking(&mut db, key).and_then(|chunk| {
-                                journal::read_target(&mut db, key).map(|entries| (chunk, entries))
-                            });
+                            let result = load_chunk_blocking(&mut db, key, bounds_override).and_then(
+                                |chunk| {
+                                    journal::read_target(&mut db, key, bounds_override)
+                                        .map(|entries| (chunk, entries))
+                                },
+                            );
                             let _ = reply.send(result);
                         }
                         Request::CommitGeneration {
@@ -428,6 +453,7 @@ impl LevelDbWorldStorage {
                                 key,
                                 chunk,
                                 &outgoing,
+                                bounds_override,
                             ));
                         }
                         Request::AppendSpilloverJournal { entries, reply } => {
@@ -450,6 +476,7 @@ impl LevelDbWorldStorage {
                                 encoded,
                                 &spillover_acks,
                                 false,
+                                bounds_override,
                             ));
                         }
                         Request::LoadGeneratorDescriptor { dimension, reply } => {
@@ -462,7 +489,13 @@ impl LevelDbWorldStorage {
                             let _ = reply.send(load_generation_record_blocking(&mut db, key));
                         }
                         Request::CommitFinalChunk { key, chunk, record, reply } => {
-                            let _ = reply.send(commit_final_chunk_blocking(&mut db, key, chunk, record));
+                            let _ = reply.send(commit_final_chunk_blocking(
+                                &mut db,
+                                key,
+                                chunk,
+                                record,
+                                bounds_override,
+                            ));
                         }
                     }
                 }
@@ -479,6 +512,7 @@ impl LevelDbWorldStorage {
             Ok(Ok(())) => Ok(Self {
                 mailbox,
                 thread: Some(thread),
+                bounds_override,
             }),
             Ok(Err(error)) => {
                 mailbox.close();
@@ -578,6 +612,7 @@ impl LevelDbWorldStorage {
             block_entities_dirty,
             biomes_dirty,
             heightmap_dirty,
+            self.bounds_override,
         )?;
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
         self.mailbox.send_write(Request::WriteChunkPreEncoded {
@@ -746,7 +781,11 @@ impl Drop for LevelDbWorldStorage {
 /// Runs on the database thread. A chunk exists when either chunk-version key
 /// is present; individual records degrade independently so one bad or
 /// unsupported record does not take the whole chunk down with it.
-fn load_chunk_blocking(db: &mut DB, key: ChunkKey) -> Result<Option<Chunk>, WorldStorageError> {
+fn load_chunk_blocking(
+    db: &mut DB,
+    key: ChunkKey,
+    bounds_override: Option<(i32, i32)>,
+) -> Result<Option<Chunk>, WorldStorageError> {
     let version_present = db
         .get(&chunk_record_key(key, TAG_CHUNK_VERSION, None))
         .or_else(|| db.get(&chunk_record_key(key, TAG_LEGACY_CHUNK_VERSION, None)))
@@ -755,7 +794,7 @@ fn load_chunk_blocking(db: &mut DB, key: ChunkKey) -> Result<Option<Chunk>, Worl
         return Ok(None);
     }
 
-    let (min_y, max_y) = dimension_bounds(key.dimension);
+    let (min_y, max_y) = bounds_override.unwrap_or_else(|| dimension_bounds(key.dimension));
     let first_section = min_y.div_euclid(SUBCHUNK_SIZE) as i8;
     let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
 
@@ -890,6 +929,7 @@ fn commit_generation_blocking(
     key: ChunkKey,
     chunk: Chunk,
     outgoing: &[SpilloverJournalEntry],
+    bounds_override: Option<(i32, i32)>,
 ) -> Result<GeneratedChunkCommit, WorldStorageError> {
     let snapshot = db.get_snapshot();
     let exists = db
@@ -903,7 +943,7 @@ fn commit_generation_blocking(
             .map_err(|status| WorldStorageError::backend(status.to_string()))?)
         .is_some();
     let source = if exists {
-        load_chunk_blocking(db, key)?.ok_or_else(|| {
+        load_chunk_blocking(db, key, bounds_override)?.ok_or_else(|| {
             WorldStorageError::corrupt("committed generation source is missing".into())
         })?
     } else {
@@ -926,10 +966,11 @@ fn commit_generation_blocking(
             &[],
             outgoing,
             false,
+            bounds_override,
         )?;
         chunk
     };
-    let incoming = journal::read_target(db, key)?;
+    let incoming = journal::read_target(db, key, bounds_override)?;
     Ok(GeneratedChunkCommit {
         source,
         incoming,
@@ -941,6 +982,7 @@ fn commit_generation_blocking(
 /// persistent encoding) + block entities (single key, back-to-back LE NBT).
 /// Dirty biomes are encoded as Data3D; block edits refresh only the 512-byte
 /// heightmap prefix and retain the existing biome payload bytes.
+#[allow(clippy::too_many_arguments)]
 fn write_chunk_blocking(
     db: &mut DB,
     journal: &mut SpilloverJournal,
@@ -952,6 +994,7 @@ fn write_chunk_blocking(
     spillover_acks: &[SpilloverOperationId],
     outgoing: &[SpilloverJournalEntry],
     sync: bool,
+    bounds_override: Option<(i32, i32)>,
 ) -> Result<(), WorldStorageError> {
     let mut batch = WriteBatch::default();
 
@@ -988,7 +1031,7 @@ fn write_chunk_blocking(
     }
 
     if biomes_dirty {
-        let (min_y, max_y) = dimension_bounds(key.dimension);
+        let (min_y, max_y) = bounds_override.unwrap_or_else(|| dimension_bounds(key.dimension));
         let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
         let heightmap = if heightmap_dirty {
             heightmap_prefix_from_chunk(chunk)
@@ -1026,6 +1069,7 @@ fn write_pre_encoded_chunk_blocking(
     encoded: PreEncodedChunkWrite,
     spillover_acks: &[SpilloverOperationId],
     sync: bool,
+    bounds_override: Option<(i32, i32)>,
 ) -> Result<(), WorldStorageError> {
     let mut batch = WriteBatch::default();
 
@@ -1047,7 +1091,7 @@ fn write_pre_encoded_chunk_blocking(
     if let Some(data_3d) = encoded.data_3d {
         batch.put(&chunk_record_key(key, TAG_DATA_3D, None), &data_3d);
     } else if let Some(chunk) = encoded.biomes_without_heightmap {
-        let (min_y, max_y) = dimension_bounds(key.dimension);
+        let (min_y, max_y) = bounds_override.unwrap_or_else(|| dimension_bounds(key.dimension));
         let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
         let heightmap = heightmap_prefix_for_write(db, key, &chunk)?;
         let data_3d = encode_data_3d(&heightmap, &chunk.biomes, section_count)?;
@@ -1110,6 +1154,7 @@ fn commit_final_chunk_blocking(
     key: ChunkKey,
     chunk: Chunk,
     record: PersistedGenerationRecord,
+    bounds_override: Option<(i32, i32)>,
 ) -> Result<(), WorldStorageError> {
     let mut batch = WriteBatch::default();
 
@@ -1139,7 +1184,7 @@ fn commit_final_chunk_blocking(
     }
 
     // 4) 3D biomes & heightmap
-    let (min_y, max_y) = dimension_bounds(key.dimension);
+    let (min_y, max_y) = bounds_override.unwrap_or_else(|| dimension_bounds(key.dimension));
     let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
     let heightmap = heightmap_prefix_from_chunk(&chunk);
     let data_3d = encode_data_3d(&heightmap, &chunk.biomes, section_count)?;
@@ -1242,7 +1287,7 @@ mod journal_tests {
     #[test]
     fn cleaned_spillover_is_not_recreated_by_duplicate_generation() {
         let mut db = DB::open("generation-journal-replay", rusty_leveldb::in_memory()).unwrap();
-        let mut journal = SpilloverJournal::open(&mut db).unwrap();
+        let mut journal = SpilloverJournal::open(&mut db, None).unwrap();
         let source = ChunkKey::new(0, ChunkPosition::new(0, 0));
         let target = ChunkKey::new(0, ChunkPosition::new(1, 0));
         let fact = entry(source, target, crate::block_dictionary::air_runtime_id());
@@ -1252,12 +1297,13 @@ mod journal_tests {
                 &mut journal,
                 source,
                 Chunk::empty_overworld(source.position),
-                &[fact]
+                &[fact],
+                None
             )
             .unwrap()
             .newly_committed
         );
-        assert_eq!(journal::read_target(&mut db, target).unwrap(), vec![fact]);
+        assert_eq!(journal::read_target(&mut db, target, None).unwrap(), vec![fact]);
 
         let stone = super::block_hash::block_state_hash("minecraft:stone", None);
         crate::block_dictionary::BlockStateDictionary::global().record_with(stone, || {
@@ -1279,9 +1325,10 @@ mod journal_tests {
             &[fact.operation_id],
             &[],
             false,
+            None,
         )
         .unwrap();
-        assert!(journal::read_target(&mut db, target).unwrap().is_empty());
+        assert!(journal::read_target(&mut db, target, None).unwrap().is_empty());
 
         let duplicate = commit_generation_blocking(
             &mut db,
@@ -1289,24 +1336,25 @@ mod journal_tests {
             source,
             Chunk::empty_overworld(source.position),
             &[fact],
+            None,
         )
         .unwrap();
         assert!(!duplicate.newly_committed);
-        assert!(journal::read_target(&mut db, target).unwrap().is_empty());
+        assert!(journal::read_target(&mut db, target, None).unwrap().is_empty());
         assert_eq!(
-            load_chunk_blocking(&mut db, target)
+            load_chunk_blocking(&mut db, target, None)
                 .unwrap()
                 .unwrap()
                 .block_at(0, 0, 0),
             Some(BlockRuntimeId(stone))
         );
-        SpilloverJournal::open(&mut db).unwrap();
+        SpilloverJournal::open(&mut db, None).unwrap();
     }
 
     #[test]
     fn conflicting_spillover_rejects_the_source_transaction() {
         let mut db = DB::open("generation-journal-rejection", rusty_leveldb::in_memory()).unwrap();
-        let mut journal = SpilloverJournal::open(&mut db).unwrap();
+        let mut journal = SpilloverJournal::open(&mut db, None).unwrap();
         let source = ChunkKey::new(0, ChunkPosition::new(0, 0));
         let target = ChunkKey::new(0, ChunkPosition::new(1, 0));
         let first = entry(source, target, 1);
@@ -1317,19 +1365,21 @@ mod journal_tests {
                 &mut journal,
                 source,
                 Chunk::empty_overworld(source.position),
-                &[first, conflict]
+                &[first, conflict],
+                None
             ),
             Err(WorldStorageError::Corrupt { .. })
         ));
-        assert!(load_chunk_blocking(&mut db, source).unwrap().is_none());
-        assert!(journal::read_target(&mut db, target).unwrap().is_empty());
+        assert!(load_chunk_blocking(&mut db, source, None).unwrap().is_none());
+        assert!(journal::read_target(&mut db, target, None).unwrap().is_empty());
         assert!(
             commit_generation_blocking(
                 &mut db,
                 &mut journal,
                 source,
                 Chunk::empty_overworld(source.position),
-                &[first]
+                &[first],
+                None
             )
             .unwrap()
             .newly_committed

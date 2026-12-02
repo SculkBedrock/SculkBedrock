@@ -22,9 +22,14 @@ sc_recipe = { path = "../sc_recipe" }
 log.workspace = true
 rand = "0.8.5"
 sc_game_macros = { path = "sc_game_macros" }
+sc_binary = { path = "../sc_binary" }
 parking_lot.workspace = true
 async-trait.workspace = true
 sc_error = { path = "../sc_error" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 # 仅测试用：从方块 JSON 字节编译快照，验证破坏时长确实由 JSON 数据驱动。
 # 不进入生产依赖图（生产方向仍是 sc_game → sc_block → sc_packloader）。

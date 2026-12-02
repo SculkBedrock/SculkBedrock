@@ -73,6 +73,7 @@ pub mod breaking;
 pub mod bucket;
 pub mod mining;
 pub mod placing;
+pub mod use_place;
 
 pub use breaking::handle_break_block;
 pub use mining::{advance_block_break, handle_abort_break, handle_start_break};
@@ -150,7 +151,7 @@ const FACE_OFFSETS: [(i32, i32, i32); 6] = [
 /// Offset by face id; out-of-range faces default to up.
 ///
 /// - `face`: 面序数
-fn face_offset(face: u8) -> (i32, i32, i32) {
+pub(crate) fn face_offset(face: u8) -> (i32, i32, i32) {
     FACE_OFFSETS
         .get(face as usize)
         .copied()
@@ -544,6 +545,38 @@ pub struct BlockPlacementReservations {
     pending: HashMap<u64, InventoryReservation>,
 }
 
+impl BlockPlacementReservations {
+    /// Registers an inventory slot-snapshot rollback & optional applied sound/particle cue
+    /// keyed by the primary `BlockChangeQueue` `request_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_slot_snapshots(
+        &mut self,
+        request_id: u64,
+        entity: EntityId,
+        inventory: Option<(PlayerInventory, Vec<(usize, ItemStack)>)>,
+        on_applied_effect: Option<(
+            MinecraftWorldId,
+            BlockPosition,
+            crate::net::SoundCue,
+            Option<crate::net::ParticleCue>,
+        )>,
+    ) {
+        let (inventory, rollback) = match inventory {
+            Some((inv, slots)) => (Some(inv), Some(ReservationKind::SlotSnapshots(slots))),
+            None => (None, None),
+        };
+        self.pending.insert(
+            request_id,
+            InventoryReservation {
+                entity,
+                inventory,
+                rollback,
+                on_applied_effect,
+            },
+        );
+    }
+}
+
 pub(super) enum ReservationKind {
     /// 普通单方块放置失败时退回 1 个放置物品。
     PlacedOne { slot: usize, item: ItemStack },
@@ -853,7 +886,7 @@ pub fn mining_profile_with_hand(
 /// Distance check: player-to-target-center distance squared must stay within the
 /// gamemode reach limit (`CREATIVE_BLOCK_REACH_SQ` = 13², `SURVIVAL_BLOCK_REACH_SQ` = 7²).
 /// Entities without Transform (not yet initialized) skip validation and may act.
-fn in_reach(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
+pub(crate) fn in_reach(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
     let Some(transform) = world.get_component::<Transform>(entity) else {
         return true; // No position info; skip the reach check.
     };
@@ -905,7 +938,7 @@ fn can_destroy_in_creative(world: &World, entity: &EntityId) -> bool {
 
 /// Whether the player is in creative (creative placement never spends server inventory).
 /// Entities without MinecraftClient count as non-creative (inventory is spent).
-fn is_creative(world: &World, entity: &EntityId) -> bool {
+pub(crate) fn is_creative(world: &World, entity: &EntityId) -> bool {
     world
         .get_component::<MinecraftClient>(entity)
         .map(|client| client.data.read().gamemode.is_creative())
@@ -923,7 +956,7 @@ fn runtime_id_of(world: &World, entity: &EntityId) -> Option<u64> {
 ///
 /// When budget runs out, escalate to a bounded deferred resync request (see `net_backpressure`) so the client
 /// still receives authoritative inventory state instead of losing the rollback fact.
-fn request_inventory_resync(world: &World, outbox: &mut NetworkOutbox, entity: &EntityId) {
+pub(crate) fn request_inventory_resync(world: &World, outbox: &mut NetworkOutbox, entity: &EntityId) {
     let Some(runtime_id) = runtime_id_of(world, entity) else {
         return;
     };
@@ -939,7 +972,7 @@ fn request_inventory_resync(world: &World, outbox: &mut NetworkOutbox, entity: &
 }
 
 /// Read the block at coordinates (None when unloaded or out of bounds).
-fn block_at(
+pub(crate) fn block_at(
     manager: &MinecraftWorldManager,
     world_id: &MinecraftWorldId,
     target: &BlockPosition,
@@ -947,7 +980,7 @@ fn block_at(
     block_snapshot(manager, world_id, target).map(|snapshot| snapshot.state)
 }
 
-fn block_snapshot(
+pub(crate) fn block_snapshot(
     manager: &MinecraftWorldManager,
     world_id: &MinecraftWorldId,
     target: &BlockPosition,
@@ -967,7 +1000,7 @@ pub(super) fn block_snapshot_layer(
         return None;
     }
     let key = ChunkKey::new(
-        minecraft_world.world_data.get_dimension(),
+        minecraft_world.storage_dimension_id(),
         target.chunk_position(),
     );
     let column = minecraft_world.chunk_provider.cached_chunk(key)?;
@@ -1036,7 +1069,7 @@ fn revert_single_block(
         .publish(CorrectBlockPrediction {
             entity_id: actor,
             world_id: world_id.as_ref().clone(),
-            dimension: minecraft_world.world_data.get_dimension(),
+            dimension: minecraft_world.storage_dimension_id(),
             x: position.x,
             y: position.y,
             z: position.z,
@@ -1196,6 +1229,14 @@ pub fn handle_close_inventory(world: World, mut reader: EventReader<CloseInvento
 ///
 /// One close handled per function call, so tests can pin the "presence closes, client bytes never parse" invariant directly.
 fn close_open_container(world: &World, request: &CloseInventoryRequest) {
+    close_open_container_inner(world, request, None);
+}
+
+fn close_open_container_inner(
+    world: &World,
+    request: &CloseInventoryRequest,
+    mut external_outbox: Option<&mut NetworkOutbox>,
+) {
     let Some(open) = world.get_component::<ContainerOpen>(&request.entity).map(|open| (*open).clone()) else {
         debug!(
             "[interaction] 丢弃无对应窗口的 ContainerClose: window_id={} container_type={}",
@@ -1207,7 +1248,9 @@ fn close_open_container(world: &World, request: &CloseInventoryRequest) {
     // Component presence means "window open"; removing it closes the window. This cannot fail,
     // so no path leaves a stuck marker behind.
     world.remove_component::<ContainerOpen>(&request.entity);
-    if let Some(mut outbox) = world.get_resource_mut::<NetworkOutbox>() {
+    if let Some(outbox) = external_outbox.as_deref_mut() {
+        request_inventory_resync(world, outbox, &request.entity);
+    } else if let Some(mut outbox) = world.get_resource_mut::<NetworkOutbox>() {
         request_inventory_resync(world, &mut outbox, &request.entity);
     }
     if request.window_id != open.window_id {
@@ -1222,8 +1265,17 @@ fn close_open_container(world: &World, request: &CloseInventoryRequest) {
     if request.was_server_initiated {
         return;
     }
-    let Some(mut outbox) = world.get_resource_mut::<NetworkOutbox>() else {
-        return;
+    let mut owned_outbox_guard = if external_outbox.is_none() {
+        world.get_resource_mut::<NetworkOutbox>()
+    } else {
+        None
+    };
+    let outbox: &mut NetworkOutbox = match external_outbox {
+        Some(ob) => ob,
+        None => match owned_outbox_guard.as_deref_mut() {
+            Some(ob) => ob,
+            None => return,
+        },
     };
     // Reply type uses the server-registered real type, never reflected client bytes:
     // vanilla closes workstations with NONE (-9), and reflecting it
@@ -1260,7 +1312,7 @@ fn close_open_container(world: &World, request: &CloseInventoryRequest) {
             } else {
                 (x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5)
             };
-            IntentPublisher::new(&mut outbox).publish(crate::net::PlaySound {
+            IntentPublisher::new(outbox).publish(crate::net::PlaySound {
                 cue: crate::net::SoundCue::ChestClose,
                 world_id: world_id.clone(),
                 data: -1,
@@ -1268,7 +1320,7 @@ fn close_open_container(world: &World, request: &CloseInventoryRequest) {
                 y: sound_y,
                 z: sound_z,
             });
-            IntentPublisher::new(&mut outbox).publish(crate::net::PlayBlockAnimation {
+            IntentPublisher::new(outbox).publish(crate::net::PlayBlockAnimation {
                 world_id: world_id.clone(),
                 cue: crate::net::BlockAnimationCue::ChestLid,
                 data: 0,
@@ -1277,7 +1329,7 @@ fn close_open_container(world: &World, request: &CloseInventoryRequest) {
                 z,
             });
             if let Some((px, py, pz)) = paired {
-                IntentPublisher::new(&mut outbox).publish(crate::net::PlayBlockAnimation {
+                IntentPublisher::new(outbox).publish(crate::net::PlayBlockAnimation {
                     world_id: world_id.clone(),
                     cue: crate::net::BlockAnimationCue::ChestLid,
                     data: 0,
@@ -1288,11 +1340,58 @@ fn close_open_container(world: &World, request: &CloseInventoryRequest) {
             }
         }
     }
-    IntentPublisher::new(&mut outbox).publish(ClosePlayerInventory {
+    IntentPublisher::new(outbox).publish(ClosePlayerInventory {
         entity_id: runtime_id,
         window_id: open.window_id,
         container_type,
     });
+}
+
+/// 跨维度/传送或死亡前强制关闭玩家当前打开的容器（归还合成栏物品、移除 `ContainerOpen` 并通知客户端关闭窗口）。
+///
+/// Server-initiated container close for Stage 2 (`SourceFenced`): returns transient
+/// craft items, removes `ContainerOpen`, releases chest viewer count, and queues `ClosePlayerInventory`.
+pub fn force_close_open_container(world: &World, entity: EntityId) {
+    let Some(open) = world
+        .get_component::<ContainerOpen>(&entity)
+        .map(|open| (*open).clone())
+    else {
+        return;
+    };
+    close_open_container_inner(
+        world,
+        &CloseInventoryRequest {
+            entity,
+            window_id: open.window_id,
+            container_type: if open.is_player_inventory() { -1 } else { 0 },
+            was_server_initiated: false,
+        },
+        None,
+    );
+}
+
+/// 与 [`force_close_open_container`] 相同，但复用调用方已持有的 `NetworkOutbox` 可变引用以避免同一系统内重入锁。
+pub(crate) fn force_close_open_container_with_outbox(
+    world: &World,
+    entity: EntityId,
+    outbox: &mut NetworkOutbox,
+) {
+    let Some(open) = world
+        .get_component::<ContainerOpen>(&entity)
+        .map(|open| (*open).clone())
+    else {
+        return;
+    };
+    close_open_container_inner(
+        world,
+        &CloseInventoryRequest {
+            entity,
+            window_id: open.window_id,
+            container_type: if open.is_player_inventory() { -1 } else { 0 },
+            was_server_initiated: false,
+        },
+        Some(outbox),
+    );
 }
 
 fn outbox_for_open_inventory(world: &World, runtime_id: u64) {

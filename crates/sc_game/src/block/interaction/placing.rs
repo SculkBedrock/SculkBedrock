@@ -74,7 +74,7 @@ fn clicked_block_is_replaceable_cover(
     false
 }
 
-fn target_intersects_player(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
+pub(super) fn target_intersects_player(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
     let Some(transform) = world.get_component::<Transform>(entity) else {
         return false;
     };
@@ -168,7 +168,27 @@ pub fn handle_place_block(
         if use_spawn_egg(&world, &request, &mut outbox) {
             continue;
         }
+        if super::use_place::use_place_block(
+            &world,
+            &request,
+            &item_registry,
+            &mut queue,
+            &mut outbox,
+            &mut reservations,
+        ) {
+            continue;
+        }
         if super::bucket::use_bucket(
+            &world,
+            &request,
+            &item_registry,
+            &mut queue,
+            &mut outbox,
+            &mut reservations,
+        ) {
+            continue;
+        }
+        if crate::portal::try_use_portal_tool(
             &world,
             &request,
             &item_registry,
@@ -552,7 +572,7 @@ pub(super) fn use_spawn_egg(
 /// (see [`crate::block::facing`]). Any missing input (no transform/registry)
 /// keeps the item-mapped default state, so orientation never blocks a
 /// place that used to succeed.
-fn resolve_placement_state(
+pub(super) fn resolve_placement_state(
     world: &World,
     entity: &EntityId,
     base_hash: u32,

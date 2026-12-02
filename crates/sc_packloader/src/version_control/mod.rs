@@ -168,6 +168,50 @@ pub struct WorldgenDataBundle {
     pub structures: HashMap<String, Vec<u8>>,
 }
 
+/// 单个原始维度定义条目（来自版本包 `definitions/dimensions/` 或行为包 `dimensions/`）。
+///
+/// Single raw dimension definition entry (from version-pack `definitions/dimensions/`
+/// or behavior-pack `dimensions/`).
+#[derive(Debug, Clone)]
+pub struct DimensionSourceEntry {
+    /// 去掉前缀与 `.json` 扩展名后的规范键。
+    ///
+    /// Normalized relative key without directory prefix or `.json` suffix.
+    pub relative_key: String,
+    /// 来源文件相对路径（用于错误信息定位）。
+    ///
+    /// Source file relative path (used in diagnostic messages).
+    pub source_path: String,
+    /// 来源包名。
+    ///
+    /// Name of the providing pack.
+    pub pack_name: String,
+    /// 层叠顺序（0 为版本包基准层，正整数为有序行为包叠层）。
+    ///
+    /// Layer order (0 for the base version pack; positive integers for ranked behavior packs).
+    pub layer_order: u32,
+    /// 原始 JSON 字节（已通过 JSON 预算检查）。
+    ///
+    /// Raw JSON bytes (already checked against JSON size budgets).
+    pub raw_bytes: Vec<u8>,
+}
+
+/// 层叠合并后的维度原始数据包（`definitions/dimensions/*.json` + 行为包 `dimensions/*.json`）。
+///
+/// Merged raw dimension bundle (`definitions/dimensions/*.json` layered with ranked
+/// `behavior_packs/*/dimensions/*.json`).
+#[derive(Debug, Clone, Default)]
+pub struct DimensionDataBundle {
+    /// 按规范键合并后的维度条目（高优先级层覆盖同名键）。
+    ///
+    /// Entries keyed by normalized relative key (higher-priority layers overwrite matching keys).
+    pub entries: HashMap<String, DimensionSourceEntry>,
+    /// 加载期发现的预算或文件错误（供编译阶段显式失败即闭合）。
+    ///
+    /// Load-time budget or file errors surfaced to compile-time fail-closed validation.
+    pub errors: Vec<String>,
+}
+
 /// 版本包（ECS 资源）：清单 + 各段原始数据，字段多为加载后取走（take）式消费。
 ///
 /// Version pack (ECS resource): manifest plus raw sections; most fields are
@@ -255,6 +299,10 @@ pub struct SCVersionPack {
     ///
     /// definitions/worldgen/ terrain data (density_function + noise JSON).
     worldgen: WorldgenDataBundle,
+    /// definitions/dimensions/ + behavior_packs/*/dimensions/ 维度 JSON 原始包。
+    ///
+    /// Raw dimension definitions (`definitions/dimensions/` layered with `behavior_packs/*/dimensions/`).
+    dimensions: DimensionDataBundle,
     /// 新版方块数据包（manifest 声明 `block_data` 时解析；`sc_block` 编译的输入）。
     /// 未声明时为 None（走旧版 palette 路径）。
     ///
@@ -383,11 +431,29 @@ impl SCVersionPack {
     pub fn worldgen(&self) -> &WorldgenDataBundle {
         &self.worldgen
     }
-    /// 世界生成数据是否存在。
+    /// 是否声明了世界生成数据。
     ///
     /// Whether worldgen data is present.
     pub fn has_worldgen(&self) -> bool {
         !self.worldgen.density_functions.is_empty() || !self.worldgen.noises.is_empty()
+    }
+    /// 取走维度定义原始数据包。
+    ///
+    /// Take the raw dimension definition bundle.
+    pub fn take_dimensions(&mut self) -> DimensionDataBundle {
+        std::mem::take(&mut self.dimensions)
+    }
+    /// 借用维度定义原始数据包（非消费）。
+    ///
+    /// Borrow the raw dimension definition bundle (non-consuming).
+    pub fn dimensions(&self) -> &DimensionDataBundle {
+        &self.dimensions
+    }
+    /// 是否包含维度定义或维度加载错误。
+    ///
+    /// Whether any dimension definition files or load errors are present.
+    pub fn has_dimensions(&self) -> bool {
+        !self.dimensions.entries.is_empty() || !self.dimensions.errors.is_empty()
     }
     /// block_palette 是否存在。
     ///

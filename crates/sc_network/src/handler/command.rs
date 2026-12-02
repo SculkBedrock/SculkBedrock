@@ -597,6 +597,189 @@ fn parse_summon_args(
     })
 }
 
+/// 标准化 `/dimension` 维度标识符（支持短别名与数字 0/1/2）。
+fn normalize_dimension_identifier(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "overworld" => "minecraft:overworld".to_string(),
+        "1" | "nether" | "the_nether" => "minecraft:the_nether".to_string(),
+        "2" | "end" | "the_end" => "minecraft:the_end".to_string(),
+        other if other.contains(':') => other.to_string(),
+        other => format!("minecraft:{other}"),
+    }
+}
+
+/// 执行 `/dimension <identifier> [worldGroup]`：跨维度或跨世界组发起五阶段安全传送。
+pub(crate) fn dimension_command(world: World, mut reader: EventReader<CommandInvocation>) {
+    use sc_entity::motion::{Position, Transform};
+    use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
+
+    for invocation in reader.read() {
+        if invocation.command != "dimension" {
+            continue;
+        }
+        let target = match invocation.origin {
+            CommandOrigin::Player(entity) => entity,
+            CommandOrigin::Console => {
+                world.send_event(CommandFeedback::error_from(
+                    invocation,
+                    "Console cannot use /dimension without an in-game player origin.",
+                ));
+                continue;
+            }
+        };
+        let Some(raw_ident) = invocation.args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "Usage: /dimension <identifier> [worldGroup]",
+            ));
+            continue;
+        };
+        let Some(src_world_id) = world
+            .get_component::<MinecraftWorldId>(&target)
+            .map(|id| (*id).clone())
+        else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "Player has no bound source world.",
+            ));
+            continue;
+        };
+        let Some(manager) = world.get_resource::<MinecraftWorldManager>() else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "World manager is unavailable.",
+            ));
+            continue;
+        };
+        let Some(src_world) = manager.get_world(&src_world_id) else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "Source world instance is no longer loaded.",
+            ));
+            continue;
+        };
+
+        let target_group = if let Some(group_name) = invocation.args.get(1) {
+            let Some(group) = manager.get_group_by_name(group_name) else {
+                world.send_event(CommandFeedback::error_from(
+                    invocation,
+                    format!("Unknown world group '{group_name}'."),
+                ));
+                continue;
+            };
+            group
+        } else {
+            let Some(group) = manager.group_of_world(&src_world_id) else {
+                world.send_event(CommandFeedback::error_from(
+                    invocation,
+                    "Source world has no parent world group.",
+                ));
+                continue;
+            };
+            group
+        };
+
+        let normalized = normalize_dimension_identifier(raw_ident);
+        let resolved_space_id = target_group
+            .space_id_of(&normalized)
+            .or_else(|| target_group.space_id_of(raw_ident))
+            .or_else(|| {
+                if !raw_ident.contains(':') {
+                    target_group
+                        .spaces_by_identifier
+                        .iter()
+                        .find(|(ident, _)| ident.rsplit(':').next() == Some(raw_ident))
+                        .map(|(_, id)| id)
+                } else {
+                    None
+                }
+            });
+
+        let Some(dst_id) = resolved_space_id.cloned() else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                format!(
+                    "Dimension '{normalized}' is not mounted in group '{}'.",
+                    target_group.name
+                ),
+            ));
+            continue;
+        };
+        if dst_id == src_world_id {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                format!(
+                    "Already in dimension '{}' (group '{}').",
+                    src_world.dimension_identifier(),
+                    target_group.name
+                ),
+            ));
+            continue;
+        }
+        let Some(dst_world) = manager.get_world(&dst_id) else {
+            world.send_event(CommandFeedback::error_from(
+                invocation,
+                "Destination world instance is unavailable.",
+            ));
+            continue;
+        };
+
+        let current_pos = world
+            .get_component::<Transform>(&target)
+            .map(|t| t.inner.read().position)
+            .unwrap_or_else(|| Position::new(0.0, 64.0, 0.0));
+
+        let same_group = src_world.group_id == dst_world.group_id;
+        let is_end_involvement = src_world.dimension_identifier() == "minecraft:the_end"
+            || dst_world.dimension_identifier() == "minecraft:the_end";
+        let target_position = if same_group && !is_end_involvement {
+            let eff_scale = |w: &sc_world::world::MinecraftWorld| -> f64 {
+                if w.dimension_identifier() == "minecraft:the_nether" {
+                    target_group
+                        .policy
+                        .nether_scale_override
+                        .unwrap_or(w.dimension_type.coordinate_scale)
+                        .max(0.001)
+                } else {
+                    w.dimension_type.coordinate_scale.max(0.001)
+                }
+            };
+            let ratio = eff_scale(src_world) / eff_scale(dst_world);
+            let (min_y, max_y) = dst_world.vertical_bounds();
+            Position::new(
+                ((current_pos.x as f64) * ratio) as f32,
+                current_pos
+                    .y
+                    .clamp(min_y as f32 + 1.0, (max_y - 2).max(min_y + 1) as f32),
+                ((current_pos.z as f64) * ratio) as f32,
+            )
+        } else {
+            let spawn = dst_world.get_safe_spawn_position();
+            Position::new(spawn.x, spawn.y, spawn.z)
+        };
+
+        let dst_ident = dst_world.dimension_identifier().to_string();
+        let group_name = target_group.name.clone();
+        drop(manager);
+
+        world.send_event(sc_game::TransferRequest {
+            entity: target,
+            target_space_id: dst_id,
+            target_position,
+            yaw: None,
+            pitch: None,
+            respawn: false,
+        });
+        world.send_event(CommandFeedback::success_from(
+            invocation,
+            format!(
+                "Transferring to {dst_ident} in group '{group_name}' ({:.1}, {:.1}, {:.1})...",
+                target_position.x, target_position.y, target_position.z
+            ),
+        ));
+    }
+}
+
 /// 该 token 是否像坐标：`~` 前缀或可解析为 `f32`。
 ///
 /// Whether a token looks like a coordinate: a `~` prefix or an `f32`.
@@ -1063,5 +1246,138 @@ mod tests {
                 .any(|message| message.contains("is_summonable is false")),
             "got {messages:?}"
         );
+    }
+
+    #[test]
+    fn dimension_command_routes_same_and_cross_group_transfers() {
+        use sc_command::events::RawCommandInput;
+        use sc_ecs::event::reader::ManualEventReader;
+        use sc_ecs::event::{EnumEvents, Events};
+        use sc_entity::motion::{Position, Rotation, Transform};
+        use sc_utils::world::data::MinecraftWorldData;
+        use sc_utils::world::r#type::WorldType;
+        use sc_world::dimension::{DimensionRegistrySnapshot, ProfileDomainId, WorldGroupId};
+        use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager, WorldGroupPolicy};
+        use sc_world::storage::{EmptyWorldStorage, WorldChunkProvider};
+        use sc_world::world::MinecraftWorld;
+        use std::sync::Arc;
+
+        let app = App::new();
+        app.add_plugins(sc_utils::schedule::SCSchedulePlugin);
+        app.add_plugins(sc_command::SCCommandPlugin);
+        sc_game::plugin::GameEvents::add_events(&app);
+        app.add_systems(sc_utils::schedule::SCEventUpdate, dimension_command);
+
+        let reg = DimensionRegistrySnapshot::vanilla_builtin();
+        let mut manager = MinecraftWorldManager::new();
+        let g_surv = WorldGroupId::from_group_name("survival");
+        manager.ensure_group(
+            g_surv,
+            "survival",
+            std::path::PathBuf::new(),
+            WorldGroupPolicy::default(),
+            true,
+        );
+        let g_crea = WorldGroupId::from_group_name("creative");
+        manager.ensure_group(
+            g_crea,
+            "creative",
+            std::path::PathBuf::new(),
+            WorldGroupPolicy {
+                profile_domain: ProfileDomainId::new("creative"),
+                ..Default::default()
+            },
+            false,
+        );
+
+        let mk = |wtype: WorldType, name: &str, spawn: (i32, i32, i32)| {
+            let mut d = MinecraftWorldData::default();
+            d.world_type = Some(wtype);
+            d.spawn_x = spawn.0;
+            d.spawn_y = spawn.1;
+            d.spawn_z = spawn.2;
+            MinecraftWorld::new(
+                MinecraftWorldId::random(),
+                name.to_string(),
+                std::path::PathBuf::new(),
+                d,
+                WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
+            )
+        };
+
+        let ow_id = manager.push_world_in_group(
+            g_surv,
+            WorldType::Overworld,
+            mk(WorldType::Overworld, "overworld", (0, 64, 0)),
+        );
+        manager.rebind_world_dimension(
+            &ow_id,
+            g_surv,
+            reg.by_identifier("minecraft:overworld").unwrap().clone(),
+        );
+        let nether_id = manager.push_world_in_group(
+            g_surv,
+            WorldType::TheNether,
+            mk(WorldType::TheNether, "nether", (0, 64, 0)),
+        );
+        manager.rebind_world_dimension(
+            &nether_id,
+            g_surv,
+            reg.by_identifier("minecraft:the_nether").unwrap().clone(),
+        );
+        let crea_ow_id = manager.push_world_in_group(
+            g_crea,
+            WorldType::Overworld,
+            mk(WorldType::Overworld, "creative_ow", (25, 80, -10)),
+        );
+        manager.rebind_world_dimension(
+            &crea_ow_id,
+            g_crea,
+            reg.by_identifier("minecraft:overworld").unwrap().clone(),
+        );
+        app.insert_resource(manager);
+
+        let player = app.world().spawn((
+            ow_id,
+            Transform::new(Position::new(80.0, 70.0, -160.0), Rotation::default()),
+        ));
+
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        let mut req_reader = ManualEventReader::<sc_game::TransferRequest>::default();
+
+        // 1) Same-group `/dimension nether` scales Overworld coords (80, 70, -160) -> (10, 70, -20).
+        app.world().send_event(RawCommandInput {
+            origin: sc_command::events::CommandOrigin::Player(player),
+            raw: "/dimension nether".to_string(),
+            request: None,
+        });
+        app.update();
+        app.update();
+
+        let events = app.world().get_resource::<Events<sc_game::TransferRequest>>().unwrap();
+        let reqs: Vec<_> = req_reader.read(&events).cloned().collect();
+        drop(events);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].target_space_id, nether_id);
+        assert!((reqs[0].target_position.x - 10.0).abs() < 0.01);
+        assert!((reqs[0].target_position.z - (-20.0)).abs() < 0.01);
+
+        // 2) Cross-group `/dimension overworld creative` lands at creative group's safe spawn.
+        app.world().send_event(RawCommandInput {
+            origin: sc_command::events::CommandOrigin::Player(player),
+            raw: "/dimension overworld creative".to_string(),
+            request: None,
+        });
+        app.update();
+        app.update();
+
+        let events = app.world().get_resource::<Events<sc_game::TransferRequest>>().unwrap();
+        let reqs: Vec<_> = req_reader.read(&events).cloned().collect();
+        drop(events);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].target_space_id, crea_ow_id);
     }
 }

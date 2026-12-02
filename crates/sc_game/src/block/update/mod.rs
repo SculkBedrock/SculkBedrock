@@ -46,7 +46,11 @@ impl FluidWorldView for CachedMinecraftWorldView<'_> {
 
     #[inline]
     fn dimension(&self) -> i32 {
-        self.world.world_data.get_dimension()
+        self.world.leveldb_dimension_id()
+    }
+
+    fn capabilities(&self) -> sc_world::dimension::DimensionCapabilities {
+        self.world.capabilities()
     }
 
     #[inline]
@@ -59,7 +63,7 @@ impl FluidWorldView for CachedMinecraftWorldView<'_> {
         if pos.y < min_y || pos.y > max_y {
             return None;
         }
-        let key = ChunkKey::new(self.world.world_data.get_dimension(), pos.chunk_position());
+        let key = ChunkKey::new(self.world.leveldb_dimension_id(), pos.chunk_position());
         let column = self.world.chunk_provider.cached_chunk(key)?;
         let chunk = column.read();
         let layer0 = chunk.block_at_layer(0, pos.local_x(), pos.y, pos.local_z())?;
@@ -166,11 +170,11 @@ fn update_delay_for_runtime(
     registry: &BlockStateRegistry,
     snapshot: &BlockJsonSnapshot,
     runtime_id: BlockRuntimeId,
-    is_nether: bool,
+    fast_lava: bool,
 ) -> Option<(u64, i8)> {
     let dense = registry.by_runtime_id(runtime_id)?;
     if let Some(fluid) = snapshot.fluid_of(dense.0) {
-        let (rate, _) = fluid.effective_flow_params(is_nether);
+        let (rate, _) = fluid.effective_flow_params(fast_lava);
         return Some((u64::from(rate.max(1)), 0));
     }
     if let Some(bt) = snapshot.block_tick_of(dense.0) {
@@ -212,13 +216,13 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
         return;
     };
     let current_tick = clock.tick;
-    let is_nether = mc_world.world_data.get_dimension() == 1;
+    let fast_lava = mc_world.capabilities().lava_fast_flow;
     let view = CachedMinecraftWorldView::new(mc_world);
 
     // 1. Self reschedule when new block reacts (or Layer 0 waterlogged candidate stays active).
     if change.layer == 0 {
         if let Some((delay, prio)) =
-            update_delay_for_runtime(&registry, &snapshot, change.current, is_nether)
+            update_delay_for_runtime(&registry, &snapshot, change.current, fast_lava)
         {
             queue.enqueue_delay(
                 change.world_id.clone(),
@@ -238,7 +242,7 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
                         liquid_props_of(&registry, &snapshot, cell.layer1)
                     {
                         if fluid.can_waterlog {
-                            let (rate, _) = fluid.effective_flow_params(is_nether);
+                            let (rate, _) = fluid.effective_flow_params(fast_lava);
                             queue.enqueue_delay(
                                 change.world_id.clone(),
                                 change.position,
@@ -259,7 +263,7 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
             effective_fluid_at(&view, &registry, &snapshot, &flags_table, change.position)
         {
             if ef.layer == 1 {
-                let (rate, _) = ef.fluid.effective_flow_params(is_nether);
+                let (rate, _) = ef.fluid.effective_flow_params(fast_lava);
                 queue.enqueue_delay(
                     change.world_id.clone(),
                     change.position,
@@ -286,7 +290,7 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
             continue;
         };
         if let Some((delay, prio)) =
-            update_delay_for_runtime(&registry, &snapshot, ncell.layer0, is_nether)
+            update_delay_for_runtime(&registry, &snapshot, ncell.layer0, fast_lava)
         {
             queue.enqueue_delay(
                 change.world_id.clone(),
@@ -302,7 +306,7 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
             effective_fluid_at(&view, &registry, &snapshot, &flags_table, npos)
         {
             if ef.layer == 1 {
-                let (rate, _) = ef.fluid.effective_flow_params(is_nether);
+                let (rate, _) = ef.fluid.effective_flow_params(fast_lava);
                 queue.enqueue_delay(
                     change.world_id.clone(),
                     npos,

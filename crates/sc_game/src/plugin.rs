@@ -42,6 +42,7 @@ use crate::region::{
     RegionPhysicsCommand,
 };
 use crate::respawn::RespawnRequest;
+use crate::transfer::{DimensionChangeAckEvent, TransferReceipt, TransferRequest};
 use crate::world::{
     AnnouncementBus, CrossWorldPing, PingBus, PingMailbox, RegionPingBus, TeleportBus,
     TeleportRequest, WorldAnnouncement,
@@ -87,6 +88,12 @@ pub enum GameEvents {
     ///
     /// The client declared one swallowed bite (the `minecraft:food` settlement signal).
     ItemBiteEvent(ItemBiteEvent),
+    /// 客户端在收到 `ChangeDimension` 后返回 `PlayerAction(DIMENSION_CHANGE_ACK)`。
+    DimensionChangeAckEvent(DimensionChangeAckEvent),
+    /// 请求在五阶段 `TransferCoordinator` 中跨世界/跨维度传送实体。
+    TransferRequest(TransferRequest),
+    /// 跨维度事务终态回执（成功或有因中止）。
+    TransferReceipt(TransferReceipt),
 }
 
 pub struct SCGamePlugin;
@@ -116,6 +123,10 @@ impl Plugin for SCGamePlugin {
             .insert_resource(BreakSettlementReceipts::default())
             .insert_resource(IntentSendHooks::default())
             .insert_resource(RegionDriver::<RegionId>::default())
+            .insert_resource(crate::profile::PlayerProfileStore::default())
+            .insert_resource(crate::transfer::TransferCoordinator::default())
+            .insert_resource(crate::portal::PortalNeighborQueue::default())
+            .insert_resource(crate::portal::PortalTransitCoordinator::default())
             // Item registry (item to block mapping; filled after version packs load).
             .insert_resource(ItemRegistry::default())
             // Recipe snapshot (compiled from behavior packs; empty when missing).
@@ -156,6 +167,9 @@ impl Plugin for SCGamePlugin {
             .add_systems(sc_ecs::schedule::Update, crate::oxygen::oxygen_tick)
             // Death-screen button flow (teleport + vitals + dismiss).
             .add_systems(sc_ecs::schedule::Update, crate::respawn::respawn_tick)
+            .add_systems(sc_ecs::schedule::Update, crate::portal::portal_cleanup_tick)
+            .add_systems(sc_ecs::schedule::Update, crate::portal::portal_transit_tick)
+            .add_systems(sc_ecs::schedule::Update, crate::transfer::transfer_tick)
             .add_systems(sc_ecs::schedule::Update, demo_cross_world_transfer)
             .add_systems(sc_ecs::schedule::Update, update_player_region)
             // Authoritative block timing & scheduled/fluid updates; runs in Update before break checks.
@@ -220,13 +234,20 @@ fn init_demo_flag(world: World, mut demo: ResMut<DemoSystems>) {
     }
 }
 
-/// Stop all region threads on SCExit (e.g. stop command).
+/// Stop all region threads and flush player profile writebacks on SCExit (e.g. stop command).
 fn on_exit_shutdown_regions(
+    world: World,
     mut driver: ResMut<RegionDriver<RegionId>>,
     mut reader: EventReader<SCExit>,
 ) {
     if reader.read().next().is_some() {
         driver.shutdown();
+        if let Some(profiles) = world.get_resource::<crate::profile::PlayerProfileStore>() {
+            let remaining = profiles.flush_and_shutdown(Duration::from_secs(3));
+            if remaining > 0 {
+                log::warn!("player profile shutdown flush ended with {remaining} dirty entry(ies)");
+            }
+        }
         log::info!("{}", t_log!("console.game.regions_stopped"));
         log::info!("{}", t_log!("console.game.exit_done"));
         // Flush order: the last log line enters the sink before the log thread closes.
@@ -392,7 +413,7 @@ fn update_player_region(world: World, map: Res<GameWorldMap>) {
                 world.add_component(&entity, EntityRegion(region));
             }
         }
-        // Game-domain ownership (PlayerGameWorld).
+        // Game-domain ownership (PlayerGameWorld + EntityLocation).
         match world.get_component::<PlayerGameWorld>(&entity) {
             Some(pgw) => {
                 if pgw.0 != game_world_id {
@@ -402,6 +423,18 @@ fn update_player_region(world: World, map: Res<GameWorldMap>) {
             }
             None => {
                 world.add_component(&entity, PlayerGameWorld(game_world_id));
+            }
+        }
+        if let Some(manager) = world.get_resource::<sc_world::manager::MinecraftWorldManager>() {
+            if let Some(mc_world) = manager.get_world(world_id.as_ref()) {
+                let desired_loc = crate::world::EntityLocation::from_world(mc_world, game_world_id);
+                let needs_update = world
+                    .get_component::<crate::world::EntityLocation>(&entity)
+                    .is_none_or(|loc| *loc != desired_loc);
+                if needs_update {
+                    world.remove_component::<crate::world::EntityLocation>(&entity);
+                    world.add_component(&entity, desired_loc);
+                }
             }
         }
     }
@@ -476,25 +509,63 @@ fn hub_tick(
 
 /// Mount per-dimension GameWorld instances (Overworld=0 / Nether=1 /
 /// End=2) and fill the `GameWorldMap`.
+/// Startup: spawn a `GameWorld` + `RegionHub` for every mounted dimension space across all `WorldGroup`s.
+/// Primary Overworld/Nether/End keep `GameWorldId(0/1/2)` for compatibility; custom dimensions and
+/// secondary world groups receive deterministic sequential ids starting from `3`.
 fn spawn_dimensions(world: World, mut hub: ResMut<WorldHub>, mut map: ResMut<GameWorldMap>) {
     let Some(manager) = world.get_resource::<MinecraftWorldManager>() else {
         return;
     };
-    let mapping = [
-        (WorldType::Overworld, 0u32),
-        (WorldType::TheNether, 1),
-        (WorldType::TheEnd, 2),
-    ];
-    for (world_type, id) in mapping {
-        let worlds = manager.get_worlds_by_type(&world_type);
-        let Some(minecraft_world) = worlds.first() else {
-            continue;
-        };
-        let game_world_id = GameWorldId(id);
+
+    let mut ordered_spaces: Vec<(GameWorldId, &sc_world::world::MinecraftWorld)> = Vec::new();
+    let mut next_custom_id = 3u32;
+
+    for group in manager.groups() {
+        let mut group_spaces: Vec<&sc_world::world::MinecraftWorld> = group
+            .spaces
+            .values()
+            .filter_map(|id| manager.get_world(id))
+            .collect();
+        group_spaces.sort_by_key(|w| w.dimension_type.type_id);
+
+        for mc_world in group_spaces {
+            let assigned = if group.is_primary {
+                match mc_world.dimension_type.identifier.as_str() {
+                    "minecraft:overworld" => GameWorldId(0),
+                    "minecraft:the_nether" => GameWorldId(1),
+                    "minecraft:the_end" => GameWorldId(2),
+                    _ => {
+                        let id = GameWorldId(next_custom_id);
+                        next_custom_id += 1;
+                        id
+                    }
+                }
+            } else {
+                let id = GameWorldId(next_custom_id);
+                next_custom_id += 1;
+                id
+            };
+            ordered_spaces.push((assigned, mc_world));
+        }
+    }
+
+    // Fallback for test harnesses constructing MinecraftWorldManager without explicit groups.
+    if ordered_spaces.is_empty() {
+        for (world_type, id) in [
+            (WorldType::Overworld, 0u32),
+            (WorldType::TheNether, 1),
+            (WorldType::TheEnd, 2),
+        ] {
+            if let Some(mc_world) = manager.get_worlds_by_type(&world_type).first().copied() {
+                ordered_spaces.push((GameWorldId(id), mc_world));
+            }
+        }
+    }
+
+    for (game_world_id, minecraft_world) in ordered_spaces {
         if !hub.contains(&game_world_id) {
             hub.spawn_world(game_world_id);
         }
-        // World instances share world data and region facilities (idempotent).
         if let Some(game_world) = hub.get(&game_world_id) {
             let child = game_world.world.clone();
             if child.get_resource::<MinecraftWorldManager>().is_none() {
@@ -507,19 +578,12 @@ fn spawn_dimensions(world: World, mut hub: ResMut<WorldHub>, mut map: ResMut<Gam
                 child.insert_resource(RegionPingBus::default());
             }
             if child.get_resource::<RegionCommands>().is_none() {
-                // Region command set with region physics registered.
                 let commands = RegionCommands::default();
                 commands.register(Arc::new(RegionPhysicsCommand));
                 child.insert_resource(commands);
             }
         }
-        map.insert(
-            game_world_id,
-            GameWorldEntry {
-                dimension: minecraft_world.world_data.get_dimension(),
-                minecraft_world_id: minecraft_world.world_id.clone(),
-            },
-        );
+        map.insert(game_world_id, GameWorldEntry::from_world(minecraft_world));
     }
     log::info!("{}", t_log!("console.game.dimensions", count = hub.count()));
 }
@@ -551,9 +615,22 @@ fn process_teleports(world: World, map: Res<GameWorldMap>, mut bus: ResMut<Telep
         // 1) World ownership (detach first, avoiding stale rows).
         world.remove_component::<MinecraftWorldId>(&request.entity);
         world.add_component(&request.entity, entry.minecraft_world_id.clone());
-        // 1.5) Game-domain ownership (PlayerGameWorld).
+        // 1.5) Game-domain & EntityLocation ownership.
         world.remove_component::<PlayerGameWorld>(&request.entity);
         world.add_component(&request.entity, PlayerGameWorld(request.to));
+        world.remove_component::<crate::world::EntityLocation>(&request.entity);
+        world.add_component(
+            &request.entity,
+            crate::world::EntityLocation {
+                world_group: entry.world_group,
+                dimension_type: entry.dimension_type,
+                wire_dimension: entry.dimension,
+                storage_dimension: entry.storage_dimension,
+                space_id: entry.minecraft_world_id.clone(),
+                instance_id: entry.instance_id,
+                game_world_id: request.to,
+            },
+        );
         // 2) Teleport state machine: set teleport_position (inputs ignored
         //    during drain); land via complete_teleports once subscribed.
         let target = Position::new(request.x, request.y, request.z);
@@ -590,8 +667,9 @@ fn process_teleports(world: World, map: Res<GameWorldMap>, mut bus: ResMut<Telep
             let radius = { view.read().radius };
             // Ordering barrier: the network layer raises it on dimension
             // changes; here only subscription generations reset.
-            view.reset_subscription(
+            view.reset_subscription_with_wire(
                 entry.minecraft_world_id.clone(),
+                entry.storage_dimension,
                 entry.dimension,
                 radius,
                 sc_world::chunk::ChunkPosition::from_world(

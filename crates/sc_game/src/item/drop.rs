@@ -844,7 +844,7 @@ fn cell_is_solid_with(
         return false;
     };
     let key = sc_world::storage::ChunkKey::new(
-        world.world_data.get_dimension(),
+        world.storage_dimension_id(),
         sc_world::chunk::ChunkPosition::from_world(bx, bz),
     );
     let Some(column) = world.chunk_provider.cached_chunk(key) else {

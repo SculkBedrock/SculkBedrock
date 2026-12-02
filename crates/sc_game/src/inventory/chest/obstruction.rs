@@ -43,7 +43,7 @@ pub fn is_chest_obstructed(
 
     let target = BlockPosition::new(pos.0, above_y, pos.2);
     let key = ChunkKey::new(
-        minecraft_world.world_data.get_dimension(),
+        minecraft_world.storage_dimension_id(),
         target.chunk_position(),
     );
     let Some(column) = minecraft_world.chunk_provider.cached_chunk(key) else {

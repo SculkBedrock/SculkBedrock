@@ -362,10 +362,11 @@ fn compile_fluid_test_bundle() -> (
     item_components.insert(
         11,
         serde_json::from_value(serde_json::json!({
-            "sc:bucket": {
-                "fluid": "minecraft:water",
-                "infinite": false,
-                "empty_bucket": "minecraft:bucket"
+            "sc:use_place_block": {
+                "block": "minecraft:water",
+                "sound": "bucket.empty.water",
+                "cost": "replace",
+                "replace_with": "minecraft:bucket"
             }
         }))
         .unwrap(),
@@ -374,10 +375,11 @@ fn compile_fluid_test_bundle() -> (
         12,
         serde_json::from_value(serde_json::json!({
             "minecraft:fuel": { "duration": 1000.0 },
-            "sc:bucket": {
-                "fluid": "minecraft:lava",
-                "infinite": false,
-                "empty_bucket": "minecraft:bucket"
+            "sc:use_place_block": {
+                "block": "minecraft:lava",
+                "sound": "bucket.empty.lava",
+                "cost": "replace",
+                "replace_with": "minecraft:bucket"
             }
         }))
         .unwrap(),
@@ -1607,9 +1609,10 @@ fn custom_sc_bucket_component_supports_infinite_pour_and_infinite_scoop() {
         table.insert(
             inf_water_id,
             serde_json::from_value(serde_json::json!({
-                "sc:bucket": {
-                    "fluid": "minecraft:water",
-                    "infinite": true
+                "sc:use_place_block": {
+                    "block": "minecraft:water",
+                    "sound": "bucket.empty.water",
+                    "cost": "none"
                 }
             }))
             .unwrap(),
@@ -1626,9 +1629,10 @@ fn custom_sc_bucket_component_supports_infinite_pour_and_infinite_scoop() {
         table.insert(
             fin_no_return_id,
             serde_json::from_value(serde_json::json!({
-                "sc:bucket": {
-                    "fluid": "minecraft:water",
-                    "infinite": false
+                "sc:use_place_block": {
+                    "block": "minecraft:water",
+                    "sound": "bucket.empty.water",
+                    "cost": "consume"
                 }
             }))
             .unwrap(),
@@ -1712,4 +1716,76 @@ fn custom_sc_bucket_component_supports_infinite_pour_and_infinite_scoop() {
     let slot2 = h.world.get_component::<PlayerInventory>(&player).unwrap().get(2).unwrap();
     assert_eq!(slot2.runtime_id, fin_no_return_id);
     assert_eq!(slot2.count, 1);
+}
+
+#[test]
+fn custom_ultrawarm_dimension_drives_lava_speed_and_water_evaporation_without_dimension_1() {
+    let mut h = TestHarness::new(WorldType::Overworld);
+    // Attach a custom DimensionType that projects onto Overworld (wire_dimension_id=0, leveldb=0)
+    // but declares Nether-like physics capabilities via data-driven flags.
+    {
+        let mut manager = h.world.get_resource_mut::<MinecraftWorldManager>().unwrap();
+        let mut custom_dim = sc_world::dimension::DimensionType::vanilla_overworld();
+        custom_dim.identifier = "custom:volcanic_overworld".to_string();
+        custom_dim.capabilities.ultrawarm = true;
+        custom_dim.capabilities.lava_fast_flow = true;
+        custom_dim.capabilities.lava_flow_push_strength = 0.007;
+        custom_dim.capabilities.water_evaporates = true;
+        let updated = manager
+            .get_world(&h.world_id)
+            .unwrap()
+            .clone()
+            .with_dimension_binding(sc_world::dimension::WorldGroupId::random(), custom_dim);
+        *manager.get_world_mut(&h.world_id).unwrap() = updated;
+    }
+
+    fill_stone_floor(&h.world, &h.world_id, &h.reg, 64, -10..=10, -10..=10);
+    let lava0 = liquid_hash(&h.reg, "minecraft:lava", 0);
+    let air = block_hash(&h.reg, "minecraft:air");
+    push_block_via_queue(&h.world, &h.world_id, BlockPosition::new(0, 65, 0), 0, lava0);
+    h.step_one();
+    h.step_ticks(9);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(1, 65, 0), 0), air);
+    h.step_one();
+    assert_eq!(
+        get_block(&h.world, &h.world_id, BlockPosition::new(1, 65, 0), 0),
+        liquid_hash(&h.reg, "minecraft:flowing_lava", 1),
+        "wire_dimension=0 with lava_fast_flow=true must use fast decay=1, 10-tick lava spread"
+    );
+
+    // Water bucket on stone floor in the same wire_dimension=0 must evaporate + fizz.
+    let water_bucket_id = h.items.runtime_id_by_name("minecraft:water_bucket").unwrap();
+    let empty_bucket_id = h.items.runtime_id_by_name("minecraft:bucket").unwrap();
+    let player = spawn_player(
+        &h.world,
+        &h.world_id,
+        Position::new(0.5, 65.0, -2.5),
+        Rotation::default(),
+        Gamemode::Survival,
+    );
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set(0, ItemStack::new(water_bucket_id, 1));
+        inv.set_selected_slot(0);
+    }
+    let _ = h.drain_intents();
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(5, 64, 0),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: water_bucket_id as i32,
+        click_y: 0.5,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(5, 65, 0), 0), air);
+    assert_eq!(
+        h.world.get_component::<PlayerInventory>(&player).unwrap().get(0).unwrap().runtime_id,
+        empty_bucket_id,
+        "water bucket must evaporate into empty bucket when water_evaporates=true"
+    );
+    let intents = h.drain_intents();
+    assert!(intents.iter().any(|i| matches!(i, NetworkIntent::PlaySound(_))));
+    assert!(intents.iter().any(|i| matches!(i, NetworkIntent::PlayParticle(_))));
 }

@@ -619,14 +619,32 @@ fn player_spawn(world: World, mut event_reader: SCEventReader<PlayerSpawn>) {
                                             .next()
                                     });
                                 minecraft_world.map(|minecraft_world| {
+                                    let gw_id = world
+                                        .get_resource::<sc_game::world::GameWorldMap>()
+                                        .and_then(|map| map.find_by_world(&minecraft_world.world_id));
+                                    let location = gw_id.map(|gw| {
+                                        sc_game::world::EntityLocation::from_world(minecraft_world, gw)
+                                    });
+                                    let profile_domain =
+                                        world_manager.profile_domain_of(&minecraft_world.world_id);
                                     (
                                         minecraft_world.world_id.clone(),
                                         minecraft_world.get_safe_spawn_position(),
+                                        gw_id,
+                                        location,
+                                        profile_domain,
                                     )
                                 })
                             });
 
-                    if let Some((world_id, spawn_position)) = world_info {
+                    let resolved_profile_target = if let Some((
+                        world_id,
+                        spawn_position,
+                        gw_id,
+                        location,
+                        profile_domain,
+                    )) = world_info
+                    {
                         let pos;
                         match nbt.get("Pos").and_then(|v| v.as_list()) {
                             None => {
@@ -666,14 +684,21 @@ fn player_spawn(world: World, mut event_reader: SCEventReader<PlayerSpawn>) {
                             transform.position = Position::new(pos.x, pos.y, pos.z);
                             transform.broadcasted_position = transform.position;
                         }
-                        world.add_component(&entity, world_id);
+                        world.add_component(&entity, world_id.clone());
+                        if let Some(gw_id) = gw_id {
+                            world.add_component(&entity, sc_game::world::PlayerGameWorld(gw_id));
+                        }
+                        if let Some(location) = location {
+                            world.add_component(&entity, location);
+                        }
+                        Some(profile_domain)
                     } else {
                         drop(client_data);
                         let _ = client
                             .disconnect(&t!("console.login.invalid_data"), false)
                             .await;
                         return;
-                    }
+                    };
 
                     // Missing/mistyped achievements and timestamps fall back to defaults.
                     if let Some(achievements) =
@@ -709,6 +734,27 @@ fn player_spawn(world: World, mut event_reader: SCEventReader<PlayerSpawn>) {
                     // write guard first to avoid same-task reentrant deadlock.
                     let display_name = client_data.display_name.clone();
                     drop(client_data);
+
+                    // Restore persisted ProfileDomain inventory/stats/gamemode if saved on disk.
+                    if let Some(profile_domain) = resolved_profile_target {
+                        let rx_opt = world
+                            .get_resource::<sc_game::PlayerProfileStore>()
+                            .and_then(|store| {
+                                store
+                                    .try_submit_load_if_exists(client_xuid, &profile_domain)
+                                    .ok()
+                            });
+                        if let Some(rx) = rx_opt {
+                            if let Ok(Ok(Ok(Some(snap)))) =
+                                tokio::task::spawn_blocking(move || rx.recv()).await
+                            {
+                                snap.apply(&world, &entity);
+                                if force_gamemode {
+                                    client.data.write().gamemode = default_gamemode;
+                                }
+                            }
+                        }
+                    }
 
                     // Create the AdventureSettings component (needed by the update below).
                     if let Some(adventure_settings) = AdventureSettings::new(entity, world.clone())

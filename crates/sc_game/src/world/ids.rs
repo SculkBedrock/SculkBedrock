@@ -23,22 +23,7 @@
 //! work; `GameWorldId` remains the live routing key until the scheduler
 //! migrates to these ids.
 
-/// 已开启世界的物理实例（重开 ⇒ 新 id）。
-///
-/// Physical instance of an opened world (reopen ⇒ new id).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct WorldInstanceId(pub u128);
-
-impl WorldInstanceId {
-    /// 用给定 id 构造。
-    ///
-    /// Constructs from the given id.
-    ///
-    /// - `id`: 实例 id
-    pub fn new(id: u128) -> Self {
-        Self(id)
-    }
-}
+pub use sc_world::dimension::{ProfileDomainId, WorldGroupId, WorldInstanceId};
 
 /// 稳定的存储分片（区块网格 ⇒ 分片，与调度器无关）。
 ///
