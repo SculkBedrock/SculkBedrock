@@ -150,7 +150,7 @@ pub(super) fn break_block(
     }
     let hand = hand_snapshot(world, &request.entity);
     if creative {
-        if !can_destroy_in_creative(world, &request.entity, &hand) {
+        if !can_destroy_in_creative(world, &request.entity) {
             revert_single_block(world, outbox, &request.entity, request.position);
             return;
         }

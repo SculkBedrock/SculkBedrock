@@ -352,9 +352,9 @@ mod tests {
             vetoed
         );
 
-        // 数量必须与规则实测一致（1.26.40）。
+        // 数量必须与规则实测一致（1.26.40 合并后的最新原版实体定义）。
         assert_eq!(mobs.len(), 91, "mob set size drifted from the measured rule");
-        assert_eq!(monsters.len(), 38, "monster set size drifted from the measured rule");
+        assert_eq!(monsters.len(), 39, "monster set size drifted from the measured rule");
         assert_eq!(
             vetoed,
             vec!["minecraft:armor_stand".to_string(), "minecraft:tripod_camera".to_string()],

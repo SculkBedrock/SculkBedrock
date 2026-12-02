@@ -515,4 +515,8 @@ impl ThreeLayerRegionDriver for BuiltinWorldGenerator {
             occupancy_by_target: std::collections::BTreeMap::new(),
         })
     }
+
+    fn decoration_depends_on_occupancy(&self) -> bool {
+        self.layer3.catalog.vanilla.is_none()
+    }
 }

@@ -51,9 +51,23 @@ pub struct ResolvedBiome {
 pub struct QuantizedBox {
     min: [i64; 7],
     max: [i64; 7],
+    /// Precomputed squared distance of dimension 6 (offset) to target 0.
+    offset_sq: i64,
 }
 
 impl QuantizedBox {
+    #[inline]
+    fn compute_offset_sq(min6: i64, max6: i64) -> i64 {
+        let off_d = if 0 > max6 {
+            -max6
+        } else if 0 < min6 {
+            min6
+        } else {
+            0
+        };
+        off_d.saturating_mul(off_d)
+    }
+
     pub fn from_cube(p: &ClimateHyperCube) -> Self {
         let q = |iv: ParameterInterval| -> (i64, i64) {
             let a = (f64::from(iv.min) * f64::from(QUANTIZE_SCALE)).round() as i64;
@@ -70,6 +84,7 @@ impl QuantizedBox {
         Self {
             min: [t0, h0, c0, e0, d0, w0, off],
             max: [t1, h1, c1, e1, d1, w1, off],
+            offset_sq: Self::compute_offset_sq(off, off),
         }
     }
 
@@ -85,34 +100,26 @@ impl QuantizedBox {
             min[i] = a.min[i].min(b.min[i]);
             max[i] = a.max[i].max(b.max[i]);
         }
-        Self { min, max }
+        Self {
+            min,
+            max,
+            offset_sq: Self::compute_offset_sq(min[6], max[6]),
+        }
     }
 
-    #[inline]
-    pub fn distance_sq(&self, target: &TargetPoint) -> i128 {
-        let mut sum = 0i128;
+    /// 64-bit squared distance matching Java `Climate.RTree` (`long`), using
+    /// precomputed `offset_sq` and unrolled branchless clamping.
+    #[inline(always)]
+    pub fn distance_sq(&self, target: &TargetPoint) -> i64 {
+        let mut sum = self.offset_sq;
         for i in 0..6 {
             let v = target.coords[i];
-            let d = if v > self.max[i] {
-                v - self.max[i]
-            } else if v < self.min[i] {
-                self.min[i] - v
-            } else {
-                0
-            };
-            let di = i128::from(d);
-            sum += di * di;
+            let hi = v - self.max[i];
+            let lo = self.min[i] - v;
+            let d = if hi > 0 { hi } else if lo > 0 { lo } else { 0 };
+            sum = sum.wrapping_add(d.wrapping_mul(d));
         }
-        // 第 7 维 offset 对目标点视作 0 的距离平方贡献
-        let off_d = if 0 > self.max[6] {
-            -self.max[6]
-        } else if 0 < self.min[6] {
-            self.min[6]
-        } else {
-            0
-        };
-        let oi = i128::from(off_d);
-        sum + oi * oi
+        sum
     }
 
     #[inline]
@@ -133,7 +140,8 @@ enum RTreeNode {
     },
     SubTree {
         bounds: QuantizedBox,
-        children: Vec<usize>,
+        children: [u32; 6],
+        len: u8,
     },
 }
 
@@ -204,22 +212,31 @@ impl BiomeTree {
             };
         };
 
+        // Every leaf lies inside the root bounding box, so no leaf can ever have
+        // distance_sq strictly less than `lower_bound`. Because traversal updates
+        // `best_leaf` only on strict `<`, reaching `best_dist <= lower_bound`
+        // proves optimality with 100% bit-exact tie-breaking (crucial for sky
+        // quarts where depth < 0 makes every leaf have distance_sq >= depth^2 > 0).
+        let lower_bound = match &self.nodes[root_idx] {
+            RTreeNode::Leaf { bounds, .. } | RTreeNode::SubTree { bounds, .. } => {
+                bounds.distance_sq(target)
+            }
+        };
+
         let mut best_leaf = root_idx;
-        let mut best_dist = i128::MAX;
+        let mut best_dist = i64::MAX;
 
         if let Some(hint_idx) = *last_leaf_hint {
-            if let Some(RTreeNode::Leaf { bounds, .. }) = self.nodes.get(hint_idx) {
+            if let Some(RTreeNode::Leaf { bounds, biome }) = self.nodes.get(hint_idx) {
                 best_leaf = hint_idx;
                 best_dist = bounds.distance_sq(target);
-                if best_dist == 0 {
-                    if let RTreeNode::Leaf { biome, .. } = self.nodes[best_leaf] {
-                        return biome;
-                    }
+                if best_dist <= lower_bound {
+                    return *biome;
                 }
             }
         }
 
-        self.search_node(root_idx, target, &mut best_leaf, &mut best_dist);
+        self.search_node(root_idx, target, lower_bound, &mut best_leaf, &mut best_dist);
         *last_leaf_hint = Some(best_leaf);
         match self.nodes[best_leaf] {
             RTreeNode::Leaf { biome, .. } => biome,
@@ -234,8 +251,9 @@ impl BiomeTree {
         &self,
         idx: usize,
         target: &TargetPoint,
+        lower_bound: i64,
         best_leaf: &mut usize,
-        best_dist: &mut i128,
+        best_dist: &mut i64,
     ) {
         match &self.nodes[idx] {
             RTreeNode::Leaf { bounds, .. } => {
@@ -245,15 +263,27 @@ impl BiomeTree {
                     *best_leaf = idx;
                 }
             }
-            RTreeNode::SubTree { children, .. } => {
-                for &child in children {
-                    let child_bounds = match &self.nodes[child] {
-                        RTreeNode::Leaf { bounds, .. } | RTreeNode::SubTree { bounds, .. } => bounds,
-                    };
-                    if child_bounds.distance_sq(target) < *best_dist {
-                        self.search_node(child, target, best_leaf, best_dist);
-                        if *best_dist == 0 {
-                            return;
+            RTreeNode::SubTree { children, len, .. } => {
+                for &child_u32 in &children[..*len as usize] {
+                    let child = child_u32 as usize;
+                    match &self.nodes[child] {
+                        RTreeNode::Leaf { bounds, .. } => {
+                            let d = bounds.distance_sq(target);
+                            if d < *best_dist {
+                                *best_dist = d;
+                                *best_leaf = child;
+                                if d <= lower_bound {
+                                    return;
+                                }
+                            }
+                        }
+                        RTreeNode::SubTree { bounds, .. } => {
+                            if bounds.distance_sq(target) < *best_dist {
+                                self.search_node(child, target, lower_bound, best_leaf, best_dist);
+                                if *best_dist <= lower_bound {
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -327,9 +357,14 @@ fn build_recursive(nodes: &mut Vec<RTreeNode>, slice: &mut [usize]) -> usize {
         });
         let combined = build_bounds(nodes, slice);
         let new_idx = nodes.len();
+        let mut inline = [0u32; 6];
+        for (slot, &c) in inline.iter_mut().zip(slice.iter()) {
+            *slot = c as u32;
+        }
         nodes.push(RTreeNode::SubTree {
             bounds: combined,
-            children: slice.to_vec(),
+            children: inline,
+            len: slice.len() as u8,
         });
         return new_idx;
     }
@@ -364,9 +399,15 @@ fn build_recursive(nodes: &mut Vec<RTreeNode>, slice: &mut [usize]) -> usize {
 
     let combined = build_bounds(nodes, &children);
     let new_idx = nodes.len();
+    debug_assert!(children.len() <= 6);
+    let mut inline = [0u32; 6];
+    for (slot, &c) in inline.iter_mut().zip(children.iter()) {
+        *slot = c as u32;
+    }
     nodes.push(RTreeNode::SubTree {
         bounds: combined,
-        children,
+        children: inline,
+        len: children.len() as u8,
     });
     new_idx
 }

@@ -352,7 +352,14 @@ impl ChunkBiomeCache {
                 sample_opt_vol(nodes.depth, &mut d_buf);
                 sample_opt_vol(nodes.ridges, &mut w_buf);
 
+                // Preserve PumpkinMC's exact `(section_y, lx, ly, lz)` traversal order so
+                // `last_leaf_hint` tie-breaking matches Mojang/PumpkinMC bit-for-bit.
                 let mut hint = None;
+                let mut prev_coords = [i64::MIN; 6];
+                let mut prev_biome = ResolvedBiome {
+                    dense_idx: 0,
+                    bedrock_id: 1,
+                };
                 for ly_block in (0..count_qy).step_by(4) {
                     let ly_end = (ly_block + 4).min(count_qy);
                     for lx in 1..5usize {
@@ -367,7 +374,15 @@ impl ChunkBiomeCache {
                                     d_buf[v_idx],
                                     w_buf[v_idx],
                                 );
-                                quarts[(lx * 6 + lz) * count_qy + ly] = tree.search(&pt, &mut hint);
+                                let biome = if pt.coords == prev_coords {
+                                    prev_biome
+                                } else {
+                                    let b = tree.search(&pt, &mut hint);
+                                    prev_coords = pt.coords;
+                                    prev_biome = b;
+                                    b
+                                };
+                                quarts[(lx * 6 + lz) * count_qy + ly] = biome;
                             }
                         }
                     }
@@ -387,7 +402,15 @@ impl ChunkBiomeCache {
                                 d_buf[v_idx],
                                 w_buf[v_idx],
                             );
-                            quarts[(lx * 6 + lz) * count_qy + ly] = tree.search(&pt, &mut hint);
+                            let biome = if pt.coords == prev_coords {
+                                prev_biome
+                            } else {
+                                let b = tree.search(&pt, &mut hint);
+                                prev_coords = pt.coords;
+                                prev_biome = b;
+                                b
+                            };
+                            quarts[(lx * 6 + lz) * count_qy + ly] = biome;
                         }
                     }
                 }
@@ -422,11 +445,49 @@ impl ChunkBiomeCache {
         self.quarts[(lx * 6 + lz) * self.count_qy + ly]
     }
 
+    /// 若 `(wx, world_y, wz)` 对应的 8 个 Voronoi Quart 角点同属一个生物群系，直接返回该群系而无需执行 LCG 抖动。
+    #[inline(always)]
+    fn uniform_voronoi_biome(&self, wx: i32, world_y: i32, wz: i32) -> Option<ResolvedBiome> {
+        let qx = (wx - 2) >> 2;
+        let qy = (world_y - 2) >> 2;
+        let qz = (wz - 2) >> 2;
+        let base_qx = (self.chunk_x << 2) - 1;
+        let base_qz = (self.chunk_z << 2) - 1;
+        let max_qy = self.count_qy as i32 - 1;
+        let lx0 = (qx - base_qx).clamp(0, 5) as usize;
+        let lx1 = (qx + 1 - base_qx).clamp(0, 5) as usize;
+        let lz0 = (qz - base_qz).clamp(0, 5) as usize;
+        let lz1 = (qz + 1 - base_qz).clamp(0, 5) as usize;
+        let ly0 = (qy - self.min_qy).clamp(0, max_qy) as usize;
+        let ly1 = (qy + 1 - self.min_qy).clamp(0, max_qy) as usize;
+        let c = self.count_qy;
+        let i00 = (lx0 * 6 + lz0) * c;
+        let i01 = (lx0 * 6 + lz1) * c;
+        let i10 = (lx1 * 6 + lz0) * c;
+        let i11 = (lx1 * 6 + lz1) * c;
+        let b0 = self.quarts[i00 + ly0];
+        if b0 == self.quarts[i00 + ly1]
+            && b0 == self.quarts[i01 + ly0]
+            && b0 == self.quarts[i01 + ly1]
+            && b0 == self.quarts[i10 + ly0]
+            && b0 == self.quarts[i10 + ly1]
+            && b0 == self.quarts[i11 + ly0]
+            && b0 == self.quarts[i11 + ly1]
+        {
+            Some(b0)
+        } else {
+            None
+        }
+    }
+
     /// 方块精度 Voronoi 采样得到确定性群系（供 SurfaceRule & Chunk::biomes 共用）。
     #[inline]
     pub fn biome_at_block(&self, local_x: u8, world_y: i32, local_z: u8) -> ResolvedBiome {
         let wx = (self.chunk_x << 4) + i32::from(local_x);
         let wz = (self.chunk_z << 4) + i32::from(local_z);
+        if let Some(uniform) = self.uniform_voronoi_biome(wx, world_y, wz) {
+            return uniform;
+        }
         let (qx, qy, qz) = zoom_biome_quart_coord(self.biome_seed, wx, world_y, wz);
         self.quart_at(qx, qy, qz)
     }
@@ -442,6 +503,9 @@ impl ChunkBiomeCache {
     ) -> ResolvedBiome {
         let wx = (self.chunk_x << 4) + i32::from(local_x);
         let wz = (self.chunk_z << 4) + i32::from(local_z);
+        if let Some(uniform) = self.uniform_voronoi_biome(wx, world_y, wz) {
+            return uniform;
+        }
         let (qx, qy, qz) = zoom_biome_quart_coord_cached(cache, self.biome_seed, wx, world_y, wz);
         self.quart_at(qx, qy, qz)
     }

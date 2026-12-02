@@ -93,7 +93,7 @@ fn eval_candidate(
 
     let mut min_fitness = i128::MAX;
     for b in boxes {
-        min_fitness = min_fitness.min(b.distance_sq(&zero_depth));
+        min_fitness = min_fitness.min(i128::from(b.distance_sq(&zero_depth)));
     }
     let dist_bias = i128::from(block_x) * i128::from(block_x)
         + i128::from(block_z) * i128::from(block_z);

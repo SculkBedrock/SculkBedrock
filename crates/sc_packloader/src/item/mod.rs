@@ -22,7 +22,7 @@ use serde_inline_default::serde_inline_default;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-pub use crate::item::component::DurabilityCosts;
+pub use crate::item::component::{Bucket, DurabilityCosts, Sword};
 pub use spawn_egg::{SpawnEggProfile, SpawnEggTable};
 pub use wear::{WearProfile, WearTable};
 
@@ -139,10 +139,12 @@ components_export![
     Wearable = "minecraft:wearable",
     //SC Components
     RuntimeID = "sc:runtime_id",
+    Bucket = "sc:bucket",
     CanPlaceOn = "sc:can_place_on",
     CanDestroy = "sc:can_destroy",
     DurabilityCosts = "sc:durability_costs",
     SpawnEgg = "sc:spawn_egg",
+    Sword = "sc:sword",
 ];
 
 impl ItemComponents {
@@ -1232,7 +1234,7 @@ mod tests {
         assert_eq!(components.use_duration_ticks(), Some(32));
 
         let honey = parse_item(include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla_1.14/items/honey_bottle.json"
+            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/honey_bottle.json"
         ));
         let components = honey.components.as_ref().expect("honey components");
         let food = components.get::<Food>().expect("honey food parses");
@@ -1289,7 +1291,7 @@ mod tests {
     fn data_driven_item_still_ships_durability() {
         // Shipped JSON is JSONC; strip comments exactly like the pack loader does.
         let raw = include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla_1.21.130/items/diamond_spear.json"
+            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/diamond_spear.json"
         );
         let item = match serde_json::from_reader::<_, MinecraftJsonDeserializer>(
             json_comments::StripComments::new(raw.as_bytes()),
@@ -1530,10 +1532,156 @@ mod tests {
             .expect("apple food by network runtime id");
         assert_eq!(food.nutrition, 4);
         assert!((food.saturation_modifier.ratio() - 0.3).abs() < 1e-6);
-        // 苹果最终生效的是 `vanilla_1.20.50` 定义：时长写在
+        // 苹果最终生效的是 merged vanilla 定义：时长写在
         // `minecraft:use_modifiers.use_duration = 1.6`（秒）里。
         assert_eq!(table.use_duration_ticks(apple), Some(32));
         // The packet-side identity must agree: sc_item's ItemRegistry uses the same id space.
         assert_eq!(apple, 285, "apple is item id 285 on the wire");
+
+        // Verify real vanilla pack sc:bucket + minecraft:fuel + sc:sword definitions load cleanly.
+        let empty_bucket_id = manager
+            .get_runtime_id("minecraft:bucket")
+            .expect("bucket runtime id") as u16;
+        let empty_bucket = table
+            .get::<crate::item::component::Bucket>(empty_bucket_id)
+            .expect("empty bucket sc:bucket");
+        assert_eq!(empty_bucket.fluid, None);
+        assert!(!empty_bucket.infinite);
+        assert_eq!(
+            empty_bucket.fills.get("water").map(String::as_str),
+            Some("minecraft:water_bucket")
+        );
+        assert_eq!(
+            empty_bucket.fills.get("lava").map(String::as_str),
+            Some("minecraft:lava_bucket")
+        );
+
+        let water_bucket_id = manager
+            .get_runtime_id("minecraft:water_bucket")
+            .expect("water_bucket runtime id") as u16;
+        let water_bucket = table
+            .get::<crate::item::component::Bucket>(water_bucket_id)
+            .expect("water_bucket sc:bucket");
+        assert_eq!(water_bucket.fluid.as_deref(), Some("minecraft:water"));
+        assert_eq!(
+            water_bucket.empty_bucket.as_deref(),
+            Some("minecraft:bucket")
+        );
+
+        let lava_bucket_id = manager
+            .get_runtime_id("minecraft:lava_bucket")
+            .expect("lava_bucket runtime id") as u16;
+        let lava_bucket = table
+            .get::<crate::item::component::Bucket>(lava_bucket_id)
+            .expect("lava_bucket sc:bucket");
+        assert_eq!(lava_bucket.fluid.as_deref(), Some("minecraft:lava"));
+        assert_eq!(lava_bucket.empty_bucket.as_deref(), Some("minecraft:bucket"));
+        assert!(table.has::<crate::item::component::Fuel>(lava_bucket_id));
+
+        for sword_name in [
+            "minecraft:wooden_sword",
+            "minecraft:stone_sword",
+            "minecraft:copper_sword",
+            "minecraft:iron_sword",
+            "minecraft:golden_sword",
+            "minecraft:diamond_sword",
+            "minecraft:netherite_sword",
+        ] {
+            let sid = manager
+                .get_runtime_id(sword_name)
+                .unwrap_or_else(|| panic!("{sword_name} runtime id")) as u16;
+            assert_eq!(
+                table.get::<crate::item::component::Sword>(sid),
+                Some(crate::item::component::Sword(true)),
+                "{sword_name} must declare sc:sword"
+            );
+        }
+    }
+
+    #[test]
+    fn sc_bucket_and_sword_parse_and_never_leak_to_network_nbt() {
+        let empty = parse_item(
+            r#"{
+                "format_version": "1.21.100",
+                "minecraft:item": {
+                    "description": { "identifier": "test:custom_bucket" },
+                    "components": {
+                        "sc:bucket": {
+                            "infinite": false,
+                            "fills": { "water": "test:custom_water_bucket" }
+                        }
+                    }
+                }
+            }"#,
+        );
+        let comps = empty.components.as_ref().unwrap();
+        let b = comps.get::<Bucket>().expect("sc:bucket parses");
+        assert_eq!(b.fluid, None);
+        assert!(!b.infinite);
+        assert_eq!(b.fills.get("water").map(String::as_str), Some("test:custom_water_bucket"));
+        let empty_net = empty.to_network_component_tag();
+        if let Some(NbtValue::Compound(net_comps)) = empty_net.get("components") {
+            assert!(!net_comps.contains_key("sc:bucket"));
+        }
+
+        let inf_lava = parse_item(
+            r#"{
+                "format_version": "1.21.100",
+                "minecraft:item": {
+                    "description": { "identifier": "test:inf_lava_bucket" },
+                    "components": {
+                        "minecraft:fuel": { "duration": 1000.0 },
+                        "sc:bucket": {
+                            "fluid": "minecraft:lava",
+                            "infinite": true
+                        }
+                    }
+                }
+            }"#,
+        );
+        let ic = inf_lava.components.as_ref().unwrap();
+        let ib = ic.get::<Bucket>().expect("infinite bucket parses");
+        assert_eq!(ib.fluid.as_deref(), Some("minecraft:lava"));
+        assert!(ib.infinite);
+        assert_eq!(ib.empty_bucket, None);
+        let net_comps = inf_lava
+            .to_network_component_tag()
+            .get("components")
+            .unwrap()
+            .as_compound()
+            .unwrap()
+            .clone();
+        assert!(!net_comps.contains_key("sc:bucket"));
+
+        let sword_bool = parse_item(
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:item": {
+                    "description": { "identifier": "test:blade" },
+                    "components": { "sc:sword": true }
+                }
+            }"#,
+        );
+        assert_eq!(
+            sword_bool.components.as_ref().unwrap().get::<Sword>(),
+            Some(Sword(true))
+        );
+        let sword_obj = parse_item(
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:item": {
+                    "description": { "identifier": "test:hilt" },
+                    "components": { "sc:sword": {} }
+                }
+            }"#,
+        );
+        assert_eq!(
+            sword_obj.components.as_ref().unwrap().get::<Sword>(),
+            Some(Sword(true))
+        );
+        assert!(sword_bool
+            .to_network_component_tag()
+            .get("components")
+            .is_none());
     }
 }

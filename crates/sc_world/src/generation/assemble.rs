@@ -89,14 +89,26 @@ pub fn assemble_final_candidate_with_counter(
         std::collections::HashMap::new();
     let dict = crate::block_dictionary::BlockStateDictionary::global();
 
-    // 3. Apply block writes in order
+    // 3. Apply block writes in order (zero-copy when fragment writes are already sorted)
+    let mut sort_scratch: Vec<crate::generation::owner::FragmentBlockWrite> = Vec::new();
     for frag in sorted_fragments {
-        let mut sorted_writes = frag.writes.clone();
-        sorted_writes.sort_unstable_by_key(|w| (w.local_x, w.y, w.local_z, w.layer));
+        let already_sorted = frag.writes.windows(2).all(|pair| {
+            let a = &pair[0];
+            let b = &pair[1];
+            (a.local_x, a.y, a.local_z, a.layer) <= (b.local_x, b.y, b.local_z, b.layer)
+        });
+        let writes_slice: &[crate::generation::owner::FragmentBlockWrite] = if already_sorted {
+            &frag.writes
+        } else {
+            sort_scratch.clear();
+            sort_scratch.extend_from_slice(&frag.writes);
+            sort_scratch.sort_unstable_by_key(|w| (w.local_x, w.y, w.local_z, w.layer));
+            &sort_scratch
+        };
         let is_deco = frag.fragment_id.feature.stage == crate::generation::identity::GenerationStage::Decoration;
         let frag_origin = frag.fragment_id.feature.origin;
 
-        for w in sorted_writes {
+        for &w in writes_slice {
             if w.local_x >= 16 || w.local_z >= 16 || w.y < base.min_y || w.y > base.max_y {
                 return Err(GenerationContractError::InvalidConfiguration(format!(
                     "fragment block write out of bounds at local ({}, {}, {})",

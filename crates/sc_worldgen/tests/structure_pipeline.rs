@@ -75,13 +75,13 @@ fn structure_planner_random_spread_and_concentric_rings_invariants() {
 fn parses_real_vanilla_mcstructure_and_jigsaw_pack_assets() {
     let bp = pack_root().join("behavior_packs");
     let mcstruct_path =
-        bp.join("vanilla_1.26.30/structures/sulfur_spring/sulfur_spring_small_1.mcstructure");
+        bp.join("vanilla/structures/sulfur_spring/sulfur_spring_small_1.mcstructure");
     let bytes = std::fs::read(&mcstruct_path).expect("read sulfur_spring .mcstructure");
     let tpl = StructureTemplate::parse_bytes(&bytes).expect("parse Bedrock .mcstructure NBT");
     assert!(!tpl.blocks.is_empty(), "sulfur spring template must contain blocks");
 
     let mut set_map = BTreeMap::new();
-    let tr_set = bp.join("vanilla_1.19.80/worldgen/structure_sets/trail_ruins.json");
+    let tr_set = bp.join("vanilla/worldgen/structure_sets/trail_ruins.json");
     set_map.insert(
         "trail_ruins".to_string(),
         std::fs::read(&tr_set).expect("read trail_ruins structure_set"),
@@ -121,10 +121,10 @@ fn structure_solver_enforces_missing_dependency_and_projects_fragments() {
     let pack = WorldgenPackSources {
         biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
         worldgen_structures: load_json_tree(
-            &pack_root().join("behavior_packs/vanilla_1.19.80/worldgen/structures"),
+            &pack_root().join("behavior_packs/vanilla/worldgen/structures"),
         ),
         worldgen_structure_sets: load_json_tree(
-            &pack_root().join("behavior_packs/vanilla_1.19.80/worldgen/structure_sets"),
+            &pack_root().join("behavior_packs/vanilla/worldgen/structure_sets"),
         ),
         ..Default::default()
     };

@@ -187,6 +187,19 @@ impl BlockProcessState {
         max_stack: u16,
         fuel_remainder: Option<&ItemStack>,
     ) -> crate::furnace::TickOutcome {
+        self.advance_with_fuel_policy(output, fuel_ticks, max_stack, true, fuel_remainder)
+    }
+
+    /// Component-driven furnace tick: when `consume_fuel_item` is `false` (e.g. an infinite fuel
+    /// bucket), the fuel slot stack stays untouched while still starting burn for `fuel_ticks`.
+    pub fn advance_with_fuel_policy(
+        &self,
+        output: Option<&ItemStack>,
+        fuel_ticks: u32,
+        max_stack: u16,
+        consume_fuel_item: bool,
+        fuel_remainder: Option<&ItemStack>,
+    ) -> crate::furnace::TickOutcome {
         use crate::furnace::TickOutcome;
         let mut data = self.inner.write();
         let was_burning = data.burn_remaining > 0;
@@ -209,12 +222,14 @@ impl BlockProcessState {
         if data.burn_remaining == 0 && can_smelt && fuel_ticks > 0 {
             if let Some(fuel) = fuel {
                 if !data.slots[fuel].is_empty() {
-                    data.slots[fuel].count = data.slots[fuel].count.saturating_sub(1);
-                    if data.slots[fuel].count == 0 {
-                        if let Some(rem) = fuel_remainder {
-                            data.slots[fuel] = rem.clone();
-                        } else {
-                            data.slots[fuel].clear_if_empty();
+                    if consume_fuel_item {
+                        data.slots[fuel].count = data.slots[fuel].count.saturating_sub(1);
+                        if data.slots[fuel].count == 0 {
+                            if let Some(rem) = fuel_remainder {
+                                data.slots[fuel] = rem.clone();
+                            } else {
+                                data.slots[fuel].clear_if_empty();
+                            }
                         }
                     }
                     // 参照 PowerNukkitX `BlockEntityFurnace::checkFuel`：

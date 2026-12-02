@@ -167,6 +167,7 @@ impl BaseSnapshot {
     /// 读取局部坐标处的方块（第 0 层）。
     ///
     /// Read block at local coordinates (layer 0).
+    #[inline]
     pub fn block_at(&self, local_x: u8, world_y: i32, local_z: u8) -> BlockRuntimeId {
         self.chunk
             .block_at(local_x, world_y, local_z)
@@ -176,12 +177,13 @@ impl BaseSnapshot {
     /// 读取局部坐标处的生物群系。
     ///
     /// Read biome at local coordinates.
+    #[inline]
     pub fn biome_at(&self, local_x: u8, world_y: i32, local_z: u8) -> u32 {
         let section = match self.chunk.section_of(world_y) {
             Some(s) => s,
             None => return 0,
         };
-        let sub_y = (world_y.rem_euclid(16)) as u8;
+        let sub_y = (world_y & 15) as u8;
         // Bedrock PalettedBiomeStorage shares XZY linear layout with PalettedBlockStorage.
         let index = ((local_x as usize) << 8) | ((local_z as usize) << 4) | (sub_y as usize);
         self.chunk
@@ -194,6 +196,7 @@ impl BaseSnapshot {
     /// 读取局部坐标处的基础表面高度。
     ///
     /// Read preliminary base surface height at local coordinates.
+    #[inline]
     pub fn surface_height_at(&self, local_x: u8, local_z: u8) -> i32 {
         let idx = ((local_x as usize) << 4) | (local_z as usize);
         self.height_map[idx]
@@ -232,6 +235,12 @@ pub struct GenerationView {
     max_y: i32,
     out_of_bounds_block: BlockRuntimeId,
     snapshots: BTreeMap<(i32, i32), Arc<BaseSnapshot>>,
+    /// O(1) flat lookup grid (PumpkinMC `Cache`-style) mirroring `snapshots` when compact.
+    grid_min_x: i32,
+    grid_min_z: i32,
+    grid_w: usize,
+    grid_h: usize,
+    grid: Vec<Option<Arc<BaseSnapshot>>>,
 }
 
 impl GenerationView {
@@ -254,6 +263,11 @@ impl GenerationView {
             max_y,
             out_of_bounds_block,
             snapshots: BTreeMap::new(),
+            grid_min_x: 0,
+            grid_min_z: 0,
+            grid_w: 0,
+            grid_h: 0,
+            grid: Vec::new(),
         }
     }
 
@@ -281,7 +295,46 @@ impl GenerationView {
         for snap in snapshots {
             view.insert_snapshot(snap)?;
         }
+        view.rebuild_flat_grid();
         Ok(view)
+    }
+
+    fn rebuild_flat_grid(&mut self) {
+        if self.snapshots.is_empty() {
+            self.grid.clear();
+            self.grid_w = 0;
+            self.grid_h = 0;
+            return;
+        }
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_z = i32::MAX;
+        let mut max_z = i32::MIN;
+        for &(cx, cz) in self.snapshots.keys() {
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_z = min_z.min(cz);
+            max_z = max_z.max(cz);
+        }
+        let w = (i64::from(max_x) - i64::from(min_x) + 1) as usize;
+        let h = (i64::from(max_z) - i64::from(min_z) + 1) as usize;
+        // Bound flat grid to reasonable local halo sizes (up to 33x33 = 1089 slots).
+        if w == 0 || h == 0 || w.saturating_mul(h) > 1089 {
+            self.grid.clear();
+            self.grid_w = 0;
+            self.grid_h = 0;
+            return;
+        }
+        let mut grid = vec![None; w * h];
+        for (&(cx, cz), snap) in &self.snapshots {
+            let idx = (cx - min_x) as usize * h + (cz - min_z) as usize;
+            grid[idx] = Some(Arc::clone(snap));
+        }
+        self.grid_min_x = min_x;
+        self.grid_min_z = min_z;
+        self.grid_w = w;
+        self.grid_h = h;
+        self.grid = grid;
     }
 
     /// 校验维度、实例、指纹与垂直边界后，将快照插入视图。
@@ -315,6 +368,18 @@ impl GenerationView {
         }
 
         let key = (snapshot.chunk_position.x, snapshot.chunk_position.z);
+        if self.grid_w > 0 {
+            let dx = key.0.wrapping_sub(self.grid_min_x) as usize;
+            let dz = key.1.wrapping_sub(self.grid_min_z) as usize;
+            if dx < self.grid_w && dz < self.grid_h {
+                self.grid[dx * self.grid_h + dz] = Some(Arc::clone(&snapshot));
+            } else {
+                // Out of current grid bounds; drop fast grid so fallback reads BTreeMap accurately.
+                self.grid.clear();
+                self.grid_w = 0;
+                self.grid_h = 0;
+            }
+        }
         self.snapshots.insert(key, snapshot);
         Ok(())
     }
@@ -343,14 +408,24 @@ impl GenerationView {
     /// 视图是否包含区块 (cx, cz) 的已准备快照。
     ///
     /// Whether the view contains a prepared snapshot for chunk (cx, cz).
+    #[inline]
     pub fn contains_chunk(&self, chunk_x: i32, chunk_z: i32) -> bool {
-        self.snapshots.contains_key(&(chunk_x, chunk_z))
+        self.snapshot(chunk_x, chunk_z).is_some()
     }
 
-    /// 查找区块 (cx, cz) 的快照。
+    /// 查找区块 (cx, cz) 的快照（优先走 O(1) 扁平网格，越界回退 BTreeMap）。
     ///
     /// Looks up a snapshot for chunk (cx, cz).
+    #[inline]
     pub fn snapshot(&self, chunk_x: i32, chunk_z: i32) -> Option<&Arc<BaseSnapshot>> {
+        if self.grid_w != 0 {
+            let dx = chunk_x.wrapping_sub(self.grid_min_x) as usize;
+            let dz = chunk_z.wrapping_sub(self.grid_min_z) as usize;
+            if dx < self.grid_w && dz < self.grid_h {
+                return self.grid[dx * self.grid_h + dz].as_ref();
+            }
+            return None;
+        }
         self.snapshots.get(&(chunk_x, chunk_z))
     }
 
@@ -374,6 +449,7 @@ impl GenerationView {
     /// - If the target chunk is absent from the snapshot set, returns
     ///   [`GenerationContractError::MissingDependency`].
     /// - If present, returns `Ok(block_runtime_id)` from the real snapshot.
+    #[inline]
     pub fn block_at(
         &self,
         world_x: i32,
@@ -384,10 +460,10 @@ impl GenerationView {
             return Ok(self.out_of_bounds_block);
         }
 
-        let chunk_x = world_x.div_euclid(16);
-        let chunk_z = world_z.div_euclid(16);
+        let chunk_x = world_x >> 4;
+        let chunk_z = world_z >> 4;
 
-        let snapshot = self.snapshots.get(&(chunk_x, chunk_z)).ok_or_else(|| {
+        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or_else(|| {
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x,
@@ -396,24 +472,25 @@ impl GenerationView {
             }
         })?;
 
-        let local_x = world_x.rem_euclid(16) as u8;
-        let local_z = world_z.rem_euclid(16) as u8;
+        let local_x = (world_x & 15) as u8;
+        let local_z = (world_z & 15) as u8;
         Ok(snapshot.block_at(local_x, world_y, local_z))
     }
 
     /// 读取任意世界坐标处的生物群系。
     ///
     /// Reads a biome at arbitrary world coordinates.
+    #[inline]
     pub fn biome_at(
         &self,
         world_x: i32,
         world_y: i32,
         world_z: i32,
     ) -> Result<u32, GenerationContractError> {
-        let chunk_x = world_x.div_euclid(16);
-        let chunk_z = world_z.div_euclid(16);
+        let chunk_x = world_x >> 4;
+        let chunk_z = world_z >> 4;
 
-        let snapshot = self.snapshots.get(&(chunk_x, chunk_z)).ok_or_else(|| {
+        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or_else(|| {
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x,
@@ -422,23 +499,24 @@ impl GenerationView {
             }
         })?;
 
-        let local_x = world_x.rem_euclid(16) as u8;
-        let local_z = world_z.rem_euclid(16) as u8;
+        let local_x = (world_x & 15) as u8;
+        let local_z = (world_z & 15) as u8;
         Ok(snapshot.biome_at(local_x, world_y, local_z))
     }
 
     /// 读取任意世界 (x, z) 坐标处的基础表面高度。
     ///
     /// Reads preliminary surface height at arbitrary world (x, z) coordinates.
+    #[inline]
     pub fn surface_height_at(
         &self,
         world_x: i32,
         world_z: i32,
     ) -> Result<i32, GenerationContractError> {
-        let chunk_x = world_x.div_euclid(16);
-        let chunk_z = world_z.div_euclid(16);
+        let chunk_x = world_x >> 4;
+        let chunk_z = world_z >> 4;
 
-        let snapshot = self.snapshots.get(&(chunk_x, chunk_z)).ok_or_else(|| {
+        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or_else(|| {
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x,
@@ -447,8 +525,8 @@ impl GenerationView {
             }
         })?;
 
-        let local_x = world_x.rem_euclid(16) as u8;
-        let local_z = world_z.rem_euclid(16) as u8;
+        let local_x = (world_x & 15) as u8;
+        let local_z = (world_z & 15) as u8;
         Ok(snapshot.surface_height_at(local_x, local_z))
     }
 }

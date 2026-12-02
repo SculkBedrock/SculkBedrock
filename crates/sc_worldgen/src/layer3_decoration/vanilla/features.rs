@@ -392,117 +392,170 @@ fn vein_part(
     vertical_size: i32,
 ) -> bool {
     let j = cfg.size;
-    if j <= 0 {
+    if j <= 0 || cfg.targets.is_empty() {
         return false;
     }
+    thread_local! {
+        static ORE_BITSET: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ORE_DS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let empty_props = std::collections::BTreeMap::new();
+    let mut target_rids: [sc_world::chunk::BlockRuntimeId; 8] =
+        [sc_world::chunk::BlockRuntimeId(0); 8];
+    let mut target_rids_overflow: Vec<sc_world::chunk::BlockRuntimeId> = Vec::new();
+    if cfg.targets.len() <= 8 {
+        for (idx, t) in cfg.targets.iter().enumerate() {
+            target_rids[idx] = resolve_state(&t.state, &empty_props);
+        }
+    } else {
+        target_rids_overflow = cfg
+            .targets
+            .iter()
+            .map(|t| resolve_state(&t.state, &empty_props))
+            .collect();
+    }
+
+    let bitset_bits = (horizontal_size * vertical_size * horizontal_size).max(0) as usize;
+    let bitset_words = (bitset_bits + 63) >> 6;
+    let ds_len = (j * 4) as usize;
     let mut placed = 0;
-    let bitset_size = (horizontal_size * vertical_size * horizontal_size).max(0) as usize;
-    let mut bit_set = vec![false; bitset_size];
-    let mut ds = vec![0.0f64; (j * 4) as usize];
-    for k in 0..j {
-        let f = k as f32 / j as f32;
-        let d = lerp(f as f64, start_x, end_x);
-        let e = lerp(f as f64, start_y, end_y);
-        let g = lerp(f as f64, start_z, end_z);
-        let h = rng.next_f64() * j as f64 / 16.0;
-        // 原版 `Mth.midpoint((Mth.sin(PI*f) + 1) * h, 1.0)`（使用 65536 项查表正弦）。
-        let l = f64::midpoint((mc_sin(std::f32::consts::PI * f) + 1.0) as f64 * h, 1.0);
-        ds[k as usize * 4] = d;
-        ds[k as usize * 4 + 1] = e;
-        ds[k as usize * 4 + 2] = g;
-        ds[k as usize * 4 + 3] = l;
-    }
-    for k in 0..(j - 1) {
-        if ds[k as usize * 4 + 3] <= 0.0 {
-            continue;
-        }
-        for m in (k + 1)..j {
-            if ds[m as usize * 4 + 3] <= 0.0 {
-                continue;
+
+    ORE_BITSET.with(|bs_cell| {
+        ORE_DS.with(|ds_cell| {
+            let mut bit_set = bs_cell.borrow_mut();
+            bit_set.clear();
+            bit_set.resize(bitset_words, 0u64);
+            let mut ds = ds_cell.borrow_mut();
+            ds.clear();
+            ds.resize(ds_len, 0.0f64);
+
+            for k in 0..j {
+                let f = k as f32 / j as f32;
+                let d = lerp(f as f64, start_x, end_x);
+                let e = lerp(f as f64, start_y, end_y);
+                let g = lerp(f as f64, start_z, end_z);
+                let h = rng.next_f64() * j as f64 / 16.0;
+                // 原版 `Mth.midpoint((Mth.sin(PI*f) + 1) * h, 1.0)`（使用 65536 项查表正弦）。
+                let l = f64::midpoint((mc_sin(std::f32::consts::PI * f) + 1.0) as f64 * h, 1.0);
+                let base = k as usize * 4;
+                ds[base] = d;
+                ds[base + 1] = e;
+                ds[base + 2] = g;
+                ds[base + 3] = l;
             }
-            let h_val = ds[k as usize * 4 + 3] - ds[m as usize * 4 + 3];
-            let d_val = ds[k as usize * 4] - ds[m as usize * 4];
-            let e_val = ds[k as usize * 4 + 1] - ds[m as usize * 4 + 1];
-            let g_val = ds[k as usize * 4 + 2] - ds[m as usize * 4 + 2];
-            if h_val * h_val > d_val * d_val + e_val * e_val + g_val * g_val {
-                if h_val > 0.0 {
-                    ds[m as usize * 4 + 3] = -1.0;
+            for k in 0..(j - 1) {
+                let kb = k as usize * 4;
+                if ds[kb + 3] <= 0.0 {
                     continue;
                 }
-                ds[k as usize * 4 + 3] = -1.0;
+                for m in (k + 1)..j {
+                    let mb = m as usize * 4;
+                    if ds[mb + 3] <= 0.0 {
+                        continue;
+                    }
+                    let h_val = ds[kb + 3] - ds[mb + 3];
+                    let d_val = ds[kb] - ds[mb];
+                    let e_val = ds[kb + 1] - ds[mb + 1];
+                    let g_val = ds[kb + 2] - ds[mb + 2];
+                    if h_val * h_val > d_val * d_val + e_val * e_val + g_val * g_val {
+                        if h_val > 0.0 {
+                            ds[mb + 3] = -1.0;
+                            continue;
+                        }
+                        ds[kb + 3] = -1.0;
+                    }
+                }
             }
-        }
-    }
-    for m_idx in 0..j {
-        let d_val = ds[m_idx as usize * 4 + 3];
-        if d_val < 0.0 {
-            continue;
-        }
-        let e_val = ds[m_idx as usize * 4];
-        let g_val = ds[m_idx as usize * 4 + 1];
-        let h_val = ds[m_idx as usize * 4 + 2];
-        let n_bound = ((e_val - d_val).floor() as i32).max(x_bound);
-        let o_bound = ((g_val - d_val).floor() as i32).max(y_bound);
-        let p_bound = ((h_val - d_val).floor() as i32).max(z_bound);
-        let q_bound = ((e_val + d_val).floor() as i32).max(n_bound);
-        let r_bound = ((g_val + d_val).floor() as i32).max(o_bound);
-        let s_bound = ((h_val + d_val).floor() as i32).max(p_bound);
-        for t_val in n_bound..=q_bound {
-            let u_val = (t_val as f64 + 0.5 - e_val) / d_val;
-            if u_val * u_val >= 1.0 {
-                continue;
-            }
-            for v_val in o_bound..=r_bound {
-                let w_val = (v_val as f64 + 0.5 - g_val) / d_val;
-                if u_val * u_val + w_val * w_val >= 1.0 {
+            let hv_stride = horizontal_size * vertical_size;
+            for m_idx in 0..j {
+                let mb = m_idx as usize * 4;
+                let d_val = ds[mb + 3];
+                if d_val < 0.0 {
                     continue;
                 }
-                let base_idx = (t_val - x_bound) + (v_val - y_bound) * horizontal_size;
-                for aa_val in p_bound..=s_bound {
-                    let ab_val = (aa_val as f64 + 0.5 - h_val) / d_val;
-                    if u_val * u_val + w_val * w_val + ab_val * ab_val >= 1.0 {
+                let e_val = ds[mb];
+                let g_val = ds[mb + 1];
+                let h_val = ds[mb + 2];
+                let n_bound = ((e_val - d_val).floor() as i32).max(x_bound);
+                let o_bound = ((g_val - d_val).floor() as i32).max(y_bound);
+                let p_bound = ((h_val - d_val).floor() as i32).max(z_bound);
+                let q_bound = ((e_val + d_val).floor() as i32).max(n_bound);
+                let r_bound = ((g_val + d_val).floor() as i32).max(o_bound);
+                let s_bound = ((h_val + d_val).floor() as i32).max(p_bound);
+                for t_val in n_bound..=q_bound {
+                    let u_val = (t_val as f64 + 0.5 - e_val) / d_val;
+                    let u2 = u_val * u_val;
+                    if u2 >= 1.0 {
                         continue;
                     }
-                    if access.out_of_height(v_val) {
-                        continue;
-                    }
-                    let ac = (base_idx + (aa_val - z_bound) * horizontal_size * vertical_size)
-                        as usize;
-                    if ac >= bit_set.len() || bit_set[ac] {
-                        continue;
-                    }
-                    bit_set[ac] = true;
-                    let p = (t_val, v_val, aa_val);
-                    for target in &cfg.targets {
-                        if should_place_ore(
-                            cfg.discard_chance_on_air_exposure,
-                            access,
-                            tags,
-                            rng,
-                            target,
-                            p,
-                        ) {
-                            access.set(p.0, p.1, p.2, resolve_state(&target.state, &Default::default()));
-                            placed += 1;
-                            break;
+                    let tx_off = t_val - x_bound;
+                    for v_val in o_bound..=r_bound {
+                        if access.out_of_height(v_val) {
+                            continue;
+                        }
+                        let w_val = (v_val as f64 + 0.5 - g_val) / d_val;
+                        let uw2 = u2 + w_val * w_val;
+                        if uw2 >= 1.0 {
+                            continue;
+                        }
+                        let base_idx = tx_off + (v_val - y_bound) * horizontal_size;
+                        for aa_val in p_bound..=s_bound {
+                            let ab_val = (aa_val as f64 + 0.5 - h_val) / d_val;
+                            if uw2 + ab_val * ab_val >= 1.0 {
+                                continue;
+                            }
+                            let ac = (base_idx + (aa_val - z_bound) * hv_stride) as usize;
+                            if ac >= bitset_bits {
+                                continue;
+                            }
+                            let word = ac >> 6;
+                            let mask = 1u64 << (ac & 63);
+                            if (bit_set[word] & mask) != 0 {
+                                continue;
+                            }
+                            bit_set[word] |= mask;
+                            let p = (t_val, v_val, aa_val);
+                            let cur_block = access.get(p.0, p.1, p.2);
+                            for (t_idx, target) in cfg.targets.iter().enumerate() {
+                                if should_place_ore_rid(
+                                    cfg.discard_chance_on_air_exposure,
+                                    access,
+                                    cur_block,
+                                    tags,
+                                    rng,
+                                    target,
+                                    p,
+                                ) {
+                                    let ore_rid = if cfg.targets.len() <= 8 {
+                                        target_rids[t_idx]
+                                    } else {
+                                        target_rids_overflow[t_idx]
+                                    };
+                                    access.set(p.0, p.1, p.2, ore_rid);
+                                    placed += 1;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
+        });
+    });
     placed > 0
 }
 
-fn should_place_ore(
+#[inline]
+fn should_place_ore_rid(
     discard_chance: f32,
     access: &FeatureAccess<'_>,
+    cur_block: sc_world::chunk::BlockRuntimeId,
     tags: &BlockTags,
     rng: &mut ChunkRandom,
     target: &crate::layer3_decoration::vanilla::ir::OreTarget,
     pos: (i32, i32, i32),
 ) -> bool {
-    if !target.target.test(access, pos, tags, rng) {
+    if !target.target.test_rid(cur_block, pos.1, tags, rng) {
         return false;
     }
     // 原版 `should_not_discard`：chance<=0 必放；chance>=1 必不放；
@@ -552,10 +605,12 @@ fn scattered_ore(
         if access.out_of_height(p.1) {
             continue;
         }
+        let cur_block = access.get(p.0, p.1, p.2);
         for target in &cfg.targets {
-            if should_place_ore(
+            if should_place_ore_rid(
                 cfg.discard_chance_on_air_exposure,
                 access,
+                cur_block,
                 tags,
                 rng,
                 target,

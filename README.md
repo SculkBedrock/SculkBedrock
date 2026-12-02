@@ -55,21 +55,22 @@ Built around an **ECS architecture**, **data-driven definitions**, **hot-loading
 
 ## 🎶 Features
 
-| Category | Highlights |
-| :--- | :--- |
-| **🧩 ECS Architecture** | Designed around ECS to match modern MCBE server patterns (as Mojang increasingly adopts ECS), enhanced with **async / multi-threading** to utilize multi-core CPUs. *(SC ECS partially references Bevy ECS and hecs.)* |
-| **📦 Version Packs** | Switch server game versions effortlessly via `.scver` version packs without downloading separate server binaries. Customize game data freely. |
-| **🧱 Data-Driven Blocks & Items** | Compatible with official MCBE **data-driven** formats, plus a dedicated **Block JSON** format. |
-| **🌿 Vanilla Gameplay** | Strives to support vanilla mechanics as closely as possible for a near-vanilla experience. |
-| **⚡ Multi-Threaded Chunk Pipeline** | Ultra-fast chunk generation pipeline reaching up to **1,987 CPS**\* in early benchmarks. |
-| **🧵 Native Async & Multi-Threading** | Network I/O and game logic execute concurrently through the scheduler for smooth tick pacing. |
-| **📡 Intent-Based Networking** | Decouples gameplay logic from wire/protocol handling via intents, preventing cross-layer interference. |
-| **🔌 MCBE Addon Compatibility** | Built-in **Molang** and **JavaScript** interpreters for running official MCBE addons, with potential future support for *Minecraft: China Edition* Python plugins. |
-| **🛠️ Dual Plugin System** | Coexisting **Rust built-in plugins** and **C-ABI dynamic library plugins**, with TypeScript plugin support under consideration. |
-| **🖥️ Sleek TUI Interface** | No idea what it's for, but it looks awesome anyway. |
+| Category                              | Highlights                                                                                                                                                                                                             |
+|:--------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **🧩 ECS Architecture**               | Designed around ECS to match modern MCBE server patterns (as Mojang increasingly adopts ECS), enhanced with **async / multi-threading** to utilize multi-core CPUs. *(SC ECS partially references Bevy ECS and hecs.)* |
+| **📦 Version Packs**                  | Switch server game versions effortlessly via `.scver` version packs without downloading separate server binaries. Customize game data freely.                                                                          |
+| **🧱 Data-Driven Blocks & Items**     | Compatible with official MCBE **data-driven** formats, plus a dedicated **Block JSON** format.                                                                                                                         |
+| **🌿 Vanilla Gameplay**               | Strives to support vanilla mechanics as closely as possible for a near-vanilla experience.                                                                                                                             |
+| **⚡ Multi-Threaded Chunk Pipeline**  | Ultra-fast chunk generation pipeline reaching up to **507.6 CPS**\* *(vs. PumpkinMC's 328.9 CPS — 1.54× faster)*.                                                                                                     |
+| **🧵 Native Async & Multi-Threading** | Network I/O and game logic execute concurrently through the scheduler for smooth tick pacing.                                                                                                                          |
+| **📡 Intent-Based Networking**        | Decouples gameplay logic from wire/protocol handling via intents, preventing cross-layer interference.                                                                                                                 |
+| **🔌 MCBE Addon Compatibility**       | Built-in **Molang** and **JavaScript** interpreters for running official MCBE addons, with potential future support for **Minecraft: China Edition** Python plugins.                                                   |
+| **🛠️ Dual Plugin System**             | Coexisting **Rust built-in plugins** and **C-ABI dynamic library plugins**, with TypeScript plugin support under consideration.                                                                                        |
+| **🖥️ Sleek TUI Interface**            | No idea what it's for, but it looks awesome anyway.                                                                                                                                                                    |
 
 > <sup>\* The chunk generation system does not yet implement all planned features; throughput may decrease once feature-complete.</sup><br>
-> <sup>\* Benchmark measured on an Apple M6 chip and does not represent its ultimate generation speed.</sup>
+> <sup>\* Benchmark measured on an Apple M6 chip and does not represent its ultimate generation speed.</sup><br>
+> <sup>\* Test condition: 6 threads, full generation of 317 chunks.</sup>
 
 ---
 

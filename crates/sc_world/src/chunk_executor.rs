@@ -42,7 +42,8 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 fn set_thread_background_priority() {
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        // Gentle yield (+2) so main game tick keeps priority without starving chunk workers.
+        libc::setpriority(libc::PRIO_PROCESS, 0, 2);
     }
 }
 

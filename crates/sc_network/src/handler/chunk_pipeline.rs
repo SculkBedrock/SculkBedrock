@@ -36,7 +36,91 @@ use crate::protocol::server::chunk::{LevelChunk, NetworkChunkPublisherUpdate};
 use crate::utils::ConnectionThreadManager;
 
 static TOTAL_CHUNKS_SENT: AtomicU64 = AtomicU64::new(0);
-static WINDOW_CHUNKS_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks completed items and active wall-clock duration (excluding idle gaps)
+/// so burst CPS is never diluted by post-burst silence.
+struct ActiveRateState {
+    active_tasks: usize,
+    span_start: Option<Instant>,
+    accumulated_ns: u64,
+    completed: u64,
+}
+
+struct ActiveRateMeter {
+    inner: Mutex<ActiveRateState>,
+}
+
+struct ActiveSpanGuard {
+    meter: &'static ActiveRateMeter,
+}
+
+impl ActiveRateMeter {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(ActiveRateState {
+                active_tasks: 0,
+                span_start: None,
+                accumulated_ns: 0,
+                completed: 0,
+            }),
+        }
+    }
+
+    fn begin(&'static self) -> ActiveSpanGuard {
+        if let Ok(mut state) = self.inner.lock() {
+            state.active_tasks = state.active_tasks.saturating_add(1);
+            if state.active_tasks == 1 && state.span_start.is_none() {
+                state.span_start = Some(Instant::now());
+            }
+        }
+        ActiveSpanGuard { meter: self }
+    }
+
+    fn record_completed(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.completed = state.completed.saturating_add(1);
+        }
+    }
+
+    fn pending_count(&self) -> u64 {
+        self.inner.lock().map(|s| s.completed).unwrap_or(0)
+    }
+
+    fn take_window(&self, now: Instant) -> (u64, f64) {
+        let Ok(mut state) = self.inner.lock() else {
+            return (0, 0.0);
+        };
+        if state.active_tasks > 0 {
+            if let Some(start) = state.span_start {
+                let delta = now.saturating_duration_since(start).as_nanos() as u64;
+                state.accumulated_ns = state.accumulated_ns.saturating_add(delta);
+                state.span_start = Some(now);
+            }
+        }
+        let completed = state.completed;
+        let ns = state.accumulated_ns;
+        state.completed = 0;
+        state.accumulated_ns = 0;
+        (completed, (ns as f64) / 1_000_000_000.0)
+    }
+}
+
+impl Drop for ActiveSpanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.meter.inner.lock() {
+            state.active_tasks = state.active_tasks.saturating_sub(1);
+            if state.active_tasks == 0 {
+                if let Some(start) = state.span_start.take() {
+                    let delta = Instant::now().saturating_duration_since(start).as_nanos() as u64;
+                    state.accumulated_ns = state.accumulated_ns.saturating_add(delta);
+                }
+            }
+        }
+    }
+}
+
+static GEN_RATE_METER: ActiveRateMeter = ActiveRateMeter::new();
+static SEND_RATE_METER: ActiveRateMeter = ActiveRateMeter::new();
 
 struct CpsTracker {
     last_check: Instant,
@@ -485,14 +569,16 @@ pub(crate) fn order_chunks(
     }
 }
 
-/// Periodic CPS monitor that logs chunk throughput per second.
+/// Periodic CPS monitor that logs separate active-window generation CPS and send CPS.
 fn tick_cps_logging(
     has_players: bool,
     in_flight: usize,
     queued: usize,
     worker_stats: Option<(usize, usize, TickHealth)>,
 ) {
-    if !has_players && in_flight == 0 && queued == 0 {
+    let pending_gen = GEN_RATE_METER.pending_count();
+    let pending_send = SEND_RATE_METER.pending_count();
+    if !has_players && in_flight == 0 && queued == 0 && pending_gen == 0 && pending_send == 0 {
         return;
     }
 
@@ -506,30 +592,44 @@ fn tick_cps_logging(
     });
 
     let elapsed = now.duration_since(tracker.last_check);
-    if elapsed < std::time::Duration::from_millis(1000) {
+    let burst_finished = in_flight == 0 && queued == 0 && (pending_gen > 0 || pending_send > 0);
+    if elapsed < std::time::Duration::from_millis(1000) && !burst_finished {
         return;
     }
 
     tracker.last_check = now;
-    let count = WINDOW_CHUNKS_SENT.swap(0, Ordering::Relaxed);
+    let (gen_count, gen_secs) = GEN_RATE_METER.take_window(now);
+    let (send_count, send_secs) = SEND_RATE_METER.take_window(now);
     let total = TOTAL_CHUNKS_SENT.load(Ordering::Relaxed);
-    let elapsed_secs = elapsed.as_secs_f64();
-    let cps = count as f64 / elapsed_secs;
+
+    let gen_cps = if gen_count > 0 {
+        gen_count as f64 / gen_secs.max(0.001)
+    } else {
+        0.0
+    };
+    let send_cps = if send_count > 0 {
+        send_count as f64 / send_secs.max(0.001)
+    } else {
+        0.0
+    };
 
     let workers_str = match worker_stats {
         Some((active, current, health)) => format!("{active}/{current} ({health:?})"),
         None => "N/A".to_string(),
     };
 
-    if count > 0 || in_flight > 0 || queued > 0 {
+    if gen_count > 0 || send_count > 0 || in_flight > 0 || queued > 0 {
         tracker.idle_streak = 0;
         log::info!(
             "{}",
             t_log!(
                 "console.chunk.cps",
-                cps = format!("{:.1}", cps),
-                secs = format!("{:.1}", elapsed_secs),
-                count = count,
+                gen_cps = format!("{:.1}", gen_cps),
+                gen_count = gen_count,
+                gen_secs = format!("{:.2}", gen_secs),
+                send_cps = format!("{:.1}", send_cps),
+                send_count = send_count,
+                send_secs = format!("{:.2}", send_secs),
                 in_flight = in_flight,
                 queued = queued,
                 workers = workers_str,
@@ -544,7 +644,7 @@ fn tick_cps_logging(
     }
 }
 
-/// Sends each player load_queue within a per-tick per-player budget.
+/// Sends each player load_queue using a bounded sliding window (no whole-batch stall barrier).
 pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
     // Tick duration and TPS concession monitor
     let now = Instant::now();
@@ -583,6 +683,7 @@ pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
     }
 
     let chunks_per_tick = settings.chunks_per_tick;
+    let prepare_window = settings.prepare_window() as usize;
     let spawn_threshold = settings.spawn_threshold;
 
     let mut total_in_flight = 0;
@@ -602,14 +703,17 @@ pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
         has_players = true;
         let (epoch, pending) = {
             let mut data = view.inner.write();
-            if data.send_lease.is_some() {
+            let available = prepare_window
+                .saturating_sub(data.in_flight.len())
+                .min(chunks_per_tick as usize);
+            if available == 0 {
                 total_in_flight += data.in_flight.len();
                 total_queued += data.load_queue.len();
                 continue;
             }
             let epoch = data.epoch;
-            let mut out = Vec::new();
-            while out.len() < chunks_per_tick as usize {
+            let mut out = Vec::with_capacity(available);
+            while out.len() < available {
                 let Some((_, key)) = data.load_queue.pop_first() else {
                     break;
                 };
@@ -626,7 +730,6 @@ pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
             if out.is_empty() {
                 continue;
             }
-            data.send_lease = Some(epoch);
             (epoch, out)
         };
 
@@ -732,12 +835,21 @@ fn encode_chunk_direct(
     }))
 }
 
+enum PreloadedChunk {
+    Cached(Arc<ChunkColumn>),
+    Pending {
+        receiver: tokio::sync::oneshot::Receiver<Arc<sc_world::chunk_executor::ChunkLoadOutcome>>,
+        gen_guard: ActiveSpanGuard,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_and_send_chunk(
     world: World,
     view: Arc<ChunkView>,
     connection: Arc<PlayerConnection>,
     provider: WorldChunkProvider,
-    executor: Option<WorldChunkExecutor>,
+    preloaded: PreloadedChunk,
     encoder: Option<ChunkEncodeExecutor>,
     send_budget: Option<ChunkPayloadSendBudget>,
     world_id: MinecraftWorldId,
@@ -750,6 +862,7 @@ async fn process_and_send_chunk(
     chunks_per_tick: u32,
     entity: EntityId,
 ) {
+    let _send_guard = SEND_RATE_METER.begin();
     if connection.connection.is_closed().await || !connection.get_status().can_send_chunks() {
         release_key(&view, epoch, &key);
         return;
@@ -759,51 +872,53 @@ async fn process_and_send_chunk(
         return;
     }
 
-    // 1. Get or generate chunk column
-    let column = if let Some(column) = provider.cached_chunk(key) {
-        column
-    } else {
-        let Some(executor) = executor else {
-            release_key(&view, epoch, &key);
-            return;
-        };
-        let receiver = match executor.try_submit(world_id.clone(), provider.clone(), key, min_y, max_y) {
-            Ok(rx) => rx,
-            Err(_) => {
-                release_key(&view, epoch, &key);
+    // 1. Resolve pre-submitted chunk column (generation meter closes immediately once ready).
+    let column = match preloaded {
+        PreloadedChunk::Cached(column) => column,
+        PreloadedChunk::Pending { receiver, gen_guard } => {
+            let loaded = tokio::select! {
+                biased;
+                result = receiver => Some(result),
+                _ = tokio::time::sleep(PREPARE_KEY_BUDGET) => None,
+            };
+            let Some(result) = loaded else {
+                drop(gen_guard);
+                release_and_requeue_key(&view, epoch, &key);
                 return;
-            }
-        };
-        let loaded = tokio::select! {
-            biased;
-            result = receiver => Some(result),
-            _ = tokio::time::sleep(PREPARE_KEY_BUDGET) => None,
-        };
-        let Some(result) = loaded else {
-            release_and_requeue_key(&view, epoch, &key);
-            return;
-        };
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                release_key(&view, epoch, &key);
-                return;
-            }
-        };
-        match outcome.as_ref() {
-            Ok(Some(column)) => column.clone(),
-            Ok(None) => match provider.insert_empty_chunk(key, min_y, max_y) {
-                Ok(column) => column,
+            };
+            let outcome = match result {
+                Ok(outcome) => outcome,
                 Err(_) => {
+                    drop(gen_guard);
                     release_key(&view, epoch, &key);
                     return;
                 }
-            },
-            Err(error) => {
-                log::warn!("{}", t_log!("console.chunk.load_fail", pos = key.position, error = error));
-                release_key(&view, epoch, &key);
-                return;
-            }
+            };
+            let column = match outcome.as_ref() {
+                Ok(Some(column)) => {
+                    GEN_RATE_METER.record_completed();
+                    column.clone()
+                }
+                Ok(None) => match provider.insert_empty_chunk(key, min_y, max_y) {
+                    Ok(column) => {
+                        GEN_RATE_METER.record_completed();
+                        column
+                    }
+                    Err(_) => {
+                        drop(gen_guard);
+                        release_key(&view, epoch, &key);
+                        return;
+                    }
+                },
+                Err(error) => {
+                    drop(gen_guard);
+                    log::warn!("{}", t_log!("console.chunk.load_fail", pos = key.position, error = error));
+                    release_key(&view, epoch, &key);
+                    return;
+                }
+            };
+            drop(gen_guard);
+            column
         }
     };
 
@@ -955,7 +1070,7 @@ async fn process_and_send_chunk(
 
     match send_result {
         Ok(PacketSendOutcome::Queued) => {
-            WINDOW_CHUNKS_SENT.fetch_add(1, Ordering::Relaxed);
+            SEND_RATE_METER.record_completed();
             TOTAL_CHUNKS_SENT.fetch_add(1, Ordering::Relaxed);
         }
         Ok(PacketSendOutcome::BudgetDeferred) | Ok(PacketSendOutcome::StaleContent) => {
@@ -968,8 +1083,9 @@ async fn process_and_send_chunk(
         }
     }
 
-    // 4. Update view statistics and equipment containers
+    // 4. Update view statistics, equipment containers, and trigger first-spawn immediately on threshold.
     let mut should_sync_equipment_containers = false;
+    let mut should_trigger_spawn = None;
     {
         let mut data = view.inner.write();
         if data.in_flight.get(&key).copied() == Some(epoch) {
@@ -986,6 +1102,7 @@ async fn process_and_send_chunk(
                 }
                 if !data.has_spawn_chunks && data.chunks_sent >= spawn_threshold {
                     data.has_spawn_chunks = true;
+                    should_trigger_spawn = Some(data.chunks_sent);
                 }
             }
         }
@@ -994,10 +1111,25 @@ async fn process_and_send_chunk(
     if should_sync_equipment_containers {
         let _ = crate::handler::first_spawn::send_equipment_container_inventory(&world, entity).await;
     }
+
+    if let Some(sent_now) = should_trigger_spawn {
+        if connection.get_status() == PlayerConnectionStatus::Initializing {
+            log::info!(
+                "{}",
+                t_log!(
+                    "console.chunk.spawn_threshold",
+                    sent = sent_now,
+                    threshold = spawn_threshold
+                )
+            );
+            let _ = crate::handler::first_spawn::send_first_spawn(&world, entity, epoch).await;
+        }
+    }
 }
 
-/// Send one batch of columns by streaming: prepare each column concurrently,
-/// and deliver each column immediately as soon as it finishes decoration.
+/// Send one sliding-window refill batch: pre-submit all uncached columns up front
+/// so `WorldChunkExecutor` immediately scales up to full worker concurrency, then
+/// stream each column to the client as soon as it finishes encoding.
 async fn send_chunks_batch(
     world: World,
     view: Arc<ChunkView>,
@@ -1042,14 +1174,33 @@ async fn send_chunks_batch(
     let encoder = world.get_resource::<ChunkEncodeExecutor>().map(|res| (*res).clone());
     let send_budget = world.get_resource::<ChunkPayloadSendBudget>().map(|budget| (*budget).clone());
 
-    let mut join_set = tokio::task::JoinSet::new();
-
+    // Pre-submit all uncached chunks up front so the worker pool sees the full queue depth immediately.
+    let mut prepared: Vec<(ChunkKey, PreloadedChunk)> = Vec::with_capacity(pending.len());
     for key in pending.iter().copied() {
+        if let Some(column) = provider.cached_chunk(key) {
+            prepared.push((key, PreloadedChunk::Cached(column)));
+            continue;
+        }
+        let Some(exec) = executor.as_ref() else {
+            release_key(&view, epoch, &key);
+            continue;
+        };
+        let gen_guard = GEN_RATE_METER.begin();
+        match exec.try_submit(world_id.clone(), provider.clone(), key, min_y, max_y) {
+            Ok(receiver) => prepared.push((key, PreloadedChunk::Pending { receiver, gen_guard })),
+            Err(_) => {
+                drop(gen_guard);
+                release_and_requeue_key(&view, epoch, &key);
+            }
+        }
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (key, preloaded) in prepared {
         let task_world = world.clone();
         let task_view = view.clone();
         let task_conn = connection.clone();
         let task_provider = provider.clone();
-        let task_executor = executor.clone();
         let task_encoder = encoder.clone();
         let task_budget = send_budget.clone();
         let task_world_id = world_id.clone();
@@ -1060,7 +1211,7 @@ async fn send_chunks_batch(
                 task_view,
                 task_conn,
                 task_provider,
-                task_executor,
+                preloaded,
                 task_encoder,
                 task_budget,
                 task_world_id,
@@ -1078,24 +1229,6 @@ async fn send_chunks_batch(
     }
 
     while let Some(_) = join_set.join_next().await {}
-
-    let should_spawn = {
-        let data = view.read();
-        data.has_spawn_chunks && connection.get_status() == PlayerConnectionStatus::Initializing
-    };
-    if should_spawn {
-        log::info!(
-            "{}",
-            t_log!(
-                "console.chunk.spawn_threshold",
-                sent = view.read().chunks_sent,
-                threshold = spawn_threshold
-            )
-        );
-        let _ = crate::handler::first_spawn::send_first_spawn(&world, entity, epoch).await;
-    }
-
-    release_batch(&view, epoch, &pending);
 }
 
 /// Returns the chunk containing the player (read from `Transform`).
@@ -1176,5 +1309,25 @@ mod tests {
         let data = view.read();
         assert!(!data.in_flight.contains_key(&key));
         assert!(data.load_queue.contains(&(2, key)));
+    }
+
+    #[test]
+    fn active_rate_meter_excludes_idle_time_from_burst_cps() {
+        static TEST_METER: ActiveRateMeter = ActiveRateMeter::new();
+        {
+            let _g1 = TEST_METER.begin();
+            let _g2 = TEST_METER.begin();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            TEST_METER.record_completed();
+            TEST_METER.record_completed();
+        }
+        // Idle silence after burst must not inflate active duration.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let (count, active_secs) = TEST_METER.take_window(Instant::now());
+        assert_eq!(count, 2);
+        assert!(
+            active_secs >= 0.01 && active_secs < 0.05,
+            "active_secs={active_secs} must exclude 60ms idle gap"
+        );
     }
 }

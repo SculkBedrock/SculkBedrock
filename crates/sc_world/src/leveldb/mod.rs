@@ -12,16 +12,17 @@ mod env;
 pub mod format;
 mod journal;
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use log::warn;
+use parking_lot::{Condvar, Mutex};
 use rusty_leveldb::{Compressor, CompressorList, Options, Status, WriteBatch, DB};
 
 use crate::chunk::{dimension_bounds, Chunk, SubChunk, SubChunkIndex, SUBCHUNK_SIZE};
@@ -152,12 +153,9 @@ enum Request {
         entries: Vec<SpilloverJournalEntry>,
         reply: mpsc::SyncSender<Result<(), WorldStorageError>>,
     },
-    WriteChunk {
+    WriteChunkPreEncoded {
         key: ChunkKey,
-        chunk: Chunk,
-        block_entities_dirty: bool,
-        biomes_dirty: bool,
-        heightmap_dirty: bool,
+        encoded: PreEncodedChunkWrite,
         spillover_acks: Vec<SpilloverOperationId>,
         reply: mpsc::SyncSender<Result<(), WorldStorageError>>,
     },
@@ -180,11 +178,176 @@ enum Request {
         record: PersistedGenerationRecord,
         reply: mpsc::SyncSender<Result<(), WorldStorageError>>,
     },
-    Shutdown,
+}
+
+/// CPU-heavy Bedrock persistent serialization prepared on the caller /
+/// `sc-chunk-writeback-*` thread so the single `sc-world-leveldb` DB owner
+/// thread only executes `WriteBatch::put` + `db.write` and never stalls worldgen
+/// read probes on subchunk/NBT/Data3D encoding.
+struct PreEncodedChunkWrite {
+    subchunks: Vec<(i8, Vec<u8>)>,
+    /// `None` = block entities not dirty; `Some(None)` = delete key; `Some(Some(bytes))` = put.
+    block_entities: Option<Option<Vec<u8>>>,
+    /// Pre-encoded `TAG_DATA_3D` payload when both biomes & heightmap are dirty.
+    data_3d: Option<Vec<u8>>,
+    /// Precomputed 512-byte heightmap prefix when only heightmap is dirty.
+    heightmap_only: Option<[u8; 512]>,
+    /// Fallback chunk retained only when `biomes_dirty && !heightmap_dirty`,
+    /// which must read the existing heightmap prefix from LevelDB before encoding.
+    biomes_without_heightmap: Option<Chunk>,
+}
+
+fn pre_encode_chunk_write(
+    key: ChunkKey,
+    chunk: Chunk,
+    block_entities_dirty: bool,
+    biomes_dirty: bool,
+    heightmap_dirty: bool,
+) -> Result<PreEncodedChunkWrite, WorldStorageError> {
+    let mut subchunks = Vec::with_capacity(chunk.subchunks.len());
+    for subchunk in &chunk.subchunks {
+        subchunks.push((subchunk.index.y, encode_subchunk_persistent(subchunk)?));
+    }
+
+    let block_entities = if block_entities_dirty {
+        if chunk.block_entities.is_empty() {
+            Some(None)
+        } else {
+            let mut writer = ByteWriter::new();
+            for entity in &chunk.block_entities {
+                NbtWriter::from_writer(&mut writer)
+                    .write::<BedrockLocalNbt>(entity)
+                    .map_err(|error| {
+                        WorldStorageError::corrupt(format!("block entity NBT encode: {error}"))
+                    })?;
+            }
+            Some(Some(writer.as_slice().to_vec()))
+        }
+    } else {
+        None
+    };
+
+    let (data_3d, heightmap_only, biomes_without_heightmap) = if biomes_dirty && heightmap_dirty {
+        let (min_y, max_y) = dimension_bounds(key.dimension);
+        let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
+        let heightmap = heightmap_prefix_from_chunk(&chunk);
+        let encoded = encode_data_3d(&heightmap, &chunk.biomes, section_count)?;
+        (Some(encoded), None, None)
+    } else if biomes_dirty {
+        (None, None, Some(chunk))
+    } else if heightmap_dirty {
+        (None, Some(heightmap_prefix_from_chunk(&chunk)), None)
+    } else {
+        (None, None, None)
+    };
+
+    Ok(PreEncodedChunkWrite {
+        subchunks,
+        block_entities,
+        data_3d,
+        heightmap_only,
+        biomes_without_heightmap,
+    })
+}
+
+/// Bounded dual-lane mailbox separating read probes (worldgen / chunk loads)
+/// from background writeback so LevelDB writes never queue-block chunk loads.
+struct LevelDbMailbox {
+    state: Mutex<MailboxState>,
+    not_empty: Condvar,
+    reads_not_full: Condvar,
+    writes_not_full: Condvar,
+    max_reads: usize,
+    max_writes: usize,
+}
+
+struct MailboxState {
+    reads: VecDeque<Request>,
+    writes: VecDeque<Request>,
+    consecutive_reads: u8,
+    closed: bool,
+}
+
+impl LevelDbMailbox {
+    fn new(max_reads: usize, max_writes: usize) -> Self {
+        Self {
+            state: Mutex::new(MailboxState {
+                reads: VecDeque::with_capacity(max_reads),
+                writes: VecDeque::with_capacity(max_writes),
+                consecutive_reads: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            reads_not_full: Condvar::new(),
+            writes_not_full: Condvar::new(),
+            max_reads,
+            max_writes,
+        }
+    }
+
+    fn send_read(&self, req: Request) -> Result<(), WorldStorageError> {
+        let mut guard = self.state.lock();
+        while guard.reads.len() >= self.max_reads && !guard.closed {
+            self.reads_not_full.wait(&mut guard);
+        }
+        if guard.closed {
+            return Err(WorldStorageError::backend("leveldb thread is gone".into()));
+        }
+        guard.reads.push_back(req);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn send_write(&self, req: Request) -> Result<(), WorldStorageError> {
+        let mut guard = self.state.lock();
+        while guard.writes.len() >= self.max_writes && !guard.closed {
+            self.writes_not_full.wait(&mut guard);
+        }
+        if guard.closed {
+            return Err(WorldStorageError::backend("leveldb thread is gone".into()));
+        }
+        guard.writes.push_back(req);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock();
+        guard.closed = true;
+        self.not_empty.notify_all();
+        self.reads_not_full.notify_all();
+        self.writes_not_full.notify_all();
+    }
+
+    /// Pops the next request, prioritizing reads ahead of writes while yielding
+    /// at least 1 write after every 4 consecutive reads so writes never starve.
+    fn recv(&self) -> Option<Request> {
+        const MAX_CONSECUTIVE_READS: u8 = 4;
+        let mut guard = self.state.lock();
+        loop {
+            let pick_write = !guard.writes.is_empty()
+                && (guard.reads.is_empty() || guard.consecutive_reads >= MAX_CONSECUTIVE_READS);
+            if pick_write {
+                let req = guard.writes.pop_front()?;
+                guard.consecutive_reads = 0;
+                self.writes_not_full.notify_one();
+                return Some(req);
+            }
+            if let Some(req) = guard.reads.pop_front() {
+                guard.consecutive_reads = guard.consecutive_reads.saturating_add(1);
+                self.reads_not_full.notify_one();
+                return Some(req);
+            }
+            if guard.closed {
+                return None;
+            }
+            self.not_empty.wait(&mut guard);
+        }
+    }
 }
 
 pub struct LevelDbWorldStorage {
-    sender: Mutex<mpsc::SyncSender<Request>>,
+    mailbox: Arc<LevelDbMailbox>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -207,9 +370,13 @@ impl LevelDbWorldStorage {
     }
 
     fn open_with(db_path: PathBuf, create_if_missing: bool) -> Result<Self, WorldStorageError> {
-        const REQUEST_QUEUE_CAPACITY: usize = 128;
-        let (request_sender, request_receiver) =
-            mpsc::sync_channel::<Request>(REQUEST_QUEUE_CAPACITY);
+        const READ_QUEUE_CAPACITY: usize = 128;
+        const WRITE_QUEUE_CAPACITY: usize = 128;
+        let mailbox = Arc::new(LevelDbMailbox::new(
+            READ_QUEUE_CAPACITY,
+            WRITE_QUEUE_CAPACITY,
+        ));
+        let worker_mailbox = Arc::clone(&mailbox);
         let (startup_sender, startup_receiver) =
             mpsc::sync_channel::<Result<(), WorldStorageError>>(1);
 
@@ -235,7 +402,7 @@ impl LevelDbWorldStorage {
                     }
                 };
                 let _ = startup_sender.send(Ok(()));
-                while let Ok(request) = request_receiver.recv() {
+                while let Some(request) = worker_mailbox.recv() {
                     match request {
                         Request::LoadChunk { key, reply } => {
                             let _ = reply.send(load_chunk_blocking(&mut db, key));
@@ -270,25 +437,18 @@ impl LevelDbWorldStorage {
                                 &entries,
                             ));
                         }
-                        Request::WriteChunk {
+                        Request::WriteChunkPreEncoded {
                             key,
-                            chunk,
-                            block_entities_dirty,
-                            biomes_dirty,
-                            heightmap_dirty,
+                            encoded,
                             spillover_acks,
                             reply,
                         } => {
-                            let _ = reply.send(write_chunk_blocking(
+                            let _ = reply.send(write_pre_encoded_chunk_blocking(
                                 &mut db,
                                 &mut journal,
                                 key,
-                                &chunk,
-                                block_entities_dirty,
-                                biomes_dirty,
-                                heightmap_dirty,
+                                encoded,
                                 &spillover_acks,
-                                &[],
                                 false,
                             ));
                         }
@@ -304,7 +464,6 @@ impl LevelDbWorldStorage {
                         Request::CommitFinalChunk { key, chunk, record, reply } => {
                             let _ = reply.send(commit_final_chunk_blocking(&mut db, key, chunk, record));
                         }
-                        Request::Shutdown => break,
                     }
                 }
                 if let Err(status) = db.close() {
@@ -318,14 +477,16 @@ impl LevelDbWorldStorage {
 
         match startup_receiver.recv() {
             Ok(Ok(())) => Ok(Self {
-                sender: Mutex::new(request_sender),
+                mailbox,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
+                mailbox.close();
                 let _ = thread.join();
                 Err(error)
             }
             Err(_) => {
+                mailbox.close();
                 let _ = thread.join();
                 Err(WorldStorageError::backend(
                     "leveldb thread died during open".into(),
@@ -336,18 +497,10 @@ impl LevelDbWorldStorage {
 
     fn request(&self, key: ChunkKey) -> Result<Option<Chunk>, WorldStorageError> {
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
-        {
-            let sender = self
-                .sender
-                .lock()
-                .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".to_string()))?;
-            sender
-                .send(Request::LoadChunk {
-                    key,
-                    reply: reply_sender,
-                })
-                .map_err(|_| WorldStorageError::backend("leveldb thread is gone".to_string()))?;
-        }
+        self.mailbox.send_read(Request::LoadChunk {
+            key,
+            reply: reply_sender,
+        })?;
         await_reply(&reply_receiver, "request")
     }
 
@@ -356,18 +509,10 @@ impl LevelDbWorldStorage {
         key: ChunkKey,
     ) -> Result<Vec<SpilloverJournalEntry>, WorldStorageError> {
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
-        {
-            let sender = self
-                .sender
-                .lock()
-                .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".to_string()))?;
-            sender
-                .send(Request::LoadSpilloverJournal {
-                    key,
-                    reply: reply_sender,
-                })
-                .map_err(|_| WorldStorageError::backend("leveldb thread is gone".to_string()))?;
-        }
+        self.mailbox.send_read(Request::LoadSpilloverJournal {
+            key,
+            reply: reply_sender,
+        })?;
         await_reply(&reply_receiver, "request")
     }
 
@@ -379,18 +524,10 @@ impl LevelDbWorldStorage {
             return Ok(());
         }
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
-        {
-            let sender = self
-                .sender
-                .lock()
-                .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".to_string()))?;
-            sender
-                .send(Request::AppendSpilloverJournal {
-                    entries: entries.to_vec(),
-                    reply: reply_sender,
-                })
-                .map_err(|_| WorldStorageError::backend("leveldb thread is gone".to_string()))?;
-        }
+        self.mailbox.send_write(Request::AppendSpilloverJournal {
+            entries: entries.to_vec(),
+            reply: reply_sender,
+        })?;
         await_reply(&reply_receiver, "request")
     }
 
@@ -433,24 +570,22 @@ impl LevelDbWorldStorage {
         heightmap_dirty: bool,
         spillover_acks: &[SpilloverOperationId],
     ) -> Result<(), WorldStorageError> {
+        // Perform CPU-bound persistent encoding on the caller / writeback worker
+        // thread so the single LevelDB owner thread stays responsive to reads.
+        let encoded = pre_encode_chunk_write(
+            key,
+            chunk,
+            block_entities_dirty,
+            biomes_dirty,
+            heightmap_dirty,
+        )?;
         let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
-        {
-            let sender = self
-                .sender
-                .lock()
-                .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".to_string()))?;
-            sender
-                .send(Request::WriteChunk {
-                    key,
-                    chunk,
-                    block_entities_dirty,
-                    biomes_dirty,
-                    heightmap_dirty,
-                    spillover_acks: spillover_acks.to_vec(),
-                    reply: reply_sender,
-                })
-                .map_err(|_| WorldStorageError::backend("leveldb thread is gone".to_string()))?;
-        }
+        self.mailbox.send_write(Request::WriteChunkPreEncoded {
+            key,
+            encoded,
+            spillover_acks: spillover_acks.to_vec(),
+            reply: reply_sender,
+        })?;
         await_reply(&reply_receiver, "request")
     }
 }
@@ -465,11 +600,8 @@ impl WorldStorage for LevelDbWorldStorage {
         key: ChunkKey,
     ) -> Result<(Option<Chunk>, Vec<SpilloverJournalEntry>), WorldStorageError> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .lock()
-            .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".into()))?
-            .send(Request::LoadChunkWithSpillover { key, reply })
-            .map_err(|_| WorldStorageError::backend("leveldb thread is gone".into()))?;
+        self.mailbox
+            .send_read(Request::LoadChunkWithSpillover { key, reply })?;
         await_reply(&receiver, "request")
     }
 
@@ -480,16 +612,12 @@ impl WorldStorage for LevelDbWorldStorage {
         outgoing: &[SpilloverJournalEntry],
     ) -> Result<GeneratedChunkCommit, WorldStorageError> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .lock()
-            .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".into()))?
-            .send(Request::CommitGeneration {
-                key,
-                chunk,
-                outgoing: outgoing.to_vec(),
-                reply,
-            })
-            .map_err(|_| WorldStorageError::backend("leveldb thread is gone".into()))?;
+        self.mailbox.send_write(Request::CommitGeneration {
+            key,
+            chunk,
+            outgoing: outgoing.to_vec(),
+            reply,
+        })?;
         await_reply(&receiver, "request")
     }
 
@@ -560,11 +688,8 @@ impl WorldStorage for LevelDbWorldStorage {
         dimension: i32,
     ) -> Result<Option<GeneratorDescriptor>, WorldStorageError> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .lock()
-            .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".into()))?
-            .send(Request::LoadGeneratorDescriptor { dimension, reply })
-            .map_err(|_| WorldStorageError::backend("leveldb thread is gone".into()))?;
+        self.mailbox
+            .send_read(Request::LoadGeneratorDescriptor { dimension, reply })?;
         await_reply(&receiver, "load generator descriptor")
     }
 
@@ -574,15 +699,11 @@ impl WorldStorage for LevelDbWorldStorage {
         descriptor: &GeneratorDescriptor,
     ) -> Result<(), WorldStorageError> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .lock()
-            .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".into()))?
-            .send(Request::SaveGeneratorDescriptor {
-                dimension,
-                descriptor: descriptor.clone(),
-                reply,
-            })
-            .map_err(|_| WorldStorageError::backend("leveldb thread is gone".into()))?;
+        self.mailbox.send_write(Request::SaveGeneratorDescriptor {
+            dimension,
+            descriptor: descriptor.clone(),
+            reply,
+        })?;
         await_reply(&receiver, "save generator descriptor")
     }
 
@@ -591,11 +712,8 @@ impl WorldStorage for LevelDbWorldStorage {
         key: ChunkKey,
     ) -> Result<Option<PersistedGenerationRecord>, WorldStorageError> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .lock()
-            .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".into()))?
-            .send(Request::LoadGenerationRecord { key, reply })
-            .map_err(|_| WorldStorageError::backend("leveldb thread is gone".into()))?;
+        self.mailbox
+            .send_read(Request::LoadGenerationRecord { key, reply })?;
         await_reply(&receiver, "load generation record")
     }
 
@@ -606,25 +724,19 @@ impl WorldStorage for LevelDbWorldStorage {
         record: PersistedGenerationRecord,
     ) -> Result<(), WorldStorageError> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .lock()
-            .map_err(|_| WorldStorageError::backend("leveldb sender poisoned".into()))?
-            .send(Request::CommitFinalChunk {
-                key,
-                chunk,
-                record,
-                reply,
-            })
-            .map_err(|_| WorldStorageError::backend("leveldb thread is gone".into()))?;
+        self.mailbox.send_write(Request::CommitFinalChunk {
+            key,
+            chunk,
+            record,
+            reply,
+        })?;
         await_reply(&receiver, "commit final chunk")
     }
 }
 
 impl Drop for LevelDbWorldStorage {
     fn drop(&mut self) {
-        if let Ok(sender) = self.sender.lock() {
-            let _ = sender.send(Request::Shutdown);
-        }
+        self.mailbox.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -902,6 +1014,57 @@ fn write_chunk_blocking(
             WorldStorageError::backend(format!("leveldb write chunk batch: {status}"))
         })?;
     journal.committed(additions, key, removed);
+    Ok(())
+}
+
+/// Runs on the database thread using subchunks / block entities / Data3D already
+/// serialized on the caller / `sc-chunk-writeback-*` thread.
+fn write_pre_encoded_chunk_blocking(
+    db: &mut DB,
+    journal: &mut SpilloverJournal,
+    key: ChunkKey,
+    encoded: PreEncodedChunkWrite,
+    spillover_acks: &[SpilloverOperationId],
+    sync: bool,
+) -> Result<(), WorldStorageError> {
+    let mut batch = WriteBatch::default();
+
+    batch.put(&chunk_record_key(key, TAG_CHUNK_VERSION, None), &[26]);
+
+    for (sub_y, value) in &encoded.subchunks {
+        let record_key = chunk_record_key(key, TAG_SUBCHUNK_PREFIX, Some(*sub_y));
+        batch.put(&record_key, value);
+    }
+
+    if let Some(block_entities) = encoded.block_entities {
+        let record_key = chunk_record_key(key, TAG_BLOCK_ENTITY, None);
+        match block_entities {
+            None => batch.delete(&record_key),
+            Some(bytes) => batch.put(&record_key, &bytes),
+        }
+    }
+
+    if let Some(data_3d) = encoded.data_3d {
+        batch.put(&chunk_record_key(key, TAG_DATA_3D, None), &data_3d);
+    } else if let Some(chunk) = encoded.biomes_without_heightmap {
+        let (min_y, max_y) = dimension_bounds(key.dimension);
+        let section_count = ((max_y - min_y + 1) / SUBCHUNK_SIZE) as usize;
+        let heightmap = heightmap_prefix_for_write(db, key, &chunk)?;
+        let data_3d = encode_data_3d(&heightmap, &chunk.biomes, section_count)?;
+        batch.put(&chunk_record_key(key, TAG_DATA_3D, None), &data_3d);
+    } else if let Some(heightmap) = encoded.heightmap_only {
+        if !replace_heightmap_prefix(db, &mut batch, key, TAG_DATA_3D, &heightmap)? {
+            replace_heightmap_prefix(db, &mut batch, key, TAG_DATA_2D, &heightmap)?;
+        }
+    }
+
+    let removed = journal.prepare_ack(db, &mut batch, key, spillover_acks)?;
+
+    db.write(batch, sync || !spillover_acks.is_empty())
+        .map_err(|status| {
+            WorldStorageError::backend(format!("leveldb write chunk batch: {status}"))
+        })?;
+    journal.committed(std::collections::HashMap::new(), key, removed);
     Ok(())
 }
 
@@ -1436,5 +1599,40 @@ mod writeback_tests {
 
         drop(storage);
         fs::remove_dir_all(db_path).expect("cleanup");
+    }
+
+    #[test]
+    fn leveldb_mailbox_prioritizes_reads_without_starving_writes() {
+        let mailbox = LevelDbMailbox::new(8, 8);
+        let key = ChunkKey::new(0, ChunkPosition::new(0, 0));
+
+        // Enqueue 2 writes first, then 6 reads.
+        for _ in 0..2 {
+            let (tx, _rx) = mpsc::sync_channel(1);
+            mailbox
+                .send_write(Request::AppendSpilloverJournal {
+                    entries: Vec::new(),
+                    reply: tx,
+                })
+                .expect("enqueue write");
+        }
+        for _ in 0..6 {
+            let (tx, _rx) = mpsc::sync_channel(1);
+            mailbox
+                .send_read(Request::LoadChunk { key, reply: tx })
+                .expect("enqueue read");
+        }
+        mailbox.close();
+
+        let mut order = Vec::new();
+        while let Some(req) = mailbox.recv() {
+            match req {
+                Request::LoadChunk { .. } => order.push('R'),
+                Request::AppendSpilloverJournal { .. } => order.push('W'),
+                _ => order.push('?'),
+            }
+        }
+        // Reads jump ahead of queued writes, but every 4 consecutive reads yield 1 write.
+        assert_eq!(order, vec!['R', 'R', 'R', 'R', 'W', 'R', 'R', 'W']);
     }
 }

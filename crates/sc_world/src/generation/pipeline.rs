@@ -28,9 +28,11 @@ use crate::storage::{ChunkColumn, ChunkKey, WorldStorageError};
 
 const REGION_SHARD_COUNT: usize = 16;
 const MAX_REGIONS_PER_SHARD: usize = 32;
-const BASE_SNAPSHOT_SHARDS: usize = 16;
+const BASE_SNAPSHOT_SHARDS: usize = 32;
 const MAX_SNAPSHOTS_PER_SHARD: usize = 64;
-const DECO_ORIGIN_SHARDS: usize = 16;
+const STRUCT_ORIGIN_SHARDS: usize = 16;
+const MAX_STRUCT_ORIGINS_PER_SHARD: usize = 32;
+const DECO_ORIGIN_SHARDS: usize = 32;
 const MAX_DECO_ORIGINS_PER_SHARD: usize = 64;
 const REGION_MAILBOX_MAX_MESSAGES: usize = 1024;
 const REGION_MAILBOX_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -105,6 +107,13 @@ pub trait ThreeLayerRegionDriver: Send + Sync {
         view: &GenerationView,
         occupancy_boxes: &[OccupancyAabb],
     ) -> Result<StageOriginOutput, WorldStorageError>;
+
+    /// `solve_decoration_origin` 的输出是否受 `occupancy_boxes` 影响。
+    /// 原版数据驱动装饰管线按 step 顺序独立求值、不消费 `occupancy_boxes`，
+    /// 返回 `false` 时协调器可始终命中单飞分片缓存而无需对相邻区块重复求解。
+    fn decoration_depends_on_occupancy(&self) -> bool {
+        true
+    }
 }
 
 /// `RegionOwner` 最终确认发布的目标区块列及其可持久化凭证。
@@ -189,12 +198,20 @@ impl<K: Copy + Eq + std::hash::Hash, V> SingleFlightShard<K, V> {
     }
 }
 
-/// 在单分片上执行「有界缓存 + 单飞合并」：绝不在持锁状态下计算或等待。
-fn get_or_compute_single_flight<K, V, F>(
+enum SingleFlightAttempt<V> {
+    Ready(Arc<V>),
+    InFlight(Arc<InFlightSlot<V>>),
+}
+
+/// 在单分片上执行非阻塞「有界缓存 + 单飞领跑」：
+/// - 命中缓存直接返回 `Ready`；
+/// - 已被其他 worker 领跑中则立刻返回 `InFlight(slot)`，让调用方先去计算其他未认领邻居（两遍工作窃取，消除多核队列阻塞）；
+/// - 未开始则由本线程认领并无锁计算发布。
+fn try_get_or_compute_single_flight<K, V, F>(
     shard_lock: &Mutex<SingleFlightShard<K, V>>,
     key: K,
     compute: F,
-) -> Result<Arc<V>, WorldStorageError>
+) -> Result<SingleFlightAttempt<V>, WorldStorageError>
 where
     K: Copy + Eq + std::hash::Hash,
     F: FnOnce() -> Result<Arc<V>, WorldStorageError>,
@@ -202,12 +219,10 @@ where
     let leader_slot = {
         let mut shard = shard_lock.lock();
         if let Some(hit) = shard.map.get(&key) {
-            return Ok(Arc::clone(hit));
+            return Ok(SingleFlightAttempt::Ready(Arc::clone(hit)));
         }
         if let Some(existing_slot) = shard.in_flight.get(&key) {
-            let slot = Arc::clone(existing_slot);
-            drop(shard);
-            return slot.wait();
+            return Ok(SingleFlightAttempt::InFlight(Arc::clone(existing_slot)));
         }
         let slot = Arc::new(InFlightSlot::new());
         shard.in_flight.insert(key, Arc::clone(&slot));
@@ -250,7 +265,7 @@ where
             };
             leader_slot.complete(Ok(Arc::clone(&published)));
             cleanup.completed = true;
-            Ok(published)
+            Ok(SingleFlightAttempt::Ready(published))
         }
         Err(err) => {
             {
@@ -264,6 +279,22 @@ where
     }
 }
 
+/// 在单分片上执行「有界缓存 + 单飞合并」：绝不在持锁状态下计算或等待。
+fn get_or_compute_single_flight<K, V, F>(
+    shard_lock: &Mutex<SingleFlightShard<K, V>>,
+    key: K,
+    compute: F,
+) -> Result<Arc<V>, WorldStorageError>
+where
+    K: Copy + Eq + std::hash::Hash,
+    F: FnOnce() -> Result<Arc<V>, WorldStorageError>,
+{
+    match try_get_or_compute_single_flight(shard_lock, key, compute)? {
+        SingleFlightAttempt::Ready(val) => Ok(val),
+        SingleFlightAttempt::InFlight(slot) => slot.wait(),
+    }
+}
+
 /// 面向多个独立 Region 的并发三层协调器（零全局单线程提交锁）。
 pub struct RegionGenerationCoordinator {
     driver: Arc<dyn ThreeLayerRegionDriver>,
@@ -271,6 +302,7 @@ pub struct RegionGenerationCoordinator {
     cache_memory_counter: Option<Arc<AtomicUsize>>,
     region_shards: [Mutex<RegionShard>; REGION_SHARD_COUNT],
     snapshot_shards: [Mutex<SingleFlightShard<(i32, i32, i32), BaseSnapshot>>; BASE_SNAPSHOT_SHARDS],
+    struct_shards: [Mutex<SingleFlightShard<(i32, i32, i32), StageOriginOutput>>; STRUCT_ORIGIN_SHARDS],
     deco_shards: [Mutex<SingleFlightShard<(i32, i32, i32), StageOriginOutput>>; DECO_ORIGIN_SHARDS],
     shutdown: AtomicBool,
 }
@@ -297,6 +329,9 @@ impl RegionGenerationCoordinator {
             region_shards: std::array::from_fn(|_| Mutex::new(RegionShard::default())),
             snapshot_shards: std::array::from_fn(|_| {
                 Mutex::new(SingleFlightShard::new(MAX_SNAPSHOTS_PER_SHARD))
+            }),
+            struct_shards: std::array::from_fn(|_| {
+                Mutex::new(SingleFlightShard::new(MAX_STRUCT_ORIGINS_PER_SHARD))
             }),
             deco_shards: std::array::from_fn(|_| {
                 Mutex::new(SingleFlightShard::new(MAX_DECO_ORIGINS_PER_SHARD))
@@ -330,6 +365,10 @@ impl RegionGenerationCoordinator {
             }
         }
         for shard in &self.snapshot_shards {
+            let mut guard = shard.lock();
+            guard.clear();
+        }
+        for shard in &self.struct_shards {
             let mut guard = shard.lock();
             guard.clear();
         }
@@ -380,6 +419,13 @@ impl RegionGenerationCoordinator {
         h ^= (cx as u64).rotate_left(13);
         h ^= (cz as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
         (h as usize) & (BASE_SNAPSHOT_SHARDS - 1)
+    }
+
+    fn struct_shard_index(dim: i32, ox: i32, oz: i32) -> usize {
+        let mut h = (dim as u64).wrapping_mul(0x9E37_79B9);
+        h ^= (ox as u64).rotate_left(11);
+        h ^= (oz as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+        (h as usize) & (STRUCT_ORIGIN_SHARDS - 1)
     }
 
     fn deco_shard_index(dim: i32, ox: i32, oz: i32) -> usize {
@@ -446,30 +492,44 @@ impl RegionGenerationCoordinator {
         Ok(created)
     }
 
-    fn get_or_prepare_base(
+    fn try_get_or_prepare_base(
         &self,
         dim: i32,
         cx: i32,
         cz: i32,
         min_y: i32,
         max_y: i32,
-    ) -> Result<Arc<BaseSnapshot>, WorldStorageError> {
+    ) -> Result<SingleFlightAttempt<BaseSnapshot>, WorldStorageError> {
         let sidx = Self::snapshot_shard_index(dim, cx, cz);
-        get_or_compute_single_flight(&self.snapshot_shards[sidx], (dim, cx, cz), || {
+        try_get_or_compute_single_flight(&self.snapshot_shards[sidx], (dim, cx, cz), || {
             let key = ChunkKey::new(dim, ChunkPosition::new(cx, cz));
             self.driver
                 .prepare_base_snapshot(self.world_instance_id, key, min_y, max_y)
         })
     }
 
-    fn get_or_solve_decoration(
+    fn get_or_solve_structure(
         &self,
         dim: i32,
         origin: OriginCell,
         view: &GenerationView,
     ) -> Result<Arc<StageOriginOutput>, WorldStorageError> {
+        let sidx = Self::struct_shard_index(dim, origin.x, origin.z);
+        get_or_compute_single_flight(&self.struct_shards[sidx], (dim, origin.x, origin.z), || {
+            self.driver
+                .solve_structure_origin(origin, view)
+                .map(Arc::new)
+        })
+    }
+
+    fn try_get_or_solve_decoration(
+        &self,
+        dim: i32,
+        origin: OriginCell,
+        view: &GenerationView,
+    ) -> Result<SingleFlightAttempt<StageOriginOutput>, WorldStorageError> {
         let sidx = Self::deco_shard_index(dim, origin.x, origin.z);
-        get_or_compute_single_flight(&self.deco_shards[sidx], (dim, origin.x, origin.z), || {
+        try_get_or_compute_single_flight(&self.deco_shards[sidx], (dim, origin.x, origin.z), || {
             self.driver
                 .solve_decoration_origin(origin, view, &[])
                 .map(Arc::new)
@@ -535,13 +595,13 @@ impl RegionGenerationCoordinator {
             SubmissionTicket::new(owner_key, owner.epoch, cx, cz, attempt)
         };
 
-        // Phase 1: 准备 BaseSnapshot 邻域闭包（无 Region 锁），并递交 BasePrepared
-        let mut needed: BTreeMap<(i32, i32), Arc<BaseSnapshot>> = BTreeMap::new();
+        // Phase 1: 两遍非阻塞工作窃取制备 BaseSnapshot 邻域闭包（无 Region 锁）：
+        // Pass 1 优先命中缓存并立刻认领未被其他 worker 占用的邻居计算，遇到正在飞行中的邻居先跳过；
+        // Pass 2 再等待剩余飞行中邻居，显著消除多核邻域重叠时的队列阻塞。
+        let mut needed_coords: Vec<(i32, i32)> = Vec::with_capacity(25 + struct_origins.len() * 9);
         for dx in -2..=2 {
             for dz in -2..=2 {
-                let bx = cx + dx;
-                let bz = cz + dz;
-                needed.insert((bx, bz), self.get_or_prepare_base(dim, bx, bz, min_y, max_y)?);
+                needed_coords.push((cx + dx, cz + dz));
             }
         }
         for &(origin, radius) in &struct_origins {
@@ -551,14 +611,49 @@ impl RegionGenerationCoordinator {
                     for sdz in -r..=r {
                         let bx = origin.x + sdx;
                         let bz = origin.z + sdz;
-                        if !needed.contains_key(&(bx, bz)) {
-                            needed.insert((bx, bz), self.get_or_prepare_base(dim, bx, bz, min_y, max_y)?);
+                        if (bx - cx).abs() > 2 || (bz - cz).abs() > 2 {
+                            needed_coords.push((bx, bz));
                         }
                     }
                 }
             }
         }
-        let target_base = Arc::clone(needed.get(&(cx, cz)).expect("center snapshot prepared"));
+        let mut needed: Vec<Arc<BaseSnapshot>> = Vec::with_capacity(needed_coords.len());
+        let mut target_base: Option<Arc<BaseSnapshot>> = None;
+        let mut deferred_bases: Vec<(i32, i32, Arc<InFlightSlot<BaseSnapshot>>)> = Vec::new();
+        let mut seen_extra = if needed_coords.len() > 25 {
+            Some(std::collections::HashSet::with_capacity(needed_coords.len() - 25))
+        } else {
+            None
+        };
+        for (idx, &(bx, bz)) in needed_coords.iter().enumerate() {
+            if idx >= 25 {
+                if let Some(seen) = seen_extra.as_mut() {
+                    if !seen.insert((bx, bz)) {
+                        continue;
+                    }
+                }
+            }
+            match self.try_get_or_prepare_base(dim, bx, bz, min_y, max_y)? {
+                SingleFlightAttempt::Ready(snap) => {
+                    if bx == cx && bz == cz {
+                        target_base = Some(Arc::clone(&snap));
+                    }
+                    needed.push(snap);
+                }
+                SingleFlightAttempt::InFlight(slot) => {
+                    deferred_bases.push((bx, bz, slot));
+                }
+            }
+        }
+        for (bx, bz, slot) in deferred_bases {
+            let snap = slot.wait()?;
+            if bx == cx && bz == cz {
+                target_base = Some(Arc::clone(&snap));
+            }
+            needed.push(snap);
+        }
+        let target_base = target_base.expect("center snapshot prepared");
 
         self.submit_and_process(
             &owner_arc,
@@ -575,20 +670,26 @@ impl RegionGenerationCoordinator {
             min_y,
             max_y,
             self.driver.air_block(),
-            needed.into_values().collect(),
+            needed,
         )
         .map_err(map_contract_err)?;
 
-        // Phase 2: 无锁求解 Layer 2 Structure Origins 并提交 Seal + Fragment 批次
+        // Phase 2: 无锁求解 Layer 2 Structure Origins（单飞缓存）并提交 Seal + Fragment 批次
         let mut target_fragments: Vec<ChunkFragmentPayload> = Vec::new();
+        let deco_uses_occupancy = self.driver.decoration_depends_on_occupancy();
         let mut occupancy_by_chunk: BTreeMap<(i32, i32), Vec<OccupancyAabb>> = BTreeMap::new();
         let mut stage_submissions = Vec::new();
 
         for (origin, _) in struct_origins {
-            let out = self.driver.solve_structure_origin(origin, &view)?;
-            for ((tx, tz), boxes) in out.occupancy_by_target {
-                if (tx - cx).abs() <= 2 && (tz - cz).abs() <= 2 {
-                    occupancy_by_chunk.entry((tx, tz)).or_default().extend(boxes);
+            let out = self.get_or_solve_structure(dim, origin, &view)?;
+            if deco_uses_occupancy {
+                for (&(tx, tz), boxes) in &out.occupancy_by_target {
+                    if (tx - cx).abs() <= 2 && (tz - cz).abs() <= 2 {
+                        occupancy_by_chunk
+                            .entry((tx, tz))
+                            .or_default()
+                            .extend_from_slice(boxes);
+                    }
                 }
             }
             let local_frags = out.fragments_by_target.get(&(cx, cz)).cloned().unwrap_or_default();
@@ -613,22 +714,42 @@ impl RegionGenerationCoordinator {
             self.submit_and_process(&owner_arc, stage_submissions)?;
         }
 
-        // Phase 3: 无锁求解 Layer 3 Decoration Origins 并提交 Seal + Fragment 批次
-        let mut deco_submissions = Vec::with_capacity(18);
-        for origin in expected_deco {
+        // Phase 3: 两遍非阻塞工作窃取求解 Layer 3 Decoration Origins 并提交 Seal + Fragment 批次
+        let mut deco_results: [Option<Arc<StageOriginOutput>>; 9] = std::array::from_fn(|_| None);
+        let mut deferred_decos: Vec<(usize, Arc<InFlightSlot<StageOriginOutput>>)> = Vec::new();
+        for (idx, &origin) in expected_deco.iter().enumerate() {
             let mut local_boxes = Vec::new();
-            for mx in (origin.x - 1)..=(origin.x + 1) {
-                for mz in (origin.z - 1)..=(origin.z + 1) {
-                    if let Some(boxes) = occupancy_by_chunk.get(&(mx, mz)) {
-                        local_boxes.extend_from_slice(boxes);
+            if deco_uses_occupancy && !occupancy_by_chunk.is_empty() {
+                for mx in (origin.x - 1)..=(origin.x + 1) {
+                    for mz in (origin.z - 1)..=(origin.z + 1) {
+                        if let Some(boxes) = occupancy_by_chunk.get(&(mx, mz)) {
+                            local_boxes.extend_from_slice(boxes);
+                        }
                     }
                 }
             }
-            let out = if local_boxes.is_empty() {
-                self.get_or_solve_decoration(dim, origin, &view)?
+            if local_boxes.is_empty() {
+                match self.try_get_or_solve_decoration(dim, origin, &view)? {
+                    SingleFlightAttempt::Ready(out) => {
+                        deco_results[idx] = Some(out);
+                    }
+                    SingleFlightAttempt::InFlight(slot) => {
+                        deferred_decos.push((idx, slot));
+                    }
+                }
             } else {
-                Arc::new(self.driver.solve_decoration_origin(origin, &view, &local_boxes)?)
-            };
+                deco_results[idx] = Some(Arc::new(
+                    self.driver.solve_decoration_origin(origin, &view, &local_boxes)?,
+                ));
+            }
+        }
+        for (idx, slot) in deferred_decos {
+            deco_results[idx] = Some(slot.wait()?);
+        }
+
+        let mut deco_submissions = Vec::with_capacity(18);
+        for (origin, out_opt) in expected_deco.into_iter().zip(deco_results.into_iter()) {
+            let out = out_opt.expect("decoration origin solved");
             let local_frags = out.fragments_by_target.get(&(cx, cz)).cloned().unwrap_or_default();
             let declared = local_frags.len() as u32;
             deco_submissions.push(WorkerSubmission::SourceSealed {

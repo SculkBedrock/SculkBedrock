@@ -224,6 +224,12 @@ impl CompiledSurfaceSystem {
 
         // 1. 扫描本区块 Quart 群系集合：构建 256-bit 存在位图 + 判定是否整块为单一群系（避免无效 Voronoi 查表）
         let (biome_present, single_biome) = scan_chunk_biomes(biomes);
+        // 1b. 按本区块实际出现的群系位图对规则树做一次常量折叠剪枝：
+        //     把 100+ 节点的全维度规则树剪枝为仅含本区块 1~3 个群系的相关分支（约 6~10 节点）。
+        let Some(pruned_rule) = prune_rule_for_chunk(root_rule, &biome_present, self.ore_veins_enabled) else {
+            return;
+        };
+        let active_rule = &pruned_rule;
         let has_biome_idx = |opt: Option<u16>| -> bool {
             opt.is_some_and(|i| {
                 let ui = i as usize;
@@ -308,6 +314,8 @@ impl CompiledSurfaceSystem {
                 let mut fluid_height = i32::MIN;
                 let mut secondary_depth_cache: Option<f32> = None;
                 let mut steep_cache: Option<bool> = None;
+                let mut noise_2d_cache: [(NoiseId, f64); 8] = [(NoiseId(0), 0.0); 8];
+                let mut noise_2d_len: usize = 0;
 
                 let loop_start_y = top_block.min(self.max_y);
                 for wy in (self.min_y..=loop_start_y).rev() {
@@ -372,9 +380,11 @@ impl CompiledSurfaceSystem {
                             surface_min_y,
                             secondary_depth_cache: &mut secondary_depth_cache,
                             steep_cache: &mut steep_cache,
+                            noise_2d_cache: &mut noise_2d_cache,
+                            noise_2d_len: &mut noise_2d_len,
                             cached_biome: None,
                         };
-                        eval_rule(root_rule, &mut ctx)
+                        eval_rule(active_rule, &mut ctx)
                     };
 
                     if let Some(new_blk) = maybe_blk {
@@ -607,6 +617,8 @@ impl CompiledSurfaceSystem {
         let surface_min_y = compute_surface_min_y(corner_est, lx, lz, run_depth);
         let mut secondary_depth_cache: Option<f32> = None;
         let mut steep_cache: Option<bool> = None;
+        let mut noise_2d_cache: [(NoiseId, f64); 8] = [(NoiseId(0), 0.0); 8];
+        let mut noise_2d_len: usize = 0;
         let mut ctx = ColumnEvalCtx {
             system: self,
             grid,
@@ -628,6 +640,8 @@ impl CompiledSurfaceSystem {
             surface_min_y,
             secondary_depth_cache: &mut secondary_depth_cache,
             steep_cache: &mut steep_cache,
+            noise_2d_cache: &mut noise_2d_cache,
+            noise_2d_len: &mut noise_2d_len,
             cached_biome: None,
         };
         eval_rule(root_rule, &mut ctx)
@@ -706,10 +720,32 @@ struct ColumnEvalCtx<'a, 'b> {
     surface_min_y: i32,
     secondary_depth_cache: &'a mut Option<f32>,
     steep_cache: &'a mut Option<bool>,
+    noise_2d_cache: &'a mut [(NoiseId, f64); 8],
+    noise_2d_len: &'a mut usize,
     cached_biome: Option<ResolvedBiome>,
 }
 
 impl<'a, 'b> ColumnEvalCtx<'a, 'b> {
+    #[inline]
+    fn sample_noise_2d_cached(&mut self, nid: NoiseId) -> f64 {
+        let len = *self.noise_2d_len;
+        for &(id, val) in &self.noise_2d_cache[..len] {
+            if id == nid {
+                return val;
+            }
+        }
+        let v = f64::from(self.sampler.noises.sample_double_perlin_f32(
+            nid,
+            f64::from(self.wx),
+            0.0,
+            f64::from(self.wz),
+        ));
+        if len < self.noise_2d_cache.len() {
+            self.noise_2d_cache[len] = (nid, v);
+            *self.noise_2d_len = len + 1;
+        }
+        v
+    }
     #[inline]
     fn biome(&mut self) -> ResolvedBiome {
         if let Some(b) = self.cached_biome {
@@ -835,6 +871,104 @@ fn eval_rule(rule: &CompiledRule, ctx: &mut ColumnEvalCtx<'_, '_>) -> Option<Blo
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkCondConst {
+    AlwaysTrue,
+    AlwaysFalse,
+    Dynamic,
+}
+
+fn eval_condition_chunk_const(
+    cond: &CompiledCondition,
+    biome_present: &[u64; 4],
+) -> ChunkCondConst {
+    match cond {
+        CompiledCondition::AlwaysFalse => ChunkCondConst::AlwaysFalse,
+        CompiledCondition::BiomeMask { dense_ids, bitset } => {
+            // Only fold when all biome indices fit in the 256-bit mask.
+            if dense_ids.iter().any(|&id| id >= 256) {
+                return ChunkCondConst::Dynamic;
+            }
+            let overlaps = (biome_present[0] & bitset[0])
+                | (biome_present[1] & bitset[1])
+                | (biome_present[2] & bitset[2])
+                | (biome_present[3] & bitset[3]);
+            if overlaps == 0 {
+                return ChunkCondConst::AlwaysFalse;
+            }
+            let outside = (biome_present[0] & !bitset[0])
+                | (biome_present[1] & !bitset[1])
+                | (biome_present[2] & !bitset[2])
+                | (biome_present[3] & !bitset[3]);
+            if outside == 0 {
+                ChunkCondConst::AlwaysTrue
+            } else {
+                ChunkCondConst::Dynamic
+            }
+        }
+        CompiledCondition::Not(inner) => match eval_condition_chunk_const(inner, biome_present) {
+            ChunkCondConst::AlwaysTrue => ChunkCondConst::AlwaysFalse,
+            ChunkCondConst::AlwaysFalse => ChunkCondConst::AlwaysTrue,
+            ChunkCondConst::Dynamic => ChunkCondConst::Dynamic,
+        },
+        _ => ChunkCondConst::Dynamic,
+    }
+}
+
+fn prune_rule_for_chunk(
+    rule: &CompiledRule,
+    biome_present: &[u64; 4],
+    ore_veins_enabled: bool,
+) -> Option<CompiledRule> {
+    match rule {
+        CompiledRule::Block(b) => Some(CompiledRule::Block(*b)),
+        CompiledRule::Bandlands => Some(CompiledRule::Bandlands),
+        CompiledRule::OreVein { .. } => {
+            if ore_veins_enabled {
+                Some(rule.clone())
+            } else {
+                None
+            }
+        }
+        CompiledRule::Condition { cond, then_run } => {
+            match eval_condition_chunk_const(cond, biome_present) {
+                ChunkCondConst::AlwaysFalse => None,
+                ChunkCondConst::AlwaysTrue => {
+                    prune_rule_for_chunk(then_run, biome_present, ore_veins_enabled)
+                }
+                ChunkCondConst::Dynamic => {
+                    let pruned =
+                        prune_rule_for_chunk(then_run, biome_present, ore_veins_enabled)?;
+                    Some(CompiledRule::Condition {
+                        cond: cond.clone(),
+                        then_run: Box::new(pruned),
+                    })
+                }
+            }
+        }
+        CompiledRule::Sequence(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(pruned) =
+                    prune_rule_for_chunk(item, biome_present, ore_veins_enabled)
+                {
+                    let is_unconditional =
+                        matches!(pruned, CompiledRule::Block(_) | CompiledRule::Bandlands);
+                    out.push(pruned);
+                    if is_unconditional {
+                        break;
+                    }
+                }
+            }
+            match out.len() {
+                0 => None,
+                1 => out.into_iter().next(),
+                _ => Some(CompiledRule::Sequence(out)),
+            }
+        }
+    }
+}
+
 fn eval_condition(cond: &CompiledCondition, ctx: &mut ColumnEvalCtx<'_, '_>) -> bool {
     match cond {
         CompiledCondition::BiomeMask { dense_ids, bitset } => {
@@ -845,8 +979,20 @@ fn eval_condition(cond: &CompiledCondition, ctx: &mut ColumnEvalCtx<'_, '_>) -> 
             if overlaps == 0 {
                 return false;
             }
+            let outside = (ctx.biome_present[0] & !bitset[0])
+                | (ctx.biome_present[1] & !bitset[1])
+                | (ctx.biome_present[2] & !bitset[2])
+                | (ctx.biome_present[3] & !bitset[3]);
+            if outside == 0 {
+                return true;
+            }
             let cur = ctx.biome().dense_idx;
-            dense_ids.contains(&cur)
+            let ui = cur as usize;
+            if ui < 256 {
+                (bitset[ui >> 6] & (1u64 << (ui & 63))) != 0
+            } else {
+                dense_ids.contains(&cur)
+            }
         }
         CompiledCondition::StoneDepth {
             offset,
@@ -893,13 +1039,16 @@ fn eval_condition(cond: &CompiledCondition, ctx: &mut ColumnEvalCtx<'_, '_>) -> 
             let Some(nid) = noise else {
                 return false;
             };
-            let sy = if *is_3d { f64::from(ctx.wy) } else { 0.0 };
-            let v = f64::from(ctx.sampler.noises.sample_double_perlin_f32(
-                *nid,
-                f64::from(ctx.wx),
-                sy,
-                f64::from(ctx.wz),
-            ));
+            let v = if *is_3d {
+                f64::from(ctx.sampler.noises.sample_double_perlin_f32(
+                    *nid,
+                    f64::from(ctx.wx),
+                    f64::from(ctx.wy),
+                    f64::from(ctx.wz),
+                ))
+            } else {
+                ctx.sample_noise_2d_cached(*nid)
+            };
             v >= *min && v <= *max
         }
         CompiledCondition::VerticalGradient {

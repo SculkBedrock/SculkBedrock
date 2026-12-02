@@ -411,9 +411,9 @@ fn begin_item_use(
         return false;
     }
     let is_empty_bucket = world
-        .get_resource::<ItemRegistry>()
-        .and_then(|reg| reg.get(stack.runtime_id))
-        .is_some_and(|def| def.name.as_ref() == "minecraft:bucket");
+        .get_resource::<ItemComponentTable>()
+        .and_then(|table| table.get::<sc_packloader::item::Bucket>(stack.runtime_id))
+        .is_some_and(|bucket| bucket.fluid.is_none());
     if is_empty_bucket {
         if let (Some(mut queue), Some(mut reservations)) = (
             world.get_resource_mut::<sc_block::write::BlockChangeQueue>(),

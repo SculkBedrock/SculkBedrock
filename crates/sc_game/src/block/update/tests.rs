@@ -45,7 +45,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-fn compile_fluid_test_bundle() -> (BlockJsonRegistry, BlockStateRegistry, BlockComponentFlags, ItemRegistry) {
+fn compile_fluid_test_bundle() -> (
+    BlockJsonRegistry,
+    BlockStateRegistry,
+    BlockComponentFlags,
+    ItemRegistry,
+    sc_packloader::item::ItemComponentTable,
+) {
     let air = (
         "blocks/minecraft/air.json",
         r#"{
@@ -339,7 +345,45 @@ fn compile_fluid_test_bundle() -> (BlockJsonRegistry, BlockStateRegistry, BlockC
             .max_stack_size(64),
     );
 
-    (json_registry, registry, flags_table, items)
+    let mut item_components = sc_packloader::item::ItemComponentTable::new();
+    item_components.insert(
+        10,
+        serde_json::from_value(serde_json::json!({
+            "sc:bucket": {
+                "infinite": false,
+                "fills": {
+                    "water": "minecraft:water_bucket",
+                    "lava": "minecraft:lava_bucket"
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    item_components.insert(
+        11,
+        serde_json::from_value(serde_json::json!({
+            "sc:bucket": {
+                "fluid": "minecraft:water",
+                "infinite": false,
+                "empty_bucket": "minecraft:bucket"
+            }
+        }))
+        .unwrap(),
+    );
+    item_components.insert(
+        12,
+        serde_json::from_value(serde_json::json!({
+            "minecraft:fuel": { "duration": 1000.0 },
+            "sc:bucket": {
+                "fluid": "minecraft:lava",
+                "infinite": false,
+                "empty_bucket": "minecraft:bucket"
+            }
+        }))
+        .unwrap(),
+    );
+
+    (json_registry, registry, flags_table, items, item_components)
 }
 
 fn block_hash(registry: &BlockStateRegistry, name: &str) -> u32 {
@@ -381,12 +425,13 @@ struct TestHarness {
 
 impl TestHarness {
     fn new(world_type: WorldType) -> Self {
-        let (json_reg, reg, flags_table, items) = compile_fluid_test_bundle();
+        let (json_reg, reg, flags_table, items, item_components) = compile_fluid_test_bundle();
         let world = World::new();
         world.insert_resource(json_reg);
         world.insert_resource(reg.clone());
         world.insert_resource(flags_table);
         world.insert_resource(items.clone());
+        world.insert_resource(item_components);
 
         world.insert_resource(BlockChangeQueue::default());
         world.insert_resource(BlockChangedQueue::default());
@@ -1544,4 +1589,127 @@ fn layer1_waterlog_outbox_backpressure_keeps_world_state_and_marks_column_refres
         view.read().refresh_required.contains(&key),
         "saturated outbox on Layer 1 UpdateBlock must mark column refresh without blocking world state"
     );
+}
+
+#[test]
+fn custom_sc_bucket_component_supports_infinite_pour_and_infinite_scoop() {
+    let mut h = TestHarness::new(WorldType::Overworld);
+    fill_stone_floor(&h.world, &h.world_id, &h.reg, 64, -4..=4, -4..=4);
+
+    let inf_water_id = 200u16;
+    let inf_scoop_id = 201u16;
+    let fin_no_return_id = 202u16;
+    let _ = h.items.register(ItemDefinition::new(inf_water_id, "custom:eternal_water_jug").max_stack_size(1));
+    let _ = h.items.register(ItemDefinition::new(inf_scoop_id, "custom:void_bucket").max_stack_size(1));
+    let _ = h.items.register(ItemDefinition::new(fin_no_return_id, "custom:ice_capsule").max_stack_size(4));
+    {
+        let mut table = h.world.get_resource_mut::<sc_packloader::item::ItemComponentTable>().unwrap();
+        table.insert(
+            inf_water_id,
+            serde_json::from_value(serde_json::json!({
+                "sc:bucket": {
+                    "fluid": "minecraft:water",
+                    "infinite": true
+                }
+            }))
+            .unwrap(),
+        );
+        table.insert(
+            inf_scoop_id,
+            serde_json::from_value(serde_json::json!({
+                "sc:bucket": {
+                    "infinite": true
+                }
+            }))
+            .unwrap(),
+        );
+        table.insert(
+            fin_no_return_id,
+            serde_json::from_value(serde_json::json!({
+                "sc:bucket": {
+                    "fluid": "minecraft:water",
+                    "infinite": false
+                }
+            }))
+            .unwrap(),
+        );
+    }
+
+    let player = spawn_player(
+        &h.world,
+        &h.world_id,
+        Position::new(0.5, 65.0, -2.5),
+        Rotation::default(),
+        Gamemode::Survival,
+    );
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set(0, ItemStack::new(inf_water_id, 1));
+        inv.set(1, ItemStack::new(inf_scoop_id, 1));
+        inv.set(2, ItemStack::new(fin_no_return_id, 2));
+        inv.set_selected_slot(0);
+    }
+
+    let water0 = liquid_hash(&h.reg, "minecraft:water", 0);
+    let air = block_hash(&h.reg, "minecraft:air");
+
+    // 1. Infinite water jug pours water in Survival without consuming or converting itself.
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(0, 64, 0),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: inf_water_id as i32,
+        click_y: 0.5,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(0, 65, 0), 0), water0);
+    assert_eq!(
+        h.world.get_component::<PlayerInventory>(&player).unwrap().get(0).unwrap().runtime_id,
+        inf_water_id,
+        "infinite sc:bucket must keep held item untouched"
+    );
+
+    // 2. Infinite empty void_bucket scoops water source without turning into water_bucket.
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set_selected_slot(1);
+    }
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(0, 65, 0),
+        face: 1,
+        hotbar_slot: 1,
+        item_id: inf_scoop_id as i32,
+        click_y: 0.5,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(0, 65, 0), 0), air);
+    assert_eq!(
+        h.world.get_component::<PlayerInventory>(&player).unwrap().get(1).unwrap().runtime_id,
+        inf_scoop_id,
+        "infinite empty sc:bucket must stay an empty void_bucket after scooping"
+    );
+
+    // 3. Finite bucket with empty_bucket=None consumes 1 item cleanly with no returned container.
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set_selected_slot(2);
+    }
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(1, 64, 0),
+        face: 1,
+        hotbar_slot: 2,
+        item_id: fin_no_return_id as i32,
+        click_y: 0.5,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(1, 65, 0), 0), water0);
+    let slot2 = h.world.get_component::<PlayerInventory>(&player).unwrap().get(2).unwrap();
+    assert_eq!(slot2.runtime_id, fin_no_return_id);
+    assert_eq!(slot2.count, 1);
 }

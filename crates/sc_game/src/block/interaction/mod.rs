@@ -870,25 +870,21 @@ fn in_reach(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
 }
 
 /// 创造模式手持物品是否允许破坏方块（参照 PowerNukkitX `PlayerAuthInputHandler`
-/// 与原版基岩版规则：剑、三叉戟以及声明 `minecraft:can_destroy_in_creative: false`
+/// 与原版基岩版规则：声明 `sc:sword` 或 `minecraft:can_destroy_in_creative: false`
 /// 的物品在创造模式下不能破坏方块）。
-fn can_destroy_in_creative(
-    world: &World,
-    entity: &EntityId,
-    hand: &sc_block::mining_drops::HandSnapshot,
-) -> bool {
-    if let Some(name) = hand.item.as_deref() {
-        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-        if bare.ends_with("_sword") || bare == "trident" {
-            return false;
-        }
-    }
+fn can_destroy_in_creative(world: &World, entity: &EntityId) -> bool {
     if let (Some(inventory), Some(components)) = (
         world.get_component::<PlayerInventory>(entity),
         world.get_resource::<sc_packloader::item::ItemComponentTable>(),
     ) {
         let slot = inventory.selected_slot() as usize;
         if let Some(stack) = inventory.get(slot).filter(|s| !s.is_empty()) {
+            if components
+                .get::<sc_packloader::item::Sword>(stack.runtime_id)
+                .is_some_and(|s| s.0)
+            {
+                return false;
+            }
             if let Some(sc_packloader::item::ItemComponents::Map(map)) =
                 components.raw(stack.runtime_id)
             {
@@ -1822,11 +1818,14 @@ mod tests {
         );
     }
 
-    /// 创造模式交互距离为 13 格（生存为 7 格），且手持剑不能破坏方块（参照 PowerNukkitX）。
+    /// 创造模式交互距离为 13 格（生存为 7 格），且手持声明 `sc:sword` 的物品不能破坏方块；
+    /// 命名后缀 `_sword`（无 `sc:sword`）与 `trident` 不再走硬编码屏蔽。
     #[test]
     fn creative_reach_allows_13_blocks_and_sword_cannot_break() {
         use sc_item::{ItemDefinition, ItemStack};
+        use sc_packloader::item::{ItemComponentTable, ItemComponents};
         use sc_utils::game::gamemode::Gamemode;
+        use serde_json::json;
 
         let (world, entity, _) = mining_world();
         world.add_component(
@@ -1850,13 +1849,24 @@ mod tests {
         assert!(in_reach(&world, &entity, &far_10), "creative must reach 10 blocks (<=13)");
         assert!(!in_reach(&world, &entity, &far_14), "creative must reject 14 blocks (>13)");
 
-        // 手持钻石剑：创造模式点击方块不应破坏方块、也不应发破坏进度条。
         let registry = world.get_resource::<ItemRegistry>().expect("registry");
-        registry.upsert(ItemDefinition::new(316, "minecraft:diamond_sword"));
+        registry.upsert(ItemDefinition::new(316, "custom:obsidian_blade"));
+        registry.upsert(ItemDefinition::new(317, "custom:foam_sword"));
+        registry.upsert(ItemDefinition::new(318, "minecraft:trident"));
+
+        let mut components = ItemComponentTable::new();
+        components.insert(
+            316,
+            serde_json::from_value::<ItemComponents>(json!({ "sc:sword": true })).unwrap(),
+        );
+        world.insert_resource(components);
+
         let inv = world
             .get_component::<PlayerInventory>(&entity)
             .expect("inventory");
         inv.set(0, ItemStack::new(316, 1));
+        inv.set(1, ItemStack::new(317, 1));
+        inv.set(2, ItemStack::new(318, 1));
         inv.set_selected_slot(0);
 
         let position = BlockPosition::new(0, 64, 0);
@@ -1864,7 +1874,7 @@ mod tests {
         drain(&world);
         assert!(
             world.get_resource::<BlockChangeQueue>().unwrap().is_empty(),
-            "creative sword START_BREAK must not break blocks"
+            "creative sc:sword START_BREAK must not break blocks"
         );
         assert!(world.get_component::<BreakingState>(&entity).is_none());
         let intents = world
@@ -1874,6 +1884,17 @@ mod tests {
         assert!(!intents
             .iter()
             .any(|intent| matches!(intent, NetworkIntent::BlockBreakProgress(_))));
+
+        // Without sc:sword, neither `custom:foam_sword` nor `minecraft:trident` is blocked by name.
+        inv.set_selected_slot(1);
+        enqueue(&world, entity, MiningAction::Start { position, face: 1 });
+        drain(&world);
+        assert_eq!(world.get_resource_mut::<BlockChangeQueue>().unwrap().drain().len(), 1);
+
+        inv.set_selected_slot(2);
+        enqueue(&world, entity, MiningAction::Start { position, face: 1 });
+        drain(&world);
+        assert_eq!(world.get_resource_mut::<BlockChangeQueue>().unwrap().drain().len(), 1);
     }
 
     /// Releasing far too early still cancels: nothing breaks.

@@ -378,9 +378,9 @@ impl ThreeLayerLocalOrchestrator {
             }
         }
 
-        // 4. Layer 3: 按确定性 Origin 顺序在 `±1` 范围求解装饰（尊重 StructureOccupancyMask；无掩码 Origin 复用分片缓存）
+        // 4. Layer 3: 按确定性 Origin 顺序在 `±1` 范围求解装饰（尊重 StructureOccupancyMask；无掩码 Origin 或原版数据驱动路径复用分片缓存）
         let mut local_masks: Vec<&StructureOccupancyMask> = Vec::new();
-        let has_occupancy = !occupancy_by_chunk.is_empty();
+        let has_occupancy = self.layer3.catalog.vanilla.is_none() && !occupancy_by_chunk.is_empty();
         // 装饰聚合范围：邻域聚合保证「乱序幂等 + 跨块完整」，单区块对拍时只解中心起源。
         let (ox_lo, ox_hi, oz_lo, oz_hi) = match self.decoration_scope {
             DecorationScope::CenterOnly => (cx, cx, cz, cz),

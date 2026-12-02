@@ -172,8 +172,17 @@ impl DecorationLayerSolver {
             DimensionKind::Nether => 32,
             DimensionKind::End => 0,
         };
-        let mut access =
-            FeatureAccess::new(view, self.min_y, self.max_y, air, water, lava).with_sea_level(sea_level);
+        let mut access = FeatureAccess::new_at_origin(
+            view,
+            origin.x,
+            origin.z,
+            self.min_y,
+            self.max_y,
+            air,
+            water,
+            lava,
+        )
+        .with_sea_level(sea_level);
 
         // 原版：取 3x3 区块邻域内出现过的所有生物群系。
         let mut possible: std::collections::HashSet<String> = std::collections::HashSet::new();

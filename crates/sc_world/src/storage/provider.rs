@@ -822,7 +822,11 @@ impl WorldChunkProvider {
         }
 
         let (saved_chunk, persisted_spillover) = self.storage.load_chunk_with_spillover(key)?;
-        let persisted_record = self.storage.load_generation_record(key)?;
+        let persisted_record = if saved_chunk.is_some() {
+            self.storage.load_generation_record(key)?
+        } else {
+            None
+        };
         if let Some(entry) = persisted_spillover.iter().find(|entry| {
             let write = entry.write;
             write.key != key

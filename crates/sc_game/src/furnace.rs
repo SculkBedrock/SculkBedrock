@@ -83,25 +83,46 @@ pub fn fuel_ticks(components: &sc_packloader::item::ItemComponentTable, stack: &
         .unwrap_or(0)
 }
 
-/// 燃料消耗后返还的容器物品（参照 PowerNukkitX `BlockEntityFurnace::checkFuel`：
-/// 熔岩桶烧完返还空桶 `minecraft:bucket`）。
-pub fn fuel_remainder(items: &ItemRegistry, fuel: &ItemStack) -> Option<ItemStack> {
+/// 基于物品组件决定燃料消耗与桶归还策略：
+/// 当物品**同时**具备 `minecraft:fuel` 与 `sc:bucket` 组件时：
+/// - `bucket.infinite == true`：不消耗燃料物品、不归还空桶 `(false, None)`；
+/// - `bucket.infinite == false` 且 `bucket.empty_bucket == Some(name)`：消耗 1 个并返还指定容器物品 `(true, Some(empty))`；
+/// - 其余情形：正常消耗、无返还 `(true, None)`。
+pub fn fuel_policy(
+    items: &ItemRegistry,
+    components: &ItemComponentTable,
+    fuel: &ItemStack,
+) -> (bool, Option<ItemStack>) {
+    use sc_packloader::item::component::{Bucket, Fuel};
     if fuel.is_empty() {
-        return None;
+        return (true, None);
     }
-    let def = items.get(fuel.runtime_id)?;
-    if def.name.as_ref() == "minecraft:lava_bucket" {
-        let bucket_id = items.runtime_id_by_name("minecraft:bucket")?;
-        let block_runtime_id = items.block_runtime_id(bucket_id).unwrap_or(0);
-        return Some(ItemStack {
+    let Some(_fuel_comp) = components.get::<Fuel>(fuel.runtime_id) else {
+        return (true, None);
+    };
+    let Some(bucket) = components.get::<Bucket>(fuel.runtime_id) else {
+        return (true, None);
+    };
+    if bucket.infinite {
+        return (false, None);
+    }
+    let Some(empty_name) = bucket.empty_bucket.as_deref() else {
+        return (true, None);
+    };
+    let Some(bucket_id) = items.runtime_id_by_name(empty_name) else {
+        return (true, None);
+    };
+    let block_runtime_id = items.block_runtime_id(bucket_id).unwrap_or(0);
+    (
+        true,
+        Some(ItemStack {
             runtime_id: bucket_id,
             count: 1,
             damage: 0,
             block_runtime_id,
             tag: None,
-        });
-    }
-    None
+        }),
+    )
 }
 
 /// Current smelt output for `input` at `station` (`None` = nothing
@@ -423,13 +444,18 @@ pub fn process_tick(
         let was_burning = process.is_burning();
         let output = smelt_output(&snapshot, kind, &before[0], &items, &resolver);
         let fuel = fuel_ticks(&components, &before[1]);
-        let remainder = fuel_remainder(&items, &before[1]);
+        let (consume_fuel_item, remainder) = fuel_policy(&items, &components, &before[1]);
         let max_stack = output
             .as_ref()
             .map(|out| items.max_stack_size(out.runtime_id))
             .unwrap_or(64);
-        let outcome =
-            process.advance_with_remainder(output.as_ref(), fuel, max_stack, remainder.as_ref());
+        let outcome = process.advance_with_fuel_policy(
+            output.as_ref(),
+            fuel,
+            max_stack,
+            consume_fuel_item,
+            remainder.as_ref(),
+        );
         // Diagnostic: burn/cook transitions with item names (debug only).
         if outcome.consumed_fuel || outcome.completed {
             let name_of = |stack: &ItemStack| {
@@ -1557,24 +1583,104 @@ mod tests {
     }
 
     #[test]
-    fn lava_bucket_returns_empty_bucket_on_burn() {
+    fn bucket_fuel_component_controls_return_and_infinite_burn() {
         use crate::inventory::crafting::BlockProcessState;
         use sc_block::workstation::SlotRole;
+        use sc_packloader::item::ItemComponents;
+        use serde_json::json;
+
         let registry = items();
-        registry.upsert(sc_item::ItemDefinition::new(8, "minecraft:lava_bucket"));
-        registry.upsert(sc_item::ItemDefinition::new(9, "minecraft:bucket"));
+        // Deliberately use non-vanilla names to prove behavior is driven purely by components.
+        registry.upsert(sc_item::ItemDefinition::new(8, "custom:magma_flask"));
+        registry.upsert(sc_item::ItemDefinition::new(9, "custom:empty_flask"));
+        registry.upsert(sc_item::ItemDefinition::new(10, "custom:eternal_magma_flask"));
+        registry.upsert(sc_item::ItemDefinition::new(11, "custom:consumable_magma_flask"));
+
+        let mut comps = ItemComponentTable::new();
+        comps.insert(
+            8,
+            serde_json::from_value::<ItemComponents>(json!({
+                "minecraft:fuel": { "duration": 1000.0 },
+                "sc:bucket": {
+                    "fluid": "minecraft:lava",
+                    "infinite": false,
+                    "empty_bucket": "custom:empty_flask"
+                }
+            }))
+            .unwrap(),
+        );
+        comps.insert(
+            10,
+            serde_json::from_value::<ItemComponents>(json!({
+                "minecraft:fuel": { "duration": 1000.0 },
+                "sc:bucket": {
+                    "fluid": "minecraft:lava",
+                    "infinite": true,
+                    "empty_bucket": "custom:empty_flask"
+                }
+            }))
+            .unwrap(),
+        );
+        comps.insert(
+            11,
+            serde_json::from_value::<ItemComponents>(json!({
+                "minecraft:fuel": { "duration": 100.0 },
+                "sc:bucket": {
+                    "fluid": "minecraft:lava",
+                    "infinite": false
+                }
+            }))
+            .unwrap(),
+        );
+
+        // 1. Finite bucket with empty_bucket -> consumes 1 & leaves empty_flask.
         let state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
         state.set_slot(SlotRole::Input, ItemStack::new(4, 1));
         state.set_slot(SlotRole::Fuel, ItemStack::new(8, 1));
-        let remainder = fuel_remainder(&registry, &ItemStack::new(8, 1));
+        let (consume, remainder) = fuel_policy(&registry, &comps, &ItemStack::new(8, 1));
+        assert!(consume);
         assert_eq!(remainder.as_ref().map(|s| s.runtime_id), Some(9));
         let out = Some(ItemStack::new(5, 1));
-        let outcome = state.advance_with_remainder(out.as_ref(), 20_000, 64, remainder.as_ref());
+        let outcome =
+            state.advance_with_fuel_policy(out.as_ref(), 20_000, 64, consume, remainder.as_ref());
         assert!(outcome.consumed_fuel);
         assert_eq!(
             state.slot(SlotRole::Fuel),
             Some(ItemStack::new(9, 1)),
-            "lava bucket must leave an empty bucket in the fuel slot"
+            "sc:bucket + minecraft:fuel must return declared empty_bucket when burned"
         );
+
+        // 2. Infinite bucket fuel -> burns without consuming fuel stack or returning empty bucket.
+        let inf_state = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
+        inf_state.set_slot(SlotRole::Input, ItemStack::new(4, 1));
+        inf_state.set_slot(SlotRole::Fuel, ItemStack::new(10, 1));
+        let (consume_inf, rem_inf) = fuel_policy(&registry, &comps, &ItemStack::new(10, 1));
+        assert!(!consume_inf);
+        assert!(rem_inf.is_none());
+        let outcome_inf = inf_state.advance_with_fuel_policy(
+            out.as_ref(),
+            20_000,
+            64,
+            consume_inf,
+            rem_inf.as_ref(),
+        );
+        assert!(outcome_inf.consumed_fuel);
+        assert_eq!(inf_state.slot(SlotRole::Fuel), Some(ItemStack::new(10, 1)));
+
+        // 3. Finite bucket without empty_bucket -> consumes completely with no remainder.
+        let no_ret = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 200);
+        no_ret.set_slot(SlotRole::Input, ItemStack::new(4, 1));
+        no_ret.set_slot(SlotRole::Fuel, ItemStack::new(11, 1));
+        let (consume_no_ret, rem_no_ret) = fuel_policy(&registry, &comps, &ItemStack::new(11, 1));
+        assert!(consume_no_ret);
+        assert!(rem_no_ret.is_none());
+        no_ret.advance_with_fuel_policy(
+            out.as_ref(),
+            2_000,
+            64,
+            consume_no_ret,
+            rem_no_ret.as_ref(),
+        );
+        assert_eq!(no_ret.slot(SlotRole::Fuel), Some(ItemStack::empty()));
     }
 }

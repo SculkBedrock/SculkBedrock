@@ -12,6 +12,7 @@ use crate::types::range::MinecraftRangeType;
 use sc_ecs::component::Component;
 use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
+use std::collections::BTreeMap;
 
 /// 允许物品装备在副手槽位。
 ///
@@ -478,4 +479,64 @@ pub struct SpawnEgg {
     ///
     /// Target entity identifier (must exist in the version-pack entity registry).
     pub entity: String,
+}
+
+/// 流体桶组件：SC 自定义组件，BDS 不可用。
+///
+/// Fluid-bucket component: SC custom component, not usable in BDS.
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Bucket {
+    /// 放置出来的流体方块标识符（如 `"minecraft:water"`、`"minecraft:lava"`）；
+    /// 为 `None` 表示空桶（仅用于舀取流体，不可放置）。
+    #[serde(default)]
+    pub fluid: Option<String>,
+    /// 是否无限使用（默认 `false`）：
+    /// - 满桶为 `true`：倒出流体或作为熔炉燃料时不消耗自身、不返还空桶；
+    /// - 空桶为 `true`：舀走流体源后不变为满桶。
+    #[serde(default)]
+    pub infinite: bool,
+    /// 非无限满桶倒出流体或在熔炉中燃尽后返还的容器物品标识符（如 `"minecraft:bucket"`）。
+    #[serde(default)]
+    pub empty_bucket: Option<String>,
+    /// 空桶舀取流体源后转化的满桶映射：`流体 kind 或源方块标识 -> 满桶物品标识`。
+    #[serde(default)]
+    pub fills: BTreeMap<String, String>,
+}
+
+fn default_sword_flag() -> bool {
+    true
+}
+
+/// 剑类武器组件：SC 自定义组件，BDS 不可用。
+///
+/// Sword component: SC custom component, not usable in BDS.
+/// 创造模式下手持 `sc:sword` 为 `true` 的物品禁止破坏方块。
+#[derive(Clone, Copy, Component, Debug, PartialEq, Eq)]
+pub struct Sword(pub bool);
+
+impl<'de> Deserialize<'de> for Sword {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SwordObject {
+            #[serde(default = "default_sword_flag")]
+            value: bool,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum SwordRepr {
+            Bool(bool),
+            Object(SwordObject),
+        }
+
+        match SwordRepr::deserialize(deserializer)? {
+            SwordRepr::Bool(v) => Ok(Self(v)),
+            SwordRepr::Object(obj) => Ok(Self(obj.value)),
+        }
+    }
 }

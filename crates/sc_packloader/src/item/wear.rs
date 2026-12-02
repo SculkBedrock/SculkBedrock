@@ -543,7 +543,7 @@ mod tests {
         // Golden data: the declaration shipped by the version pack (JSONC, same
         // comment-stripping as the pack loader).
         let raw = include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla_1.21.130/items/diamond_spear.json"
+            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/diamond_spear.json"
         );
         let parsed: Value = serde_json::from_reader(json_comments::StripComments::new(raw.as_bytes()))
             .expect("valid json");

@@ -28,30 +28,28 @@ use sc_ecs::entity::EntityId;
 use sc_ecs::world::World;
 use sc_entity::motion::{PhysicsBody, Transform};
 use sc_item::{ItemRegistry, ItemStack, PlayerInventory};
+use sc_packloader::item::{Bucket, ItemComponentTable};
 use sc_world::chunk::BlockRuntimeId;
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BucketItem {
-    Empty,
-    Water,
-    Lava,
-}
-
-impl BucketItem {
-    fn from_item_name(name: &str) -> Option<Self> {
-        match name {
-            "minecraft:bucket" => Some(Self::Empty),
-            "minecraft:water_bucket" => Some(Self::Water),
-            "minecraft:lava_bucket" => Some(Self::Lava),
-            _ => None,
-        }
+fn empty_sound_for_kind(kind: &str) -> SoundCue {
+    if kind == "lava" {
+        SoundCue::BucketEmptyLava
+    } else {
+        SoundCue::BucketEmptyWater
     }
 }
 
-/// Checks if a `PlaceBlockRequest` uses a bucket item and owns the action cleanly.
-/// Returns `true` when the held item is a bucket (`minecraft:bucket`, `minecraft:water_bucket`,
-/// `minecraft:lava_bucket`) regardless of whether placement succeeded.
+fn fill_sound_for_kind(kind: &str) -> SoundCue {
+    if kind == "lava" {
+        SoundCue::BucketFillLava
+    } else {
+        SoundCue::BucketFillWater
+    }
+}
+
+/// Checks if a `PlaceBlockRequest` uses an item carrying `sc:bucket` and owns the action cleanly.
+/// Returns `true` when the held item has `sc:bucket` regardless of whether placement succeeded.
 pub(super) fn use_bucket(
     world: &World,
     request: &PlaceBlockRequest,
@@ -63,10 +61,10 @@ pub(super) fn use_bucket(
     let Ok(item_runtime_id) = u16::try_from(request.item_id) else {
         return false;
     };
-    let Some(item_def) = item_registry.get(item_runtime_id) else {
+    let Some(components) = world.get_resource::<ItemComponentTable>() else {
         return false;
     };
-    let Some(bucket) = BucketItem::from_item_name(item_def.name.as_ref()) else {
+    let Some(bucket) = components.get::<Bucket>(item_runtime_id) else {
         return false;
     };
 
@@ -79,58 +77,43 @@ pub(super) fn use_bucket(
         .maybe_with_pending_resync(pending_resync.as_deref_mut())
         .maybe_with_faults(faults.as_deref_mut());
 
-    match bucket {
-        BucketItem::Water => empty_bucket(
+    if let Some(fluid_block_ident) = bucket.fluid.as_deref() {
+        empty_bucket(
             world,
             request.entity,
             item_runtime_id,
             slot_opt,
             request.position,
             request.face,
-            "water",
-            "minecraft:water",
-            SoundCue::BucketEmptyWater,
+            fluid_block_ident,
+            &bucket,
             creative,
             item_registry,
             queue,
             &mut publisher,
             reservations,
-        ),
-        BucketItem::Lava => empty_bucket(
+        );
+    } else {
+        fill_bucket_from_click(
             world,
             request.entity,
             item_runtime_id,
             slot_opt,
             request.position,
             request.face,
-            "lava",
-            "minecraft:lava",
-            SoundCue::BucketEmptyLava,
+            &bucket,
             creative,
             item_registry,
             queue,
             &mut publisher,
             reservations,
-        ),
-        BucketItem::Empty => fill_bucket_from_click(
-            world,
-            request.entity,
-            item_runtime_id,
-            slot_opt,
-            request.position,
-            request.face,
-            creative,
-            item_registry,
-            queue,
-            &mut publisher,
-            reservations,
-        ),
+        );
     }
     true
 }
 
 /// Called from `StartItemUseRequest` (`CLICK_AIR`) or fallback `fill_bucket_from_click`
-/// when holding an empty bucket so aiming directly at water/lava sources scoops the fluid.
+/// when holding an empty `sc:bucket` (`fluid: None`) so aiming directly at fluid sources scoops them.
 pub fn try_scoop_in_air(
     world: &World,
     entity: EntityId,
@@ -140,13 +123,16 @@ pub fn try_scoop_in_air(
     reservations: &mut BlockPlacementReservations,
     publisher: &mut IntentPublisher<'_>,
 ) -> bool {
-    let Some(item_registry) = world.get_resource::<ItemRegistry>() else {
+    let (Some(item_registry), Some(components)) = (
+        world.get_resource::<ItemRegistry>(),
+        world.get_resource::<ItemComponentTable>(),
+    ) else {
         return false;
     };
-    let Some(item_def) = item_registry.get(item_runtime_id) else {
+    let Some(bucket) = components.get::<Bucket>(item_runtime_id) else {
         return false;
     };
-    if item_def.name.as_ref() != "minecraft:bucket" {
+    if bucket.fluid.is_some() {
         return false;
     }
 
@@ -243,6 +229,7 @@ pub fn try_scoop_in_air(
         Some(slot as usize),
         target_pos,
         target_layer,
+        &bucket,
         creative,
         &item_registry,
         queue,
@@ -260,9 +247,8 @@ fn empty_bucket(
     slot_opt: Option<usize>,
     clicked: BlockPosition,
     face: u8,
-    liquid_kind: &str,
     default_block_ident: &str,
-    empty_sound: SoundCue,
+    bucket: &Bucket,
     creative: bool,
     item_registry: &ItemRegistry,
     queue: &mut BlockChangeQueue,
@@ -313,25 +299,28 @@ fn empty_bucket(
         return;
     };
     let (source_fluid, liquid_rt) = fluid_source_rt;
+    let liquid_kind = source_fluid.kind.as_ref();
+    let empty_sound = empty_sound_for_kind(liquid_kind);
     let can_waterlog = source_fluid.can_waterlog;
+    let consume_inventory = !creative && !bucket.infinite;
     let air = BlockRuntimeId(sc_world::block_dictionary::air_runtime_id());
     let (dx, dy, dz) = face_offset(face);
     let adjacent = BlockPosition::new(clicked.x + dx, clicked.y + dy, clicked.z + dz);
 
-    // Nether evaporation for water buckets: no block change, convert to empty bucket + fizz.
+    // Nether evaporation for water buckets: no block change, convert per sc:bucket + fizz.
     if mc_world.world_data.get_dimension() == 1 && liquid_kind == "water" {
         if !in_reach(world, &entity, &clicked) {
             publish_resync(world, publisher, &entity);
             return;
         }
         let fx_pos = adjacent;
-        if !creative
-            && swap_held_bucket(
+        if consume_inventory
+            && consume_or_swap_bucket(
                 world,
                 entity,
                 slot_opt,
                 item_runtime_id,
-                "minecraft:bucket",
+                bucket.empty_bucket.as_deref(),
                 item_registry,
                 publisher,
             )
@@ -423,15 +412,15 @@ fn empty_bucket(
         return;
     }
 
-    let reservation_inv = if creative {
+    let reservation_inv = if !consume_inventory {
         None
     } else {
-        match swap_held_bucket(
+        match consume_or_swap_bucket(
             world,
             entity,
             slot_opt,
             item_runtime_id,
-            "minecraft:bucket",
+            bucket.empty_bucket.as_deref(),
             item_registry,
             publisher,
         ) {
@@ -504,6 +493,7 @@ fn fill_bucket_from_click(
     slot_opt: Option<usize>,
     clicked: BlockPosition,
     face: u8,
+    bucket: &Bucket,
     creative: bool,
     item_registry: &ItemRegistry,
     queue: &mut BlockChangeQueue,
@@ -585,6 +575,7 @@ fn fill_bucket_from_click(
         slot_opt,
         target_pos,
         target_layer,
+        bucket,
         creative,
         item_registry,
         queue,
@@ -601,6 +592,7 @@ fn scoop_target(
     slot_opt: Option<usize>,
     target_pos: BlockPosition,
     target_layer: u8,
+    bucket: &Bucket,
     creative: bool,
     item_registry: &ItemRegistry,
     queue: &mut BlockChangeQueue,
@@ -628,7 +620,7 @@ fn scoop_target(
         publish_resync(world, publisher, &entity);
         return;
     };
-    let Some((_, fluid, depth)) = liquid_props_of(&block_registry, &snapshot, exp.state) else {
+    let Some((dense, fluid, depth)) = liquid_props_of(&block_registry, &snapshot, exp.state) else {
         publish_resync(world, publisher, &entity);
         return;
     };
@@ -637,24 +629,26 @@ fn scoop_target(
         return;
     }
 
-    let (filled_item_name, fill_sound) = match fluid.kind.as_ref() {
-        "water" => ("minecraft:water_bucket", SoundCue::BucketFillWater),
-        "lava" => ("minecraft:lava_bucket", SoundCue::BucketFillLava),
-        _ => {
-            publish_resync(world, publisher, &entity);
-            return;
-        }
-    };
-
-    let reservation_inv = if creative {
+    let fill_sound = fill_sound_for_kind(fluid.kind.as_ref());
+    let state_ident = block_registry.state(dense).map(|s| s.name);
+    let consume_inventory = !creative && !bucket.infinite;
+    let reservation_inv = if !consume_inventory {
         None
     } else {
-        match swap_held_bucket(
+        let Some(filled_item_name) = bucket
+            .fills
+            .get(fluid.kind.as_ref())
+            .or_else(|| state_ident.as_deref().and_then(|id| bucket.fills.get(id)))
+        else {
+            publish_resync(world, publisher, &entity);
+            return;
+        };
+        match consume_or_swap_bucket(
             world,
             entity,
             slot_opt,
             item_runtime_id,
-            filled_item_name,
+            Some(filled_item_name),
             item_registry,
             publisher,
         ) {
@@ -701,14 +695,14 @@ fn scoop_target(
     );
 }
 
-/// Atomically converts 1 item of the held bucket in survival inventory to `result_item_name`,
+/// Atomically consumes 1 held bucket item or converts it to `result_item_name` (when `Some`),
 /// returning exact pre-change `(slot, stack)` snapshots for rollback if `apply_block_changes` rejects.
-fn swap_held_bucket(
+fn consume_or_swap_bucket(
     world: &World,
     entity: EntityId,
     slot_opt: Option<usize>,
     expected_item_id: u16,
-    result_item_name: &str,
+    result_item_name: Option<&str>,
     item_registry: &ItemRegistry,
     publisher: &mut IntentPublisher<'_>,
 ) -> Option<(PlayerInventory, Vec<(usize, ItemStack)>)> {
@@ -718,38 +712,48 @@ fn swap_held_bucket(
     if held.is_empty() || held.runtime_id != expected_item_id {
         return None;
     }
-    let result_id = item_registry.runtime_id_by_name(result_item_name)?;
-    let result_stack = item_registry.create_stack(result_id, 1);
 
     let mut snapshots: Vec<(usize, ItemStack)> = Vec::new();
     let changed_slots: Vec<usize>;
-    if held.count == 1 {
-        snapshots.push((slot, held));
-        inventory.set(slot, result_stack);
-        changed_slots = vec![slot];
-    } else {
-        if !inventory.can_add(result_stack.clone(), item_registry) {
-            return None;
+    match result_item_name {
+        None => {
+            snapshots.push((slot, held.clone()));
+            let _reserved = inventory.reserve_one(slot)?;
+            changed_slots = vec![slot];
         }
-        let pre_snapshot = inventory.snapshot();
-        let _reserved = inventory.reserve_one(slot)?;
-        let (leftover, mut added_slots) = inventory.insert_tracked(result_stack, item_registry);
-        if leftover > 0 {
-            inventory.set(slot, held);
-            return None;
-        }
-        snapshots.push((slot, held));
-        for &idx in &added_slots {
-            if idx != slot {
-                if let Some(prev) = pre_snapshot.get(idx).cloned() {
-                    snapshots.push((idx, prev));
+        Some(target_name) => {
+            let result_id = item_registry.runtime_id_by_name(target_name)?;
+            let result_stack = item_registry.create_stack(result_id, 1);
+            if held.count == 1 {
+                snapshots.push((slot, held));
+                inventory.set(slot, result_stack);
+                changed_slots = vec![slot];
+            } else {
+                if !inventory.can_add(result_stack.clone(), item_registry) {
+                    return None;
                 }
+                let pre_snapshot = inventory.snapshot();
+                let _reserved = inventory.reserve_one(slot)?;
+                let (leftover, mut added_slots) =
+                    inventory.insert_tracked(result_stack, item_registry);
+                if leftover > 0 {
+                    inventory.set(slot, held);
+                    return None;
+                }
+                snapshots.push((slot, held));
+                for &idx in &added_slots {
+                    if idx != slot {
+                        if let Some(prev) = pre_snapshot.get(idx).cloned() {
+                            snapshots.push((idx, prev));
+                        }
+                    }
+                }
+                if !added_slots.contains(&slot) {
+                    added_slots.push(slot);
+                }
+                changed_slots = added_slots;
             }
         }
-        if !added_slots.contains(&slot) {
-            added_slots.push(slot);
-        }
-        changed_slots = added_slots;
     }
 
     crate::inventory::crafting::bump_inventory_revision(world, &entity);

@@ -7,6 +7,7 @@
 //! 也可能是内联的嵌套 placed feature，用强类型 `Deserialize` 反而更脆弱。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
@@ -47,10 +48,22 @@ pub fn next_between(rng: &mut ChunkRandom, min: i32, max: i32) -> i32 {
 // 方块标签
 // ---------------------------------------------------------------------------
 
+static NEXT_BLOCK_TAGS_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 官方 `data/minecraft/tags/block/*.json` 的解析结果（按方块名解析，含 `#` 嵌套展开）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BlockTags {
+    id: u64,
     sets: AHashMap<String, AHashSet<String>>,
+}
+
+impl Default for BlockTags {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            sets: AHashMap::new(),
+        }
+    }
 }
 
 impl BlockTags {
@@ -85,7 +98,15 @@ impl BlockTags {
             expand_tag(name, &raw, &mut out, &mut seen);
             sets.insert(name.clone(), out.into_iter().collect());
         }
-        Self { sets }
+        Self {
+            id: NEXT_BLOCK_TAGS_ID.fetch_add(1, Ordering::Relaxed),
+            sets,
+        }
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// 判断方块名是否属于某标签（标签名可带或不带 `#`，自动兼容 Bedrock 别名）。
@@ -161,23 +182,52 @@ fn canonical_eq(raw: &str, canonical_name: &str) -> bool {
     }
 }
 
-/// 运行时 id → 方块名（带字典缓存，避免重复加锁）。
+/// 运行时 id → 方块名与热路径位标志（线程本地有界缓存，消除字符串哈希与全局锁）。
 const TL_CACHE_LIMIT: usize = 4096;
+const TL_TAG_CACHE_LIMIT: usize = 16384;
+
+pub const BLOCK_FLAG_NON_EMPTY: u16 = 1 << 0;
+pub const BLOCK_FLAG_AIR: u16 = 1 << 1;
+pub const BLOCK_FLAG_FLUID: u16 = 1 << 2;
+pub const BLOCK_FLAG_NON_MOTION_BLOCKING: u16 = 1 << 3;
+pub const BLOCK_FLAG_LEAVES: u16 = 1 << 4;
+pub const BLOCK_FLAG_SOLID: u16 = 1 << 5;
+pub const BLOCK_FLAG_REPLACEABLE: u16 = 1 << 6;
+pub const BLOCK_FLAG_AIR_LIKE: u16 = 1 << 7;
+pub const BLOCK_FLAG_BEDROCK: u16 = 1 << 8;
+pub const BLOCK_FLAG_STONE_ORE: u16 = 1 << 9;
+pub const BLOCK_FLAG_DEEPSLATE_ORE: u16 = 1 << 10;
+
+#[inline]
+fn fnv1a_64_str(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 struct ThreadLocalBlockCache {
     palette_gen: u64,
+    tags_id: u64,
     entries: AHashMap<u32, Arc<sc_world::block_dictionary::BlockStateEntry>>,
     defaults: AHashMap<String, BlockRuntimeId>,
     with_props: AHashMap<(String, BTreeMap<String, String>), BlockRuntimeId>,
+    flags: AHashMap<u32, u16>,
+    tag_hits: AHashMap<(u64, u32), bool>,
 }
 
 impl ThreadLocalBlockCache {
     fn new() -> Self {
         Self {
             palette_gen: 0,
+            tags_id: u64::MAX,
             entries: AHashMap::with_capacity(256),
             defaults: AHashMap::with_capacity(256),
             with_props: AHashMap::with_capacity(256),
+            flags: AHashMap::with_capacity(256),
+            tag_hits: AHashMap::with_capacity(512),
         }
     }
 
@@ -188,9 +238,132 @@ impl ThreadLocalBlockCache {
             self.entries.clear();
             self.defaults.clear();
             self.with_props.clear();
+            self.flags.clear();
+            self.tag_hits.clear();
             self.palette_gen = cur;
         }
     }
+
+    #[inline]
+    fn sync_tags(&mut self, tags: &BlockTags) {
+        let tid = tags.id();
+        if self.tags_id != tid {
+            self.flags.clear();
+            self.tag_hits.clear();
+            self.tags_id = tid;
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_entry(
+        &mut self,
+        rid: u32,
+    ) -> Option<&Arc<sc_world::block_dictionary::BlockStateEntry>> {
+        if !self.entries.contains_key(&rid) {
+            let entry = BlockStateDictionary::global().get(rid)?;
+            if self.entries.len() >= TL_CACHE_LIMIT {
+                self.entries.clear();
+            }
+            self.entries.insert(rid, entry);
+        }
+        self.entries.get(&rid)
+    }
+
+    #[inline]
+    fn flags_of(&mut self, rid: u32, tags: &BlockTags) -> u16 {
+        self.sync_generation();
+        self.sync_tags(tags);
+        if let Some(&f) = self.flags.get(&rid) {
+            return f;
+        }
+        let computed = if let Some(entry) = self.get_or_insert_entry(rid) {
+            let name = entry.name.as_str();
+            let mut f = BLOCK_FLAG_NON_EMPTY;
+            if is_air_only(name) {
+                f |= BLOCK_FLAG_AIR;
+            }
+            if is_fluid(name) {
+                f |= BLOCK_FLAG_FLUID;
+            }
+            if is_non_motion_blocking(name, tags) {
+                f |= BLOCK_FLAG_NON_MOTION_BLOCKING;
+            }
+            if tags.contains("minecraft:leaves", name) {
+                f |= BLOCK_FLAG_LEAVES;
+            }
+            if is_solid_block(name) {
+                f |= BLOCK_FLAG_SOLID;
+            }
+            if is_replaceable(name, tags) {
+                f |= BLOCK_FLAG_REPLACEABLE;
+            }
+            if is_air_like(name) {
+                f |= BLOCK_FLAG_AIR_LIKE;
+            }
+            if name == "minecraft:bedrock" {
+                f |= BLOCK_FLAG_BEDROCK;
+            }
+            if tags.contains("minecraft:stone_ore_replaceables", name) {
+                f |= BLOCK_FLAG_STONE_ORE;
+            }
+            if tags.contains("minecraft:deepslate_ore_replaceables", name) {
+                f |= BLOCK_FLAG_DEEPSLATE_ORE;
+            }
+            f
+        } else {
+            0
+        };
+        if self.flags.len() >= TL_CACHE_LIMIT {
+            self.flags.clear();
+        }
+        self.flags.insert(rid, computed);
+        computed
+    }
+}
+
+/// 线程本地 O(1) 整数位标志查询（消除高度图/矿石/谓词热路径上的字符串哈希与 `memchr`）。
+#[inline]
+pub fn block_flags(rid: BlockRuntimeId, tags: &BlockTags) -> u16 {
+    TL_BLOCK_CACHE.with(|cell| cell.borrow_mut().flags_of(rid.0, tags))
+}
+
+/// 线程本地 O(1) 整数键标签成员查询（对高频矿石/树叶标签直接走位标志，其余走 `(tag_hash, rid)` 缓存）。
+#[inline]
+pub fn tag_contains_rid(tags: &BlockTags, tag: &str, rid: BlockRuntimeId) -> bool {
+    let trimmed = tag.trim_start_matches('#');
+    match trimmed {
+        "minecraft:stone_ore_replaceables" | "stone_ore_replaceables" => {
+            return (block_flags(rid, tags) & BLOCK_FLAG_STONE_ORE) != 0;
+        }
+        "minecraft:deepslate_ore_replaceables" | "deepslate_ore_replaceables" => {
+            return (block_flags(rid, tags) & BLOCK_FLAG_DEEPSLATE_ORE) != 0;
+        }
+        "minecraft:leaves" | "leaves" => {
+            return (block_flags(rid, tags) & BLOCK_FLAG_LEAVES) != 0;
+        }
+        _ => {}
+    }
+    let h = fnv1a_64_str(trimmed);
+    TL_BLOCK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync_generation();
+        cache.sync_tags(tags);
+        if let Some(&hit) = cache.tag_hits.get(&(h, rid.0)) {
+            return hit;
+        }
+        let ans = match cache.get_or_insert_entry(rid.0) {
+            Some(entry) => {
+                let name = entry.name.as_str();
+                !name.is_empty() && tags.contains(trimmed, name)
+            }
+            None => false,
+        };
+        if cache.tag_hits.len() >= TL_TAG_CACHE_LIMIT {
+            cache.tag_hits.clear();
+        }
+        cache.tag_hits.insert((h, rid.0), ans);
+        ans
+    })
 }
 
 thread_local! {
@@ -842,11 +1015,14 @@ impl BlockPredicate {
             Self::MatchingBlockTag { tag, offset } => {
                 let p = at(*offset);
                 let b = access.get(p.0, p.1, p.2);
-                with_block_name(b, |name| !name.is_empty() && tags.contains(tag, name))
+                tag_contains_rid(tags, tag, b)
             }
             Self::MatchingFluids { fluids, offset } => {
                 let p = at(*offset);
                 let b = access.get(p.0, p.1, p.2);
+                if (block_flags(b, tags) & BLOCK_FLAG_FLUID) == 0 {
+                    return false;
+                }
                 with_block_name(b, |name| {
                     if name.is_empty() {
                         return false;
@@ -863,17 +1039,20 @@ impl BlockPredicate {
             Self::Solid { offset } => {
                 let p = at(*offset);
                 let b = access.get(p.0, p.1, p.2);
-                with_block_name(b, |name| !name.is_empty() && is_solid_block(name))
+                let f = block_flags(b, tags);
+                (f & BLOCK_FLAG_NON_EMPTY) != 0 && (f & BLOCK_FLAG_SOLID) != 0
             }
             Self::Replaceable { offset } => {
                 let p = at(*offset);
                 let b = access.get(p.0, p.1, p.2);
-                with_block_name(b, |name| !name.is_empty() && is_replaceable(name, tags))
+                let f = block_flags(b, tags);
+                (f & BLOCK_FLAG_NON_EMPTY) != 0 && (f & BLOCK_FLAG_REPLACEABLE) != 0
             }
             Self::HasSturdyFace { offset, direction: _ } => {
                 let p = at(*offset);
                 let b = access.get(p.0, p.1, p.2);
-                with_block_name(b, |name| !name.is_empty() && is_sturdy_face(name))
+                let f = block_flags(b, tags);
+                (f & BLOCK_FLAG_NON_EMPTY) != 0 && (f & BLOCK_FLAG_SOLID) != 0
             }
             Self::InsideWorldBounds { offset } => {
                 let p = at(Some(*offset));
@@ -882,7 +1061,8 @@ impl BlockPredicate {
             Self::Unobstructed { offset } => {
                 let p = at(*offset);
                 let b = access.get(p.0, p.1, p.2);
-                with_block_name(b, |name| !name.is_empty() && is_air_like(name))
+                let f = block_flags(b, tags);
+                (f & BLOCK_FLAG_NON_EMPTY) != 0 && (f & BLOCK_FLAG_AIR_LIKE) != 0
             }
             Self::Offset(inner, o) => {
                 let p = (pos.0 + o.0, pos.1 + o.1, pos.2 + o.2);
@@ -1170,10 +1350,6 @@ fn is_solid_block(name: &str) -> bool {
                 | "minecraft:bamboo_sapling"
         )
         && !name.ends_with("_sapling")
-}
-
-fn is_sturdy_face(name: &str) -> bool {
-    is_solid_block(name)
 }
 
 fn is_land_replaceable(name: &str, tags: &BlockTags) -> bool {
@@ -2064,6 +2240,42 @@ impl RuleTest {
         }
     }
 
+    #[inline]
+    pub fn test_rid(
+        &self,
+        rid: BlockRuntimeId,
+        y: i32,
+        tags: &BlockTags,
+        rng: &mut ChunkRandom,
+    ) -> bool {
+        match self {
+            Self::AlwaysTrue => true,
+            Self::AllOf(rules) => rules.iter().all(|r| r.test_rid(rid, y, tags, rng)),
+            Self::AnyOf(rules) => rules.iter().any(|r| r.test_rid(rid, y, tags, rng)),
+            Self::Not(inner) => !inner.test_rid(rid, y, tags, rng),
+            Self::HeightMatch { min, max } => *min <= y && y <= *max,
+            Self::TagMatch(tag) => tag_contains_rid(tags, tag, rid),
+            Self::BlockMatch(block) => with_block_name(rid, |name| {
+                canonical_eq(block, name) || canonical_eq(block, java_canonical_name(name))
+            }),
+            Self::BlockStateMatch(state) => with_block_name(rid, |name| {
+                canonical_eq(state, name) || canonical_eq(state, java_canonical_name(name))
+            }),
+            Self::RandomBlockMatch { block, probability } => {
+                let matched = with_block_name(rid, |name| {
+                    canonical_eq(block, name) || canonical_eq(block, java_canonical_name(name))
+                });
+                matched && rng.next_f32() < *probability
+            }
+            Self::RandomBlockStateMatch { state, probability } => {
+                let matched = with_block_name(rid, |name| {
+                    canonical_eq(state, name) || canonical_eq(state, java_canonical_name(name))
+                });
+                matched && rng.next_f32() < *probability
+            }
+        }
+    }
+
     pub fn test(
         &self,
         access: &FeatureAccess<'_>,
@@ -2073,33 +2285,8 @@ impl RuleTest {
     ) -> bool {
         match self {
             Self::AlwaysTrue => true,
-            Self::AllOf(rules) => rules.iter().all(|r| r.test(access, pos, tags, rng)),
-            Self::AnyOf(rules) => rules.iter().any(|r| r.test(access, pos, tags, rng)),
-            Self::Not(inner) => !inner.test(access, pos, tags, rng),
             Self::HeightMatch { min, max } => *min <= pos.1 && pos.1 <= *max,
-            Self::TagMatch(tag) => {
-                with_block_name(access.get(pos.0, pos.1, pos.2), |name| tags.contains(tag, name))
-            }
-            Self::BlockMatch(block) => with_block_name(access.get(pos.0, pos.1, pos.2), |name| {
-                canonical_eq(block, name) || canonical_eq(block, java_canonical_name(name))
-            }),
-            Self::BlockStateMatch(state) => {
-                with_block_name(access.get(pos.0, pos.1, pos.2), |name| {
-                    canonical_eq(state, name) || canonical_eq(state, java_canonical_name(name))
-                })
-            }
-            Self::RandomBlockMatch { block, probability } => {
-                let matched = with_block_name(access.get(pos.0, pos.1, pos.2), |name| {
-                    canonical_eq(block, name) || canonical_eq(block, java_canonical_name(name))
-                });
-                matched && rng.next_f32() < *probability
-            }
-            Self::RandomBlockStateMatch { state, probability } => {
-                let matched = with_block_name(access.get(pos.0, pos.1, pos.2), |name| {
-                    canonical_eq(state, name) || canonical_eq(state, java_canonical_name(name))
-                });
-                matched && rng.next_f32() < *probability
-            }
+            _ => self.test_rid(access.get(pos.0, pos.1, pos.2), pos.1, tags, rng),
         }
     }
 }

@@ -211,11 +211,10 @@ pub(super) fn start_break(
     let profile = mining_profile_with_hand(world, target_snapshot.state, &hand);
     // Creative breaks immediately: never reads mining times, never attaches
     // BreakingState, and never emits BLOCK_START_BREAK crack progress.
-    // Swords / tridents / `can_destroy_in_creative: false` items are ignored
-    // (matching PowerNukkitX `PlayerAuthInputHandler`).
+    // Items with `sc:sword` or `can_destroy_in_creative: false` are ignored.
     if creative {
         world.remove_component::<BreakingState>(&request.entity);
-        if !can_destroy_in_creative(world, &request.entity, &hand) {
+        if !can_destroy_in_creative(world, &request.entity) {
             return;
         }
         if queue.has_pending_break_at(&world_id, request.position) {
