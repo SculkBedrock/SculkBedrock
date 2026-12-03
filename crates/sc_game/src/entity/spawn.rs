@@ -539,7 +539,7 @@ fn normalize_identifier(identifier: &str) -> String {
 ///
 /// - `world`: 根 World
 /// - `world_id`: 目标世界
-fn living_entity_count(world: &World, world_id: &MinecraftWorldId) -> usize {
+pub(crate) fn living_entity_count(world: &World, world_id: &MinecraftWorldId) -> usize {
     world
         .entities_with_component::<MinecraftEntity>()
         .into_iter()

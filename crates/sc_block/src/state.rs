@@ -99,6 +99,7 @@ pub mod flags {
     pub const CAN_CONTAIN_LIQUID: u64 = 1 << 9;
     pub const UNBREAKABLE: u64 = 1 << 10;
     pub const NO_COLLISION: u64 = 1 << 11;
+    pub const PORTAL: u64 = 1 << 12;
 }
 
 /// 以 [`BlockStateId`] 为下标的稠密能力位掩码表。

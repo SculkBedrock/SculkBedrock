@@ -57,6 +57,9 @@ pub struct ItemDrop {
     pub pickup_delay: u16,
     pub sleeping: bool,
     pub on_ground: bool,
+    pub portal_kind: Option<std::sync::Arc<str>>,
+    pub portal_charge_ticks: u16,
+    pub portal_cooldown_ticks: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -152,6 +155,9 @@ impl RegionItemDropStore {
             pickup_delay: INITIAL_PICKUP_DELAY,
             sleeping: false,
             on_ground: false,
+            portal_kind: None,
+            portal_charge_ticks: 0,
+            portal_cooldown_ticks: 0,
         };
         self.slots[slot_index as usize].value = Some(drop.clone());
         self.by_cell
@@ -223,16 +229,24 @@ impl RegionItemDropStore {
             let Some(drop) = self.get(handle) else {
                 return;
             };
-            let (runtime_id, stack, position, on_ground, age) = (
+            let (runtime_id, stack, position, on_ground, age, cooldown, has_portal) = (
                 drop.runtime_id,
                 drop.stack.clone(),
                 drop.position,
                 drop.on_ground,
                 drop.age_ticks,
+                drop.portal_cooldown_ticks,
+                drop.portal_kind.is_some(),
             );
-            // Merge gate: on-ground, on a 60-tick boundary, with stack room.
+            // Merge gate: on-ground, on a 60-tick boundary, with stack room,
+            // and never merging drops currently in or cooling down from portals.
             let max_stack = registry.max_stack_size(stack.runtime_id).max(1);
-            if !on_ground || age % MERGE_INTERVAL_TICKS != 0 || stack.count >= max_stack {
+            if !on_ground
+                || cooldown > 0
+                || has_portal
+                || age % MERGE_INTERVAL_TICKS != 0
+                || stack.count >= max_stack
+            {
                 return;
             }
             let Some(partner) = self.find_merge_partner(handle, position, &stack, max_stack) else {
@@ -296,6 +310,8 @@ impl RegionItemDropStore {
                         let other = drop.position;
                         if !same_item
                             || !drop.on_ground
+                            || drop.portal_cooldown_ticks > 0
+                            || drop.portal_kind.is_some()
                             || drop.stack.count.saturating_add(survivor_stack.count) > max_stack
                             || (other.x - position.x).abs() > MERGE_AXIS_RANGE
                             || (other.y - position.y).abs() > MERGE_AXIS_RANGE
@@ -624,6 +640,7 @@ impl ItemDropStore {
                     drop.velocity = next_velocity;
                     drop.age_ticks = next_age;
                     drop.pickup_delay = next_pickup_delay;
+                    drop.portal_cooldown_ticks = drop.portal_cooldown_ticks.saturating_sub(1);
                     drop.sleeping = next_sleeping;
                     drop.on_ground = on_ground;
                 }
@@ -733,6 +750,191 @@ impl ItemDropStore {
             .map(|store| store.active_handles().len())
             .sum()
     }
+
+    /// Number of active drops currently living in `world_id`.
+    pub fn count_in_world(&self, world_id: &MinecraftWorldId) -> usize {
+        self.worlds
+            .get(world_id)
+            .map(|store| store.by_runtime_id.len())
+            .unwrap_or(0)
+    }
+
+    /// Whether `handle` is still alive (valid generation) in `world_id`.
+    pub(crate) fn is_handle_live(&self, world_id: &MinecraftWorldId, handle: DropHandle) -> bool {
+        self.worlds
+            .get(world_id)
+            .and_then(|store| store.get(handle))
+            .is_some()
+    }
+
+    /// Collects up to `max_count` drop snapshots deterministically using a rotating cursor
+    /// so heavy item-farm worlds never starve later drops.
+    pub(crate) fn collect_portal_drop_candidates(
+        &self,
+        cursor: &mut usize,
+        max_count: usize,
+    ) -> Vec<PortalDropCandidate> {
+        if max_count == 0 || self.worlds.is_empty() {
+            return Vec::new();
+        }
+        let mut world_ids: Vec<&MinecraftWorldId> = self.worlds.keys().collect();
+        world_ids.sort_by_key(|id| id.world_id);
+        let mut all_handles: Vec<(&MinecraftWorldId, DropHandle)> = Vec::new();
+        for wid in world_ids {
+            if let Some(store) = self.worlds.get(wid) {
+                for handle in store.active_handles() {
+                    all_handles.push((wid, handle));
+                }
+            }
+        }
+        let total = all_handles.len();
+        if total == 0 {
+            *cursor = 0;
+            return Vec::new();
+        }
+        let start = *cursor % total;
+        let take = total.min(max_count);
+        let mut out = Vec::with_capacity(take);
+        for step in 0..take {
+            let (wid, handle) = all_handles[(start + step) % total];
+            if let Some(drop) = self.worlds.get(wid).and_then(|s| s.get(handle)) {
+                out.push(PortalDropCandidate {
+                    world_id: wid.clone(),
+                    handle,
+                    position: drop.position,
+                    portal_kind: drop.portal_kind.clone(),
+                    portal_charge_ticks: drop.portal_charge_ticks,
+                    portal_cooldown_ticks: drop.portal_cooldown_ticks,
+                });
+            }
+        }
+        *cursor = (start + take) % total;
+        out
+    }
+
+    /// Updates portal charge/kind and optional cooldown on a generation-checked `DropHandle`.
+    pub(crate) fn update_drop_portal_state(
+        &mut self,
+        world_id: &MinecraftWorldId,
+        handle: DropHandle,
+        portal_kind: Option<std::sync::Arc<str>>,
+        charge_ticks: u16,
+        cooldown_ticks: Option<u16>,
+    ) -> bool {
+        let Some(drop) = self
+            .worlds
+            .get_mut(world_id)
+            .and_then(|store| store.get_mut(handle))
+        else {
+            return false;
+        };
+        drop.portal_kind = portal_kind;
+        drop.portal_charge_ticks = charge_ticks;
+        if let Some(cd) = cooldown_ticks {
+            drop.portal_cooldown_ticks = drop.portal_cooldown_ticks.max(cd);
+        }
+        true
+    }
+
+    /// Atomically migrates one `ItemDrop` from `src_world` to `dst_world`, validating
+    /// `DropHandle` generation and destination `MAX_ACTIVE_DROPS_PER_WORLD` before removing
+    /// the source entry.
+    pub(crate) fn transfer_drop_between_worlds(
+        &mut self,
+        src_world: &MinecraftWorldId,
+        handle: DropHandle,
+        dst_world: &MinecraftWorldId,
+        target_pos: Position,
+        cooldown_ticks: u16,
+        publisher: &mut IntentPublisher<'_>,
+    ) -> Option<(DropHandle, u64, u64)> {
+        if src_world == dst_world {
+            let store = self.worlds.get_mut(src_world)?;
+            let old_rid = store.get(handle)?.runtime_id;
+            store.move_to(handle, target_pos);
+            if let Some(drop) = store.get_mut(handle) {
+                drop.velocity = Velocity::default();
+                drop.sleeping = false;
+                drop.on_ground = false;
+                drop.portal_kind = None;
+                drop.portal_charge_ticks = 0;
+                drop.portal_cooldown_ticks = cooldown_ticks;
+                publisher.publish(MoveItemEntity {
+                    world_id: src_world.clone(),
+                    runtime_id: old_rid,
+                    x: target_pos.x,
+                    y: target_pos.y,
+                    z: target_pos.z,
+                    on_ground: false,
+                });
+            }
+            return Some((handle, old_rid, old_rid));
+        }
+
+        if self.worlds.get(src_world)?.get(handle).is_none() {
+            return None;
+        }
+        let dst_active = self.count_in_world(dst_world);
+        if dst_active >= Self::MAX_ACTIVE_DROPS_PER_WORLD {
+            return None;
+        }
+
+        let old = self.worlds.get_mut(src_world)?.remove(handle)?;
+        if self
+            .worlds
+            .get(src_world)
+            .is_some_and(|store| store.active_handles().is_empty())
+        {
+            self.worlds.remove(src_world);
+        }
+
+        let next_runtime_id = self.next_runtime_id.max(1_000_000).wrapping_add(1);
+        self.next_runtime_id = next_runtime_id;
+
+        let dst_store = self.worlds.entry(dst_world.clone()).or_default();
+        let inserted = dst_store.allocate(
+            next_runtime_id,
+            old.stack.clone(),
+            target_pos,
+            Velocity::default(),
+        );
+        if let Some(dst_drop) = dst_store.get_mut(inserted.handle) {
+            dst_drop.age_ticks = old.age_ticks;
+            dst_drop.pickup_delay = old.pickup_delay;
+            dst_drop.portal_cooldown_ticks = cooldown_ticks;
+            dst_drop.portal_kind = None;
+            dst_drop.portal_charge_ticks = 0;
+        }
+
+        publisher.publish(DespawnItemEntity {
+            world_id: src_world.clone(),
+            runtime_id: old.runtime_id,
+        });
+        publisher.publish(SpawnItemEntity {
+            world_id: dst_world.clone(),
+            runtime_id: next_runtime_id,
+            x: target_pos.x,
+            y: target_pos.y,
+            z: target_pos.z,
+            motion_x: 0.0,
+            motion_y: 0.0,
+            motion_z: 0.0,
+            stack: old.stack,
+        });
+
+        Some((inserted.handle, old.runtime_id, next_runtime_id))
+    }
+}
+
+/// Bounded read-only drop snapshot passed from `ItemDropStore` into `portal_transit_tick`.
+#[derive(Clone, Debug)]
+pub(crate) struct PortalDropCandidate {
+    pub world_id: MinecraftWorldId,
+    pub handle: DropHandle,
+    pub position: Position,
+    pub portal_kind: Option<std::sync::Arc<str>>,
+    pub portal_charge_ticks: u16,
+    pub portal_cooldown_ticks: u16,
 }
 
 impl RegionItemDropStore {

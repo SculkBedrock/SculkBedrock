@@ -41,9 +41,9 @@ use crate::entity::visibility::fence_entity_visibility;
 use crate::movement::PlayerMovement;
 use crate::net::intent::player::PlayerMoveMode;
 use crate::net::{
-    AbortDimensionTransition, BeginDimensionTransition, IntentPublisher, IntentReliability,
-    MovePlayer, NetworkOutbox, ResyncInventory, SyncGamemode, SyncHealth, SyncHunger,
-    SyncSpawnAndTime,
+    AbortDimensionTransition, BeginDimensionTransition, FinishDimensionTransition, IntentPublisher,
+    IntentReliability, MovePlayer, NetworkOutbox, ResyncInventory, SyncGamemode, SyncHealth,
+    SyncHunger, SyncSpawnAndTime,
 };
 use crate::profile::{PlayerProfileSnapshot, PlayerProfileStore, ProfileStoreError};
 use crate::world::{EntityLocation, GameWorldId, GameWorldMap, PlayerGameWorld};
@@ -634,10 +634,12 @@ fn advance_transfer(
             ticks_elapsed,
         } => {
             *ticks_elapsed = ticks_elapsed.saturating_add(1);
-            let center_delivered = world
-                .get_component::<ChunkView>(&tx.entity)
-                .is_none_or(|view| view.read().used_chunks.contains(center_key));
-            if !center_delivered && *ticks_elapsed < MAX_STREAM_BARRIER_TICKS {
+            let chunks_ready = world.get_component::<ChunkView>(&tx.entity).is_none_or(|view| {
+                let data = view.read();
+                let min_ready = if data.radius <= 0 { 1 } else { 9 };
+                data.used_chunks.contains(center_key) && data.used_chunks.len() >= min_ready
+            });
+            if !chunks_ready && *ticks_elapsed < MAX_STREAM_BARRIER_TICKS {
                 return AdvanceOutcome::KeepGoing;
             }
             if !publisher.admits(IntentReliability::ReliableFact) {
@@ -649,10 +651,20 @@ fn advance_transfer(
                 state.teleport_ticks = 0;
                 state.last_position = Some(tx.target_position);
             }
+            if tx.needs_wire_dimension_change {
+                publisher.publish(FinishDimensionTransition {
+                    entity_id: tx.runtime_id,
+                    operation_id: tx.operation_id,
+                });
+            }
+            let base_offset = world
+                .get_component::<sc_entity::motion::PhysicsBody>(&tx.entity)
+                .map(|p| p.base_offset)
+                .unwrap_or(1.62);
             publisher.publish(MovePlayer {
                 entity_id: tx.runtime_id,
                 x: tx.target_position.x,
-                y: tx.target_position.y,
+                y: tx.target_position.y + base_offset,
                 z: tx.target_position.z,
                 pitch: tx.pitch,
                 yaw: tx.yaw,
@@ -709,6 +721,15 @@ fn enter_source_fenced(
     }
 
     // 4) Switch wire dimension (with automatic transit bounce when same wire dim across groups).
+    //
+    // In Bedrock Edition (1.18+ / 1.26.40), after receiving `ChangeDimension` for a direct
+    // cross-dimension change (`!needs_transit_bounce`), the client enters the loading screen
+    // and waits for the server to stream the NEW dimension's `NetworkChunkPublisherUpdate`
+    // and `LevelChunk` packets BEFORE sending `PlayerAction(DIMENSION_CHANGE_ACK)`.
+    // Pausing `ChunkView` until `DIMENSION_CHANGE_ACK` deadlocks the client; therefore direct
+    // cross-dimension transfers commit world ownership & begin streaming destination chunks
+    // immediately after queuing `ChangeDimension`. Only same-wire-dimension bounce transfers
+    // wait in `AwaitingClientAck` for the intermediate bounce handshake.
     if tx.needs_wire_dimension_change {
         publisher.publish(BeginDimensionTransition {
             entity_id: tx.runtime_id,
@@ -721,11 +742,13 @@ fn enter_source_fenced(
             needs_transit_bounce: tx.needs_transit_bounce,
             respawn: tx.respawn,
         });
-        tx.stage = TransferStage::AwaitingClientAck {
-            prepared_profile,
-            ticks_elapsed: 0,
-        };
-        return AdvanceOutcome::KeepGoing;
+        if tx.needs_transit_bounce {
+            tx.stage = TransferStage::AwaitingClientAck {
+                prepared_profile,
+                ticks_elapsed: 0,
+            };
+            return AdvanceOutcome::KeepGoing;
+        }
     }
 
     commit_world_switch_and_stream(world, tx, prepared_profile, publisher)
@@ -820,7 +843,12 @@ fn commit_world_switch_and_stream(
         }
     }
 
-    // 5) Reset ChunkView to target space & resume chunk streaming.
+    // 5) Reset ChunkView to target space.
+    // When a direct wire `ChangeDimension` was just queued in `NetworkOutbox` (which flushes in
+    // `Last`, AFTER `SCChunkReorder`/`SCChunkSend` in the current tick), keep `ChunkView` paused
+    // until `sc_network::outbox` actually writes `ChangeDimension` + `NetworkChunkPublisherUpdate`
+    // to the wire, preventing `NetworkChunkPublisherUpdate` / `LevelChunk` from racing ahead of
+    // `ChangeDimension` and leaving the client with an unset chunk publisher (blank void).
     let target_chunk = ChunkPosition::from_world(
         tx.target_position.x.floor() as i32,
         tx.target_position.z.floor() as i32,
@@ -835,6 +863,9 @@ fn commit_world_switch_and_stream(
             radius,
             target_chunk,
         );
+        if tx.needs_wire_dimension_change && !tx.needs_transit_bounce {
+            view.set_paused(true);
+        }
     }
 
     tx.stage = TransferStage::StreamingTargetChunks {
@@ -1119,18 +1150,13 @@ mod tests {
             respawn: false,
         });
 
-        // Tick 1: Stage 1 passes -> Stage 2 SourceFenced pauses ChunkView, closes container,
-        // clears BreakingState, emits BeginDimensionTransition(from=0 -> to=1).
+        // Tick 1: Direct cross-dimension transfer (0 -> 1) closes container, clears BreakingState,
+        // emits BeginDimensionTransition(from=0 -> to=1), AND immediately switches ChunkView to
+        // Nether so destination chunks stream without deadlocking the Bedrock loading screen.
         app.update();
 
         assert!(app.world().get_component::<ContainerOpen>(&entity).is_none());
         assert!(app.world().get_component::<BreakingState>(&entity).is_none());
-        assert!(app.world().get_component::<ChunkView>(&entity).unwrap().is_paused());
-        assert_eq!(
-            *app.world().get_component::<MinecraftWorldId>(&entity).unwrap(),
-            ow_id,
-            "world ownership must NOT flip before DIMENSION_CHANGE_ACK"
-        );
         let op_id = {
             let mut outbox = app.world().get_resource_mut::<NetworkOutbox>().unwrap();
             let intents = outbox.drain();
@@ -1147,21 +1173,6 @@ mod tests {
             begin.operation_id
         };
 
-        // Tick 2 without ACK: remains in AwaitingClientAck.
-        app.update();
-        assert_eq!(
-            *app.world().get_component::<MinecraftWorldId>(&entity).unwrap(),
-            ow_id
-        );
-
-        // Deliver client DIMENSION_CHANGE_ACK -> Tick 3 commits Stage 4.
-        app.world().send_event(DimensionChangeAckEvent {
-            entity,
-            operation_id: op_id,
-            confirmed_wire_dimension: Some(1),
-        });
-        app.update();
-
         assert_eq!(
             *app.world().get_component::<MinecraftWorldId>(&entity).unwrap(),
             nether_id
@@ -1174,21 +1185,40 @@ mod tests {
         assert_eq!(loc.wire_dimension, 1);
         assert_eq!(loc.storage_dimension, 1);
         let view = app.world().get_component::<ChunkView>(&entity).unwrap();
-        assert!(!view.is_paused());
+        assert!(
+            view.is_paused(),
+            "ChunkView stays paused until outbox writes ChangeDimension + NetworkChunkPublisherUpdate"
+        );
         assert_eq!(view.read().world_id, nether_id);
 
-        // Deliver target landing chunk into used_chunks -> Tick 4 commits Stage 5 Teleport & Receipt.
-        view.write().used_chunks.insert(target_key);
+        // Simulate outbox resuming ChunkView after ChangeDimension + NetworkChunkPublisherUpdate,
+        // and delivering a 3x3 ring of destination chunks around target_key.
+        view.set_paused(false);
+        {
+            let mut guard = view.write();
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    guard.used_chunks.insert(ChunkKey::new(
+                        1,
+                        ChunkPosition::new(target_key.position.x + dx, target_key.position.z + dz),
+                    ));
+                }
+            }
+        }
         drop(view);
         app.update();
 
         let intents = app.world().get_resource_mut::<NetworkOutbox>().unwrap().drain();
         assert!(intents.iter().any(|intent| matches!(
             intent,
+            NetworkIntent::FinishDimensionTransition(f) if f.operation_id == op_id
+        )));
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
             NetworkIntent::MovePlayer(mp)
                 if mp.mode == PlayerMoveMode::Teleport
                     && (mp.x - 12.5).abs() < 0.001
-                    && (mp.y - 64.0).abs() < 0.001
+                    && (mp.y - (64.0 + 1.62)).abs() < 0.001
         )));
         let receipts = app
             .world()
@@ -1367,12 +1397,18 @@ mod tests {
             confirmed_wire_dimension: Some(0),
         });
         app.update();
-        app.world()
-            .get_component::<ChunkView>(&entity)
-            .unwrap()
-            .write()
-            .used_chunks
-            .insert(target_key);
+        {
+            let view = app.world().get_component::<ChunkView>(&entity).unwrap();
+            let mut guard = view.write();
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    guard.used_chunks.insert(ChunkKey::new(
+                        target_key.dimension,
+                        ChunkPosition::new(target_key.position.x + dx, target_key.position.z + dz),
+                    ));
+                }
+            }
+        }
         app.update();
 
         let receipts = app

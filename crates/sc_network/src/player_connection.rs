@@ -570,6 +570,15 @@ impl DimensionTransitionBarrier {
         self.active.read().is_some()
     }
 
+    /// Whether the barrier is currently waiting for a same-wire-dimension transit bounce ACK
+    /// (before the final destination dimension `ChangeDimension` has been sent).
+    pub fn is_bouncing(&self) -> bool {
+        self.active
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.transit_wire_dimension.is_some())
+    }
+
     pub fn begin(
         &self,
         operation_id: u64,
@@ -701,6 +710,10 @@ impl PlayerConnection {
         self.dimension_transition.is_active()
     }
 
+    pub fn is_dimension_transition_bouncing(&self) -> bool {
+        self.dimension_transition.is_bouncing()
+    }
+
     pub fn begin_dimension_transition(
         &self,
         operation_id: u64,
@@ -721,7 +734,7 @@ impl PlayerConnection {
 
     pub fn on_dimension_change_ack(&self) -> DimensionAckStep {
         let step = self.dimension_transition.on_ack();
-        if !matches!(step, DimensionAckStep::Inactive) {
+        if matches!(step, DimensionAckStep::SendFinal(_)) {
             self.delivery_barrier.begin();
         }
         step

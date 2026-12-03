@@ -165,6 +165,17 @@ pub struct AbortDimensionTransition {
     pub operation_id: u64,
 }
 
+/// 通知网络层目标维度首屏区块已下发，可结束客户端维度加载画面（`PlayStatus(PLAYER_SPAWN)`）。
+///
+/// Notifies the network domain that destination chunks are ready so the client
+/// can dismiss the dimension-change loading screen (`PlayStatus(PLAYER_SPAWN)`).
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct FinishDimensionTransition {
+    pub entity_id: u64,
+    pub operation_id: u64,
+}
+
 /// 跨世界组 Profile 切换或游戏模式变更时同步客户端游戏模式。
 ///
 /// Synchronizes player gamemode on cross-domain profile swap.

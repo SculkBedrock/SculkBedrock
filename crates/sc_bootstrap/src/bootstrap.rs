@@ -708,6 +708,14 @@ fn load_block_bundle(
             // Atomic publish: wholesale replacement (failure paths never reach here).
             *registry = sc_block::registry::BlockStateRegistry::from_block_snapshot(&snapshot);
             component_flags.build_from_snapshot(&snapshot);
+            sc_world::block_dictionary::BlockStateDictionary::global()
+                .set_liquid_containable_hashes(
+                    snapshot
+                        .states
+                        .iter()
+                        .filter(|st| snapshot.can_contain_liquid_of(st.index) == Some(true))
+                        .map(|st| st.hash),
+                );
             json_registry.publish(Arc::clone(&snapshot));
             // Compat-period derived adapter: independent dictionary copies of dynamic plugins still read palette bytes
             // (contents match the snapshot, never mixed sources).
@@ -1146,9 +1154,14 @@ fn bind_worldgen(
         let generator = Arc::new(sc_worldgen::BuiltinWorldGenerator::new(compiled, seed));
         let descriptor = generator.descriptor().clone();
         let desc_max_y = descriptor.cell.min_y + descriptor.cell.world_height as i32 - 1;
-        if descriptor.cell.min_y != dim_type.min_y || desc_max_y != dim_type.max_y {
+        let subchunk_aligned = (descriptor.cell.min_y - dim_type.min_y).rem_euclid(16) == 0
+            && (dim_type.max_y - desc_max_y).rem_euclid(16) == 0;
+        if descriptor.cell.min_y < dim_type.min_y
+            || desc_max_y > dim_type.max_y
+            || !subchunk_aligned
+        {
             log::error!(
-                "worldgen >> 维度 '{}' 定义高度 [{}, {}] 与 noise_settings '{}' 的高度 [{}, {}] 不一致；拒绝装配生成器",
+                "worldgen >> 维度 '{}' 定义高度 [{}, {}] 与 noise_settings '{}' 的高度 [{}, {}] 不兼容；拒绝装配生成器",
                 dim_type.identifier,
                 dim_type.min_y,
                 dim_type.max_y,
@@ -1621,6 +1634,91 @@ mod tests {
 
         let end = snapshot.by_identifier("minecraft:the_end").unwrap();
         assert_eq!((end.wire_dimension_id, end.min_y, end.max_y), (2, 0, 255));
+    }
+
+    #[test]
+    fn vanilla_the_end_worldgen_fits_dimension_bounds_and_generates_256_high_columns() {
+        use sc_world::chunk::ChunkPosition;
+        use sc_world::dimension::{DimensionCompileInput, DimensionRegistrySnapshot};
+        use sc_world::storage::{ChunkKey, WorldGenerator};
+        use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, WorldgenSources};
+
+        let pack_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40");
+        let dim_inputs: Vec<_> = ["overworld.json", "the_nether.json", "the_end.json"]
+            .into_iter()
+            .map(|f| {
+                let p = pack_root.join("definitions/dimensions").join(f);
+                DimensionCompileInput {
+                    relative_key: f.to_string(),
+                    source_path: format!("definitions/dimensions/{f}"),
+                    pack_name: "Vanilla-1.26.40".to_string(),
+                    layer_order: 0,
+                    raw_bytes: std::fs::read(&p).unwrap_or_else(|e| panic!("read {f}: {e}")),
+                }
+            })
+            .collect();
+        let dim_snap = DimensionRegistrySnapshot::compile(&dim_inputs, &[])
+            .expect("compile vanilla dimensions");
+        let end_dim = dim_snap.by_identifier("minecraft:the_end").unwrap();
+
+        let wg_root = pack_root.join("definitions/worldgen");
+        let mut sources = WorldgenSources::default();
+        for (dir_name, dst) in [
+            ("noise_settings", &mut sources.noise_settings),
+            ("density_function", &mut sources.density_functions),
+            ("noise", &mut sources.noises),
+            ("material_rule", &mut sources.material_rules),
+            (
+                "multi_noise_biome_source_parameter_list",
+                &mut sources.biome_parameters,
+            ),
+        ] {
+            let sub = wg_root.join(dir_name);
+            if !sub.exists() {
+                continue;
+            }
+            let mut stack = vec![sub.clone()];
+            while let Some(cur) = stack.pop() {
+                for entry in std::fs::read_dir(&cur).unwrap() {
+                    let entry = entry.unwrap();
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                        let rel = p.strip_prefix(&sub).unwrap().to_string_lossy().replace('\\', "/");
+                        let key = if let Some((ns, rest)) = rel.split_once('/') {
+                            format!("{ns}:{}", rest.trim_end_matches(".json"))
+                        } else {
+                            format!("minecraft:{}", rel.trim_end_matches(".json"))
+                        };
+                        dst.insert(key, std::fs::read(&p).unwrap());
+                    }
+                }
+            }
+        }
+
+        let compiled = CompiledWorldgen::compile(&sources, "minecraft:end")
+            .expect("vanilla minecraft:end worldgen must compile");
+        let gen = BuiltinWorldGenerator::new(&compiled, 12345);
+        let desc = gen.descriptor();
+        let desc_max_y = desc.cell.min_y + desc.cell.world_height as i32 - 1;
+        assert!(desc.cell.min_y >= end_dim.min_y);
+        assert!(desc_max_y <= end_dim.max_y);
+        assert_eq!((desc.cell.min_y - end_dim.min_y).rem_euclid(16), 0);
+        assert_eq!((end_dim.max_y - desc_max_y).rem_euclid(16), 0);
+
+        let driver = gen.three_layer_driver().expect("three_layer_driver");
+        let base = driver
+            .prepare_base_snapshot(
+                1,
+                ChunkKey::new(2, ChunkPosition::new(6, 0)),
+                end_dim.min_y,
+                end_dim.max_y,
+            )
+            .expect("prepare_base_snapshot for TheEnd [0, 255]");
+        assert_eq!((base.chunk.min_y, base.chunk.max_y), (0, 255));
+        assert_eq!(base.chunk.subchunks.len(), 16);
     }
 
 }

@@ -237,7 +237,23 @@ pub enum SpawnPlatformKind {
 pub struct PortalLinkSpec {
     pub nether_portal_target: Option<String>,
     pub end_portal_target: Option<String>,
+    /// 自定义传送门通道映射（`channel -> target_dimension_identifier`）。
+    pub links: BTreeMap<String, String>,
     pub spawn_platform: SpawnPlatformKind,
+}
+
+impl PortalLinkSpec {
+    /// 根据传送门通道名称（如 `"nether"`、`"end"` 或自定义键）解析目标维度标识符。
+    pub fn resolve_target(&self, channel: &str) -> Option<&str> {
+        if let Some(target) = self.links.get(channel) {
+            return Some(target.as_str());
+        }
+        match channel {
+            "nether" => self.nether_portal_target.as_deref(),
+            "end" => self.end_portal_target.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// 编译校验后的不可变维度定义。
@@ -307,6 +323,7 @@ impl DimensionType {
             portal: PortalLinkSpec {
                 nether_portal_target: Some("minecraft:the_nether".to_string()),
                 end_portal_target: Some("minecraft:the_end".to_string()),
+                links: BTreeMap::new(),
                 spawn_platform: SpawnPlatformKind::None,
             },
         }
@@ -349,6 +366,7 @@ impl DimensionType {
             portal: PortalLinkSpec {
                 nether_portal_target: Some("minecraft:overworld".to_string()),
                 end_portal_target: None,
+                links: BTreeMap::new(),
                 spawn_platform: SpawnPlatformKind::None,
             },
         }
@@ -391,6 +409,7 @@ impl DimensionType {
             portal: PortalLinkSpec {
                 nether_portal_target: None,
                 end_portal_target: Some("minecraft:overworld".to_string()),
+                links: BTreeMap::new(),
                 spawn_platform: SpawnPlatformKind::ObsidianPlatform,
             },
         }
@@ -790,6 +809,14 @@ impl DimensionRegistrySnapshot {
                             staged.source_label, staged.dim.identifier
                         )));
                     }
+                }
+            }
+            for (channel, target_ident) in &staged.dim.portal.links {
+                if !by_ident.contains_key(target_ident) {
+                    return Err(DimensionCompileError::invalid(format!(
+                        "{} ('{}'): portal.links['{channel}'] references unknown dimension '{target_ident}'",
+                        staged.source_label, staged.dim.identifier
+                    )));
                 }
             }
         }

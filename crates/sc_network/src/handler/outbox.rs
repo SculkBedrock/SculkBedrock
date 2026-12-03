@@ -81,6 +81,10 @@ enum OutPacket {
     ContainerSetData(ContainerSetData),
     SetEntityData(SetEntityData),
     ChangeDimension(ChangeDimension),
+    NetworkChunkPublisherUpdate(crate::protocol::server::chunk::NetworkChunkPublisherUpdate),
+    ResumeChunkView,
+    PlayStatus(crate::protocol::server::login::PlayStatus),
+    PlayerAction(crate::protocol::client::action::PlayerAction),
     SetPlayerGameType(SetPlayerGameType),
     SetSpawnPosition(SetSpawnPosition),
     SetTime(SetTime),
@@ -1422,6 +1426,25 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                             respawn,
                         );
                         sends.push((player, OutPacket::ChangeDimension(pkt)));
+                        if !needs_transit_bounce {
+                            let radius = world
+                                .get_component::<ChunkView>(&player)
+                                .map(|v| ((v.read().radius.max(1) + 1) * 16) as u32)
+                                .unwrap_or(176);
+                            sends.push((
+                                player,
+                                OutPacket::NetworkChunkPublisherUpdate(
+                                    crate::protocol::server::chunk::NetworkChunkPublisherUpdate {
+                                        x: target_x.floor() as i32,
+                                        y: target_y.floor() as i32,
+                                        z: target_z.floor() as i32,
+                                        radius,
+                                        saved_chunks: Vec::new(),
+                                    },
+                                ),
+                            ));
+                            sends.push((player, OutPacket::ResumeChunkView));
+                        }
                     }
                 }
             }
@@ -1433,6 +1456,61 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     if let Some(connection) = world.get_component::<PlayerConnection>(&player) {
                         connection.abort_dimension_transition(operation_id);
                     }
+                }
+            }
+            NetworkIntent::FinishDimensionTransition(sc_game::net::FinishDimensionTransition {
+                entity_id,
+                operation_id,
+            }) => {
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    if let Some(connection) = world.get_component::<PlayerConnection>(&player) {
+                        connection.abort_dimension_transition(operation_id);
+                    }
+                    if let Some(view) = world.get_component::<ChunkView>(&player) {
+                        let (center, radius) = {
+                            let data = view.read();
+                            (data.center, ((data.radius.max(1) + 1) * 16) as u32)
+                        };
+                        let y = world
+                            .get_component::<sc_entity::motion::Transform>(&player)
+                            .map(|tf| tf.inner.read().position.y.floor() as i32)
+                            .unwrap_or(64);
+                        sends.push((
+                            player,
+                            OutPacket::NetworkChunkPublisherUpdate(
+                                crate::protocol::server::chunk::NetworkChunkPublisherUpdate {
+                                    x: center.x * 16 + 8,
+                                    y,
+                                    z: center.z * 16 + 8,
+                                    radius,
+                                    saved_chunks: Vec::new(),
+                                },
+                            ),
+                        ));
+                    }
+                    sends.push((
+                        player,
+                        OutPacket::PlayStatus(crate::protocol::server::login::PlayStatus {
+                            status: crate::protocol::server::login::PlayStatus::PLAYER_SPAWN,
+                        }),
+                    ));
+                    // Bedrock 1.19.50+ locks player movement for up to 10s after ChangeDimension
+                    // until the server sends PlayerAction(DIMENSION_CHANGE_ACK / SUCCESS = 14).
+                    sends.push((
+                        player,
+                        OutPacket::PlayerAction(crate::protocol::client::action::PlayerAction {
+                            runtime_entity_id: entity_id,
+                            action:
+                                crate::protocol::client::action::PlayerActionType::DIMENSION_CHANGE_ACK,
+                            block_x: 0,
+                            block_y: 0,
+                            block_z: 0,
+                            result_x: 0,
+                            result_y: 0,
+                            result_z: 0,
+                            face: 0,
+                        }),
+                    ));
                 }
             }
             NetworkIntent::SyncGamemode(sc_game::net::SyncGamemode {
@@ -1541,6 +1619,15 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             OutPacket::ContainerSetData(p) => connection.send_packet(p, true).await,
             OutPacket::SetEntityData(p) => connection.send_packet(p, true).await,
             OutPacket::ChangeDimension(p) => connection.send_packet(p, true).await,
+            OutPacket::NetworkChunkPublisherUpdate(p) => connection.send_packet(p, true).await,
+            OutPacket::ResumeChunkView => {
+                if let Some(view) = world.get_component::<ChunkView>(&target) {
+                    view.set_paused(false);
+                }
+                Ok(())
+            }
+            OutPacket::PlayStatus(p) => connection.send_packet(p, true).await,
+            OutPacket::PlayerAction(p) => connection.send_packet(p, true).await,
             OutPacket::SetPlayerGameType(p) => connection.send_packet(p, true).await,
             OutPacket::SetSpawnPosition(p) => connection.send_packet(p, true).await,
             OutPacket::SetTime(p) => connection.send_packet(p, true).await,
@@ -1740,6 +1827,10 @@ fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
             ..
         })
         | NetworkIntent::AbortDimensionTransition(sc_game::net::AbortDimensionTransition {
+            entity_id,
+            ..
+        })
+        | NetworkIntent::FinishDimensionTransition(sc_game::net::FinishDimensionTransition {
             entity_id,
             ..
         })

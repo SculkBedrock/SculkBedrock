@@ -37,7 +37,8 @@ pub use input::PlayerInput;
 pub use intent::{
     AbortDimensionTransition, BeginDimensionTransition, BlockAnimationCue, BlockBreakProgress,
     BlockBreakProgressCue, BroadcastEntityFeed, ClosePlayerInventory, CompleteItemUse,
-    CorrectBlockPrediction, CraftResponse, DespawnItemEntity, HideEntityFromViewers, HurtEntity,
+    CorrectBlockPrediction, CraftResponse, DespawnItemEntity, FinishDimensionTransition,
+    HideEntityFromViewers, HurtEntity,
     IntentPayload, IntentReliability, ItemUseMethodCue, MoveEntityAbsolute, MoveItemEntity,
     MovePlayer, NetworkIntent, OpenContainerWindow, OpenCraftingStation, OpenPlayerInventory,
     ParticleCue, PlayBlockAnimation, PlayParticle, PlaySound, PlayerMoveMode, RemoveEntity,

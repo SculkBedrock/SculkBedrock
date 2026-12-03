@@ -24,7 +24,7 @@
 //! the hit path takes one read lock + u32 lookup with zero allocation; entries are built only
 //! on first sight of a hash (inserted under double-checked locking).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -280,6 +280,10 @@ pub struct BlockStateDictionary {
     /// identifier to first-seen hash. Before defaults land, name-based lookups (e.g. /setblock)
     /// use the first-seen state of a block as its default.
     by_name: RwLock<HashMap<String, u32, RandomState>>,
+    /// 所有已知水/流动水状态哈希（O(1) 判定，用于组装期保留 Layer 1 水体）。
+    water_hashes: RwLock<HashSet<u32, RandomState>>,
+    /// 数据驱动 `sc:can_contain_liquid` 状态哈希集合（由版本包加载器注入；空时按回退规则判定）。
+    liquid_containable: RwLock<HashSet<u32, RandomState>>,
     /// 调色板网络状态变更代际号：供线程本地缓存做零锁失效检验。
     palette_generation: AtomicU64,
 }
@@ -296,6 +300,8 @@ impl BlockStateDictionary {
             entries: RwLock::new(HashMap::with_hasher(RandomState::new())),
             network_ids: RwLock::new(HashMap::with_hasher(RandomState::new())),
             by_name: RwLock::new(HashMap::with_hasher(RandomState::new())),
+            water_hashes: RwLock::new(HashSet::with_hasher(RandomState::new())),
+            liquid_containable: RwLock::new(HashSet::with_hasher(RandomState::new())),
             palette_generation: AtomicU64::new(1),
         };
         // Only pre-register internal sentinels. Network runtime ids must come from the version palette,
@@ -343,6 +349,11 @@ impl BlockStateDictionary {
         let entry = Arc::new(make_entry());
         if let Ok(mut by_name) = self.by_name.write() {
             by_name.entry(entry.name.clone()).or_insert(hash);
+        }
+        if entry.name == "minecraft:water" || entry.name == "minecraft:flowing_water" {
+            if let Ok(mut waters) = self.water_hashes.write() {
+                waters.insert(hash);
+            }
         }
         entries.insert(hash, entry);
     }
@@ -474,6 +485,35 @@ impl BlockStateDictionary {
         out
     }
 
+    /// 发布来自版本包的 `sc:can_contain_liquid` 状态哈希表，供区块组装保留含水层。
+    pub fn set_liquid_containable_hashes(&self, hashes: impl IntoIterator<Item = u32>) {
+        if let Ok(mut set) = self.liquid_containable.write() {
+            set.clear();
+            set.extend(hashes);
+        }
+    }
+
+    /// 判断哈希是否为水或流动水状态。
+    #[inline]
+    pub fn is_water_hash(&self, hash: u32) -> bool {
+        self.water_hashes
+            .read()
+            .ok()
+            .is_some_and(|waters| waters.contains(&hash))
+    }
+
+    /// 判断方块状态是否支持 Layer 1 含水：优先使用版本包 `sc:can_contain_liquid` 编译集，
+    /// 无数据包单测场景按原版可含水植物/珊瑚/结构体名称回退。
+    pub fn can_contain_liquid(&self, hash: u32) -> bool {
+        if let Ok(set) = self.liquid_containable.read() {
+            if !set.is_empty() {
+                return set.contains(&hash);
+            }
+        }
+        self.get(hash)
+            .is_some_and(|e| fallback_waterloggable_name(&e.name))
+    }
+
     /// 已注册条目数。
     ///
     /// Number of registered entries.
@@ -490,6 +530,30 @@ impl BlockStateDictionary {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn fallback_waterloggable_name(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant"
+            | "minecraft:sea_pickle"
+            | "minecraft:glow_lichen"
+            | "minecraft:sculk_vein"
+            | "minecraft:conduit"
+            | "minecraft:sea_lantern"
+            | "minecraft:mangrove_roots"
+            | "minecraft:pointed_dripstone"
+            | "minecraft:amethyst_cluster"
+    ) || name.ends_with("_coral")
+        || name.ends_with("_coral_fan")
+        || name.ends_with("_coral_wall_fan")
+        || name.ends_with("_stairs")
+        || name.ends_with("_slab")
+        || name.ends_with("_wall")
+        || name.ends_with("_fence")
 }
 
 #[cfg(test)]

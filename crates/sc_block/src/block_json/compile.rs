@@ -17,6 +17,7 @@ use sc_packloader::macros::ComponentKey;
 use sc_packloader::loot_tables::Loot;
 use crate::mining_drops::{compile_drops_from_loot, compile_mining};
 use crate::workstation::{compile_chest, compile_crafting_table, compile_furnace};
+use super::portal::compile_portal;
 
 /// 把合并后的组件映射编译为固定列（逐状态）。
 ///
@@ -205,6 +206,7 @@ fn compile_state_columns(
     let chest = compile_chest(merged, pack_id, file, key, budgets)?;
     let furnace = compile_furnace(merged, pack_id, file, key, budgets)?;
     let crafting_table = compile_crafting_table(merged, pack_id, file, key)?;
+    let portal = compile_portal(merged, pack_id, file, key)?;
 
     let mut plugin = Vec::new();
     for (name, value) in merged.iter() {
@@ -232,6 +234,7 @@ fn compile_state_columns(
     snapshot.chests.push(chest);
     snapshot.furnaces.push(furnace);
     snapshot.crafting_tables.push(crafting_table);
+    snapshot.portals.push(portal);
     snapshot.plugin_components.push(plugin);
     Ok(())
 }
@@ -537,6 +540,7 @@ pub fn compile_bundle(
         chests: Vec::with_capacity(total_states),
         furnaces: Vec::with_capacity(total_states),
         crafting_tables: Vec::with_capacity(total_states),
+        portals: Vec::with_capacity(total_states),
         plugin_components: Vec::with_capacity(total_states),
     };
 

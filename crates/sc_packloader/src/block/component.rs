@@ -21,6 +21,7 @@
 //! | `CanContainLiquid` | `sc:can_contain_liquid` | 服务端标志：是否允许液体层 |
 //! | `Unbreakable` | `sc:unbreakable` | 服务端标志：与 mining 互斥 |
 //! | `Mining` | `sc:mining` | 挖掘速度/收获/效率调整（`formula_version=1` 精确公式） |
+//! | `Portal` | `sc:portal` | 服务端传送门定义：通道、充能时长、音效、实体准入策略 |
 //!
 //! Loot-related components (`minecraft:loot` path reference with its parsed
 //! table content carried on the bundle, see [`crate::loot_tables`]) live in
@@ -562,6 +563,191 @@ pub struct Mining {
     pub enchantments: std::collections::BTreeMap<String, EfficiencyRule>,
 }
 
+/// 传送门目标维度解析方式（`sc:portal.destination`）。
+///
+/// Portal target dimension resolution mode (`sc:portal.destination`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PortalDestinationMode {
+    /// 按源维度 `sc:dimension.portal` 中的通道映射解析目标维度。
+    DimensionLink { channel: String },
+    /// 直接指定目标维度与可选世界组名称。
+    FixedDimension {
+        dimension: String,
+        #[serde(default)]
+        world_group: Option<String>,
+    },
+}
+
+/// 到达目标维度后的落点与结构策略（`sc:portal.arrival`）。
+///
+/// Destination placement strategy upon entering a portal (`sc:portal.arrival`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalArrivalStrategy {
+    /// 按坐标缩放搜索同通道传送门；未命中则在安全位置新建传送门（地狱门）。
+    #[default]
+    LinkOrBuildPortal,
+    /// 若目标维度配置出生平台则构建平台（如末地黑曜石平台），否则走玩家重生锚/安全出生点（末地门）。
+    PlatformOrRespawn,
+    /// 始终落地于目标维度安全出生点。
+    DimensionSpawn,
+    /// 始终落地于指定方块坐标（例如大厅/副本传点）。
+    FixedPosition { x: i32, y: i32, z: i32 },
+}
+
+/// `LinkOrBuildPortal` 模式的建门/搜索参数。
+///
+/// Link search and portal-frame build parameters for `LinkOrBuildPortal`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalLinkBuildSpec {
+    /// 门框方块标识符（默认 `"minecraft:obsidian"`）。
+    #[serde(default = "default_portal_frame_block")]
+    pub frame_block: String,
+    /// 进入高缩放压缩维度（如 8.0 下界）的水平搜索半径（默认 16）。
+    #[serde(default = "default_portal_compressed_radius")]
+    pub compressed_search_radius: i32,
+    /// 返回低缩放展开维度（如 1.0 主世界）的水平搜索半径（默认 128）。
+    #[serde(default = "default_portal_expanded_radius")]
+    pub expanded_search_radius: i32,
+    /// 门片轴向状态属性名（例如 `"portal_axis"`）。
+    #[serde(default)]
+    pub axis_property: Option<String>,
+}
+
+/// 传送门准入与非玩家实体行为策略（`sc:portal.entities`）。
+///
+/// Per-entity admission and cooldown policy for `sc:portal`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalEntityPolicy {
+    /// 是否允许玩家进入（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub players: bool,
+    /// 是否允许生物进入（`MinecraftMob`，默认 `false`）。
+    #[serde(default)]
+    pub mobs: bool,
+    /// 是否允许非生物版本的无生命 ECS 实体进入（矿车、船、盔甲架等，默认 `false`）。
+    #[serde(default)]
+    pub inanimate: bool,
+    /// 是否允许地面物品掉落物 `ItemDrop` 进入（默认 `false`）。
+    #[serde(default)]
+    pub items: bool,
+    /// 非空时仅允许白名单内的版本包实体标识符进入（不影响玩家与掉落物总开关）。
+    #[serde(default)]
+    pub allow_entities: Vec<String>,
+    /// 禁止通行的实体标识符黑名单（如 Boss：`minecraft:ender_dragon` / `minecraft:wither`）。
+    #[serde(default)]
+    pub deny_entities: Vec<String>,
+    /// 非玩家实体 / 掉落物是否允许在目标维度触发新建门结构或平台（默认 `false`）。
+    #[serde(default)]
+    pub non_player_can_create_structure: bool,
+    /// 非玩家实体 / 掉落物充能时长 tick（默认 `1`）。
+    #[serde(default = "default_portal_one_tick")]
+    pub charge_ticks_non_player: u16,
+    /// 非玩家实体 / 掉落物到达目标世界后的防回传冷却 tick（默认 `300`）。
+    #[serde(default = "default_portal_non_player_cooldown")]
+    pub non_player_cooldown_ticks: u16,
+}
+
+impl Default for PortalEntityPolicy {
+    fn default() -> Self {
+        Self {
+            players: true,
+            mobs: false,
+            inanimate: false,
+            items: false,
+            allow_entities: Vec::new(),
+            deny_entities: Vec::new(),
+            non_player_can_create_structure: false,
+            charge_ticks_non_player: default_portal_one_tick(),
+            non_player_cooldown_ticks: default_portal_non_player_cooldown(),
+        }
+    }
+}
+
+/// 服务端传送门方块组件（`sc:portal`）。
+///
+/// Server-side portal block component (`sc:portal`).
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Portal {
+    /// 传送门种类/通道名称（如 `"nether"`、`"end"`）。
+    pub kind: String,
+    /// 目标维度解析规则。
+    pub destination: PortalDestinationMode,
+    /// 到达目标维度后的落点策略（默认 `link_or_build_portal`）。
+    #[serde(default)]
+    pub arrival: PortalArrivalStrategy,
+    /// 生存/冒险模式玩家站立充能 tick（默认 `80`）。
+    #[serde(default = "default_portal_survival_charge")]
+    pub charge_ticks_survival: u16,
+    /// 创造模式玩家站立充能 tick（默认 `1`）。
+    #[serde(default = "default_portal_one_tick")]
+    pub charge_ticks_creative: u16,
+    /// 玩家落地后需连续离开门体的 tick 数（默认 `5`）。
+    #[serde(default = "default_portal_exit_clearance")]
+    pub exit_clearance_ticks: u16,
+    /// 玩家完成传送后的最小冷却 tick（默认 `10`）。
+    #[serde(default = "default_portal_cooldown")]
+    pub cooldown_ticks: u16,
+    /// 同时接触多类传送门时的优先级（越大越优先，默认 `0`）。
+    #[serde(default)]
+    pub priority: u8,
+    /// 充能期间播放的音效键（可选）。
+    #[serde(default)]
+    pub trigger_sound: Option<String>,
+    /// 充能音效触发间隔 tick（默认 `20`）。
+    #[serde(default = "default_portal_sound_interval")]
+    pub trigger_sound_interval: u16,
+    /// 完成传送时播放的音效键（可选）。
+    #[serde(default)]
+    pub travel_sound: Option<String>,
+    /// `LinkOrBuildPortal` 模式门框与搜索半径规格（可选）。
+    #[serde(default)]
+    pub link_spec: Option<PortalLinkBuildSpec>,
+    /// 实体准入与非玩家控制策略（缺省仅允许玩家）。
+    #[serde(default)]
+    pub entities: PortalEntityPolicy,
+}
+
+fn default_portal_frame_block() -> String {
+    "minecraft:obsidian".to_string()
+}
+
+fn default_portal_compressed_radius() -> i32 {
+    16
+}
+
+fn default_portal_expanded_radius() -> i32 {
+    128
+}
+
+fn default_portal_survival_charge() -> u16 {
+    80
+}
+
+fn default_portal_one_tick() -> u16 {
+    1
+}
+
+fn default_portal_exit_clearance() -> u16 {
+    5
+}
+
+fn default_portal_cooldown() -> u16 {
+    10
+}
+
+fn default_portal_sound_interval() -> u16 {
+    20
+}
+
+fn default_portal_non_player_cooldown() -> u16 {
+    300
+}
+
 /// Client-side/future ignore list: legal vanilla file content the server currently does not consume.
 /// Dropped at parse time (shapes vary: string/object/array), never enters snapshots.
 pub const IGNORED_COMPONENTS: &[&str] = &[
@@ -609,6 +795,7 @@ mod tests {
                 "sc:liquid",
                 "sc:mining",
                 "sc:needs_support",
+                "sc:portal",
                 "sc:random_tick",
                 "sc:replaceable",
                 "sc:unbreakable",
@@ -626,6 +813,36 @@ mod tests {
         assert_eq!(Chest::NAME, "sc:chest");
         assert_eq!(Furnace::NAME, "sc:furnace");
         assert_eq!(CraftingTable::NAME, "sc:crafting_table");
+        assert_eq!(Portal::NAME, "sc:portal");
+    }
+
+    #[test]
+    fn sc_portal_parses_defaults_and_non_player_policy() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            Portal::NAME.to_string(),
+            json!({
+                "kind": "nether",
+                "destination": { "mode": "dimension_link", "channel": "nether" },
+                "entities": {
+                    "players": true,
+                    "mobs": true,
+                    "items": true,
+                    "deny_entities": ["minecraft:ender_dragon"]
+                }
+            }),
+        );
+        let portal: Portal = BlockComponents::get_from(&map).expect("sc:portal 应解析");
+        assert_eq!(portal.kind, "nether");
+        assert_eq!(portal.arrival, PortalArrivalStrategy::LinkOrBuildPortal);
+        assert_eq!(portal.charge_ticks_survival, 80);
+        assert!(portal.entities.players);
+        assert!(portal.entities.mobs);
+        assert!(!portal.entities.inanimate);
+        assert!(portal.entities.items);
+        assert_eq!(portal.entities.charge_ticks_non_player, 1);
+        assert_eq!(portal.entities.non_player_cooldown_ticks, 300);
+        assert_eq!(portal.entities.deny_entities, vec!["minecraft:ender_dragon"]);
     }
 
     #[test]

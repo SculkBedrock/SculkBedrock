@@ -387,7 +387,7 @@ pub(crate) fn order_chunks(
             continue;
         };
         if !connection.get_status().can_send_chunks()
-            || connection.is_dimension_transition_active()
+            || connection.is_dimension_transition_bouncing()
         {
             continue;
         }
@@ -700,7 +700,7 @@ pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
             continue;
         };
         if !connection.get_status().can_send_chunks()
-            || connection.is_dimension_transition_active()
+            || connection.is_dimension_transition_bouncing()
         {
             continue;
         }

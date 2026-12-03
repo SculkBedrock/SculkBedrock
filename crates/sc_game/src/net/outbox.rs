@@ -465,6 +465,7 @@ fn is_coalescing_barrier(intent: &NetworkIntent) -> bool {
         | NetworkIntent::OpenCraftingStation(_)
         | NetworkIntent::BeginDimensionTransition(_)
         | NetworkIntent::AbortDimensionTransition(_)
+        | NetworkIntent::FinishDimensionTransition(_)
         | NetworkIntent::SyncGamemode(_)
         | NetworkIntent::SyncSpawnAndTime(_) => true,
         _ => false,

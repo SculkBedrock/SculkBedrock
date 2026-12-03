@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sc_block::block_json::{BlockJsonRegistry, BlockJsonSnapshot};
+use sc_block::block_json::{BlockJsonRegistry, BlockJsonSnapshot, PortalCompiled};
 use sc_block::registry::BlockStateRegistry;
 use sc_block::state::{flags, BlockComponentFlags, BlockPropertyValue};
 use sc_nbt::NbtValue;
@@ -51,7 +51,7 @@ pub struct EndPortalFrameState {
     pub facing: FrameFacing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PortalBlockAxis {
     X,
     Z,
@@ -75,6 +75,14 @@ pub struct PortalPalette {
     pub replaceable_non_liquid: HashSet<u32>,
     pub solid_blocks: HashSet<u32>,
     pub liquid_blocks: HashSet<u32>,
+    /// Data-driven `sc:portal` definitions indexed by block runtime hash.
+    pub portal_blocks: HashMap<u32, Arc<PortalCompiled>>,
+    /// Portal block states keyed by `(portal.kind, PortalBlockAxis)` (plus fallback unknown/default).
+    pub portal_states_by_kind: HashMap<(Box<str>, PortalBlockAxis), BlockRuntimeId>,
+    /// Valid frame block hashes grouped by block identifier (e.g. `"minecraft:obsidian"`, custom frame blocks).
+    pub frame_blocks_by_id: HashMap<Box<str>, HashSet<u32>>,
+    /// Default runtime id for each declared frame block identifier.
+    pub default_frame_hashes: HashMap<Box<str>, BlockRuntimeId>,
 }
 
 impl PortalPalette {
@@ -241,6 +249,94 @@ impl PortalPalette {
             }
         }
 
+        // Fill data-driven `sc:portal` definitions and custom frame/axis mappings from snapshot & flags.
+        let mut portal_blocks: HashMap<u32, Arc<PortalCompiled>> = HashMap::new();
+        let mut portal_states_by_kind: HashMap<(Box<str>, PortalBlockAxis), BlockRuntimeId> =
+            HashMap::new();
+        let mut frame_block_names: HashSet<Box<str>> = HashSet::new();
+        frame_block_names.insert(Box::from("minecraft:obsidian"));
+
+        if let Some(snap) = snapshot {
+            for (idx, maybe_portal) in snap.portals.iter().enumerate() {
+                let Some(portal) = maybe_portal else {
+                    continue;
+                };
+                let Some(st) = snap.state(idx as u32) else {
+                    continue;
+                };
+                portal_blocks.insert(st.hash, Arc::clone(portal));
+                if let Some(spec) = &portal.link_spec {
+                    frame_block_names.insert(spec.frame_block.clone());
+                }
+                let kind_key: Box<str> = portal.kind.clone();
+                let axis_prop_name = portal
+                    .link_spec
+                    .as_ref()
+                    .and_then(|s| s.axis_property.as_deref());
+                let axis = axis_prop_name
+                    .and_then(|prop| {
+                        st.props.iter().find_map(|(k, v)| {
+                            if k == prop {
+                                Some(match v.to_nbt() {
+                                    NbtValue::String(ref s) if s == "x" => PortalBlockAxis::X,
+                                    NbtValue::String(ref s) if s == "z" => PortalBlockAxis::Z,
+                                    _ => PortalBlockAxis::Unknown,
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or(PortalBlockAxis::Unknown);
+                portal_states_by_kind
+                    .entry((kind_key, axis))
+                    .or_insert(BlockRuntimeId(st.hash));
+            }
+            if has_flags {
+                if let Some(ft) = flags_table {
+                    for state in registry.states_snapshot() {
+                        if let Some(dense) = registry.by_runtime_id(BlockRuntimeId(state.hash)) {
+                            if ft.has(dense, flags::PORTAL) {
+                                if let Some(portal) = snap.portal_arc_of(dense.0) {
+                                    portal_blocks.insert(state.hash, Arc::clone(portal));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut frame_blocks_by_id: HashMap<Box<str>, HashSet<u32>> = HashMap::new();
+        let mut default_frame_hashes: HashMap<Box<str>, BlockRuntimeId> = HashMap::new();
+        if let Some(snap) = snapshot {
+            for name in &frame_block_names {
+                if let Some(h) = snap.default_hash(name) {
+                    frame_blocks_by_id.entry(name.clone()).or_default().insert(h);
+                    default_frame_hashes.insert(name.clone(), BlockRuntimeId(h));
+                }
+            }
+        }
+        for state in registry.states_snapshot() {
+            if frame_block_names.contains(state.name.as_ref()) {
+                let name: Box<str> = Box::from(state.name.as_ref());
+                frame_blocks_by_id
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(state.hash);
+                default_frame_hashes
+                    .entry(name)
+                    .or_insert(BlockRuntimeId(state.hash));
+            }
+        }
+        frame_blocks_by_id
+            .entry(Box::from("minecraft:obsidian"))
+            .or_default()
+            .extend(nether_frame_blocks.iter().copied());
+        default_frame_hashes
+            .entry(Box::from("minecraft:obsidian"))
+            .or_insert(obsidian);
+
         Self {
             air,
             obsidian,
@@ -256,6 +352,10 @@ impl PortalPalette {
             replaceable_non_liquid,
             solid_blocks,
             liquid_blocks,
+            portal_blocks,
+            portal_states_by_kind,
+            frame_blocks_by_id,
+            default_frame_hashes,
         }
     }
 
@@ -325,13 +425,72 @@ impl PortalPalette {
     pub fn is_liquid(&self, id: BlockRuntimeId) -> bool {
         self.liquid_blocks.contains(&id.0)
     }
+
+    #[inline]
+    pub fn portal_of(&self, id: BlockRuntimeId) -> Option<&Arc<PortalCompiled>> {
+        self.portal_blocks.get(&id.0)
+    }
+
+    #[inline]
+    pub fn is_any_portal(&self, id: BlockRuntimeId) -> bool {
+        self.portal_blocks.contains_key(&id.0)
+            || self.is_nether_portal(id)
+            || self.is_end_portal(id)
+    }
+
+    #[inline]
+    pub fn is_portal_of_kind(&self, id: BlockRuntimeId, kind: &str) -> bool {
+        if let Some(p) = self.portal_of(id) {
+            return p.kind.as_ref() == kind;
+        }
+        match kind {
+            "nether" => self.is_nether_portal(id),
+            "end" => self.is_end_portal(id),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_frame_block(&self, frame_block: &str, id: BlockRuntimeId) -> bool {
+        self.frame_blocks_by_id
+            .get(frame_block)
+            .is_some_and(|set| set.contains(&id.0))
+            || (frame_block == "minecraft:obsidian" && self.is_nether_frame(id))
+    }
+
+    #[inline]
+    pub fn frame_block_default(&self, frame_block: &str) -> BlockRuntimeId {
+        self.default_frame_hashes
+            .get(frame_block)
+            .copied()
+            .unwrap_or(self.obsidian)
+    }
+
+    #[inline]
+    pub fn portal_state_for_kind(&self, kind: &str, axis: PortalBlockAxis) -> Option<BlockRuntimeId> {
+        self.portal_states_by_kind
+            .get(&(Box::from(kind), axis))
+            .or_else(|| self.portal_states_by_kind.get(&(Box::from(kind), PortalBlockAxis::Unknown)))
+            .copied()
+            .or_else(|| {
+                if kind == "nether" {
+                    match axis {
+                        PortalBlockAxis::X => self.nether_portal_x.or(self.nether_portal_unknown),
+                        PortalBlockAxis::Z => self.nether_portal_z.or(self.nether_portal_unknown),
+                        PortalBlockAxis::Unknown => self.nether_portal_unknown.or(self.nether_portal_x),
+                    }
+                } else {
+                    None
+                }
+            })
+    }
 }
 
 /// Cache wrapper invalidated automatically whenever the underlying block registry
 /// grows or JSON snapshot reloads.
 #[derive(Default)]
 pub struct CachedPortalPalette {
-    key: Option<(usize, usize, bool)>,
+    key: Option<(usize, usize, usize)>,
     palette: Option<Arc<PortalPalette>>,
 }
 
@@ -345,10 +504,12 @@ impl CachedPortalPalette {
             .get_resource::<BlockComponentFlags>()
             .map(|r| r.len())
             .unwrap_or(0);
-        let has_snapshot = world
+        let snapshot_ptr = world
             .get_resource::<BlockJsonRegistry>()
-            .is_some_and(|r| r.get().is_some());
-        let next_key = (state_count, flags_len, has_snapshot);
+            .and_then(|r| r.get())
+            .map(|arc| Arc::as_ptr(&arc) as usize)
+            .unwrap_or(0);
+        let next_key = (state_count, flags_len, snapshot_ptr);
         if self.key == Some(next_key) {
             if let Some(p) = &self.palette {
                 return Arc::clone(p);

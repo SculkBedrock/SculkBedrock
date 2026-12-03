@@ -88,6 +88,10 @@ pub fn assemble_final_candidate_with_counter(
     let mut last_deco_origin: std::collections::HashMap<(u8, i32, u8, u8), crate::generation::identity::OriginCell> =
         std::collections::HashMap::new();
     let dict = crate::block_dictionary::BlockStateDictionary::global();
+    let air_id = crate::block_dictionary::air_runtime_id();
+    let water_source_id = dict
+        .find_hash_by_state("minecraft:water", "liquid_depth", "0")
+        .or_else(|| dict.first_hash_of("minecraft:water"));
 
     // 3. Apply block writes in order (zero-copy when fragment writes are already sorted)
     let mut sort_scratch: Vec<crate::generation::owner::FragmentBlockWrite> = Vec::new();
@@ -130,6 +134,19 @@ pub fn assemble_final_candidate_with_counter(
                     }
                 }
                 last_deco_origin.insert(cell, frag_origin);
+            }
+
+            if w.layer == 0 {
+                preserve_or_clear_water_layer(
+                    &mut chunk,
+                    dict,
+                    w.local_x,
+                    w.y,
+                    w.local_z,
+                    w.runtime_id,
+                    air_id,
+                    water_source_id,
+                );
             }
 
             chunk.set_block_at(
@@ -226,6 +243,45 @@ fn should_preserve_existing_cross_origin(
         || in_name.ends_with("_stem")
         || in_name.ends_with("_hyphae");
     !incoming_is_trunk
+}
+
+/// 当 Layer 0 写入将水体替换为可含水方块（如海草/海带/珊瑚/海泡菜/水下阶梯）时，
+/// 将 `minecraft:water` 保留到 Bedrock Layer 1；若写入空气、水本身或不可含水实体，
+/// 则清除陈旧的 Layer 1 水体。
+#[allow(clippy::too_many_arguments)]
+fn preserve_or_clear_water_layer(
+    chunk: &mut crate::chunk::Chunk,
+    dict: &crate::block_dictionary::BlockStateDictionary,
+    local_x: u8,
+    y: i32,
+    local_z: u8,
+    incoming_id: u32,
+    air_id: u32,
+    water_source_id: Option<u32>,
+) {
+    let prev_l0 = chunk
+        .block_at_layer(0, local_x, y, local_z)
+        .map_or(air_id, |b| b.0);
+    let prev_l1 = chunk
+        .block_at_layer(1, local_x, y, local_z)
+        .map_or(air_id, |b| b.0);
+    if prev_l0 == air_id && prev_l1 == air_id {
+        return;
+    }
+
+    let was_water =
+        dict.is_water_hash(prev_l0) || (prev_l1 != air_id && dict.is_water_hash(prev_l1));
+    if !was_water {
+        return;
+    }
+
+    if incoming_id != air_id && !dict.is_water_hash(incoming_id) && dict.can_contain_liquid(incoming_id) {
+        if let Some(water_id) = water_source_id {
+            chunk.set_block_at(1, local_x, y, local_z, BlockRuntimeId(water_id));
+        }
+    } else if prev_l1 != air_id {
+        chunk.set_block_at(1, local_x, y, local_z, BlockRuntimeId(air_id));
+    }
 }
 
 #[cfg(test)]
@@ -336,5 +392,103 @@ mod tests {
             cand1.column.read().block_at(5, 66, 5).unwrap().0,
             200
         );
+    }
+
+    #[test]
+    fn waterloggable_decorations_preserve_water_in_layer_1_and_solids_clear_it() {
+        use crate::block_dictionary::{
+            air_runtime_id, resolve_or_register_default, BlockStateDictionary,
+        };
+
+        let air = air_runtime_id();
+        let water = resolve_or_register_default("minecraft:water");
+        let seagrass = resolve_or_register_default("minecraft:seagrass");
+        let stone = resolve_or_register_default("minecraft:stone");
+        BlockStateDictionary::global().set_liquid_containable_hashes([seagrass]);
+
+        let mut chunk = Chunk::empty(ChunkPosition::new(0, 0), 0, -64, 319);
+        chunk.set_block_at(0, 4, 60, 4, BlockRuntimeId(water));
+        chunk.set_block_at(0, 5, 60, 5, BlockRuntimeId(water));
+        chunk.set_block_at(0, 6, 60, 6, BlockRuntimeId(water));
+        chunk.set_block_at(0, 7, 60, 7, BlockRuntimeId(air));
+
+        let base = BaseSnapshot::new(
+            0,
+            ChunkPosition::new(0, 0),
+            1,
+            0xcafe,
+            -64,
+            319,
+            Arc::new(chunk),
+            [64; 256],
+        );
+        let key = RegionOwnerKey::new(0, 0, 0);
+        let ticket = SubmissionTicket::new(key, 1, 0, 0, 1);
+
+        let fid_deco = FeatureId {
+            generator_fingerprint: 0xcafe,
+            dimension: 0,
+            stage: GenerationStage::Decoration,
+            feature_type: FeatureType::GroundDecoration,
+            origin: OriginCell::new(0, 0),
+            candidate_ordinal: 0,
+        };
+        let fid_later = FeatureId {
+            generator_fingerprint: 0xcafe,
+            dimension: 0,
+            stage: GenerationStage::Decoration,
+            feature_type: FeatureType::GroundDecoration,
+            origin: OriginCell::new(0, 0),
+            candidate_ordinal: 1,
+        };
+
+        let frag_deco = ChunkFragmentPayload {
+            fragment_id: FragmentId {
+                feature: fid_deco,
+                target_x: 0,
+                target_z: 0,
+                part_index: 0,
+            },
+            writes: vec![
+                // Underwater seagrass -> must waterlog Layer 1
+                FragmentBlockWrite { local_x: 4, y: 60, local_z: 4, runtime_id: seagrass, layer: 0 },
+                // Underwater block overwritten later by stone -> Layer 1 must stay air
+                FragmentBlockWrite { local_x: 5, y: 60, local_z: 5, runtime_id: seagrass, layer: 0 },
+                // Solid block over water -> Layer 1 must remain air
+                FragmentBlockWrite { local_x: 6, y: 60, local_z: 6, runtime_id: stone, layer: 0 },
+                // Containable block on dry air -> must NOT fabricate water in Layer 1
+                FragmentBlockWrite { local_x: 7, y: 60, local_z: 7, runtime_id: seagrass, layer: 0 },
+            ],
+        };
+        let frag_later = ChunkFragmentPayload {
+            fragment_id: FragmentId {
+                feature: fid_later,
+                target_x: 0,
+                target_z: 0,
+                part_index: 0,
+            },
+            writes: vec![FragmentBlockWrite {
+                local_x: 5,
+                y: 60,
+                local_z: 5,
+                runtime_id: stone,
+                layer: 0,
+            }],
+        };
+
+        let (cand, _) =
+            assemble_final_candidate(ticket, &base, &[frag_deco, frag_later], None).unwrap();
+        let col = cand.column.read();
+        assert_eq!(col.block_at_layer(0, 4, 60, 4).unwrap().0, seagrass);
+        assert_eq!(col.block_at_layer(1, 4, 60, 4).unwrap().0, water);
+
+        assert_eq!(col.block_at_layer(0, 5, 60, 5).unwrap().0, stone);
+        assert_eq!(col.block_at_layer(1, 5, 60, 5).unwrap().0, air);
+
+        assert_eq!(col.block_at_layer(0, 6, 60, 6).unwrap().0, stone);
+        assert_eq!(col.block_at_layer(1, 6, 60, 6).unwrap().0, air);
+
+        assert_eq!(col.block_at_layer(0, 7, 60, 7).unwrap().0, seagrass);
+        assert_eq!(col.block_at_layer(1, 7, 60, 7).unwrap().0, air);
     }
 }

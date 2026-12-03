@@ -5,6 +5,8 @@ use crate::block::interaction::{
     BlockPlacementReservations, BreakBlockRequest, PlaceBlockRequest,
 };
 use crate::block::BreakSettlementReceipts;
+use crate::entity::visibility::{ChunkEntityIndex, EntityChunkKey};
+use crate::item::drop::ItemDropStore;
 use crate::net::{NetworkIntent, NetworkOutbox, PendingConnectionFaults, PendingInventoryResync, SoundCue};
 use crate::profile::PlayerProfileStore;
 use crate::respawn::RespawnAnchor;
@@ -12,7 +14,7 @@ use crate::transfer::{
     transfer_tick, DimensionChangeAckEvent, TransferCoordinator, TransferOutcome, TransferReceipt,
     TransferRequest,
 };
-use crate::world::{GameWorldEntry, GameWorldId, GameWorldMap, WorldGroupId};
+use crate::world::{EntityLocation, GameWorldEntry, GameWorldId, GameWorldMap, WorldGroupId};
 use sc_block::block_json::{compile_bundle, BlockJsonRegistry};
 use sc_block::position::BlockPosition;
 use sc_block::registry::BlockStateRegistry;
@@ -27,12 +29,13 @@ use sc_ecs::event::reader::ManualEventReader;
 use sc_ecs::event::Events;
 use sc_ecs::system::{IntoSystem, System};
 use sc_ecs::world::World;
-use sc_entity::motion::{PhysicsBody, Position, Rotation, Transform};
+use sc_entity::motion::{PhysicsBody, Position, Rotation, Transform, Velocity};
 use sc_entity::MinecraftEntityId;
 use sc_item::{ItemDefinition, ItemRegistry, ItemStack, PlayerInventory};
 use sc_packloader::block::{
     fingerprint_bundle, parse_block_file, BlockBundleBudgets, BlockJsonBundle,
 };
+use sc_packloader::entity::{MinecraftEntity, MinecraftEntityDescription, MinecraftMob};
 use sc_packloader::item::{ItemComponentTable, WearProfile, WearTable};
 use sc_utils::game::client::MinecraftClient;
 use sc_utils::game::gamemode::Gamemode;
@@ -40,7 +43,7 @@ use sc_utils::world::client_data::MinecraftClientData;
 use sc_utils::world::data::MinecraftWorldData;
 use sc_utils::world::r#type::WorldType;
 use sc_world::chunk::{BlockRuntimeId, ChunkPosition};
-use sc_world::dimension::{DimensionType, WorldInstanceId};
+use sc_world::dimension::{DimensionType, DimensionTypeId, WorldInstanceId};
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager, WorldGroupPolicy};
 use sc_world::storage::{ChunkKey, EmptyWorldStorage, WorldChunkProvider};
 use sc_world::world::MinecraftWorld;
@@ -120,7 +123,36 @@ fn build_portal_test_world() -> (
                     "default_states": {"portal_axis": ["unknown", "x", "z"]}
                 },
                 "components": {
-                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                    "sc:portal": {
+                        "kind": "nether",
+                        "destination": {"mode": "dimension_link", "channel": "nether"},
+                        "arrival": "link_or_build_portal",
+                        "charge_ticks_survival": 80,
+                        "charge_ticks_creative": 1,
+                        "exit_clearance_ticks": 5,
+                        "cooldown_ticks": 10,
+                        "priority": 0,
+                        "trigger_sound": "portal.trigger",
+                        "trigger_sound_interval": 20,
+                        "travel_sound": "portal.travel",
+                        "link_spec": {
+                            "frame_block": "minecraft:obsidian",
+                            "compressed_search_radius": 16,
+                            "expanded_search_radius": 128,
+                            "axis_property": "portal_axis"
+                        },
+                        "entities": {
+                            "players": true,
+                            "mobs": true,
+                            "inanimate": true,
+                            "items": true,
+                            "deny_entities": ["minecraft:ender_dragon", "minecraft:wither"],
+                            "non_player_can_create_structure": true,
+                            "charge_ticks_non_player": 1,
+                            "non_player_cooldown_ticks": 300
+                        }
+                    }
                 },
                 "sc:protocol_runtime_ids": [20, 21, 22]
             }
@@ -133,7 +165,28 @@ fn build_portal_test_world() -> (
             "minecraft:block": {
                 "description": {"identifier": "minecraft:end_portal", "states": {}},
                 "components": {
-                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                    "sc:portal": {
+                        "kind": "end",
+                        "destination": {"mode": "dimension_link", "channel": "end"},
+                        "arrival": "platform_or_respawn",
+                        "charge_ticks_survival": 1,
+                        "charge_ticks_creative": 1,
+                        "exit_clearance_ticks": 5,
+                        "cooldown_ticks": 10,
+                        "priority": 10,
+                        "travel_sound": "mob.endermen.portal",
+                        "entities": {
+                            "players": true,
+                            "mobs": true,
+                            "inanimate": true,
+                            "items": true,
+                            "deny_entities": ["minecraft:ender_dragon", "minecraft:wither"],
+                            "non_player_can_create_structure": true,
+                            "charge_ticks_non_player": 1,
+                            "non_player_cooldown_ticks": 300
+                        }
+                    }
                 },
                 "sc:protocol_runtime_ids": [30]
             }
@@ -1330,3 +1383,919 @@ fn use_place_block_component_places_block_with_custom_sound_and_enforces_precond
         "rejected custom placement must not emit ghost custom sound"
     );
 }
+
+fn spawn_test_ecs_entity(
+    world: &World,
+    world_id: &MinecraftWorldId,
+    game_world_id: GameWorldId,
+    runtime_id: u64,
+    identifier: &str,
+    is_mob: bool,
+    pos: Position,
+) -> EntityId {
+    let chunk_key = {
+        let mgr = world.get_resource::<MinecraftWorldManager>().unwrap();
+        let mc = mgr.get_world(world_id).unwrap();
+        mc.chunk_key(ChunkPosition::from_world(
+            pos.x.floor() as i32,
+            pos.z.floor() as i32,
+        ))
+    };
+    let loc = {
+        let mgr = world.get_resource::<MinecraftWorldManager>().unwrap();
+        let mc = mgr.get_world(world_id).unwrap();
+        EntityLocation::from_world(mc, game_world_id)
+    };
+    let entity = world.spawn((
+        MinecraftEntityId(runtime_id),
+        world_id.clone(),
+        loc,
+        Transform::new(
+            pos,
+            Rotation {
+                yaw: 0.0,
+                pitch: 0.0,
+                head_yaw: 0.0,
+            },
+        ),
+        PhysicsBody::default(),
+        MinecraftEntity {
+            format_version: "1.20.0".to_string(),
+            description: Some(MinecraftEntityDescription {
+                identifier: identifier.to_string(),
+                runtime_identifier: None,
+                spawn_category: None,
+                is_spawnable: true,
+                is_summonable: true,
+                is_experimental: false,
+            }),
+        },
+        EntityChunkKey(Some(chunk_key)),
+    ));
+    if is_mob {
+        world.add_component(&entity, MinecraftMob);
+    }
+    if let Some(mut index) = world.get_resource_mut::<ChunkEntityIndex>() {
+        index.insert(world_id, chunk_key, entity);
+    }
+    entity
+}
+
+fn republish_portal_blocks(
+    world: &World,
+    portal_components: serde_json::Value,
+    extra_blocks: &[(&str, &str)],
+) -> Arc<PortalPalette> {
+    let air_json = (
+        "blocks/minecraft/air.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:air", "states": {}},
+                "components": {
+                    "sc:replaceable": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                },
+                "sc:protocol_runtime_ids": [1]
+            }
+        }"#,
+    );
+    let stone_json = (
+        "blocks/minecraft/stone.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:stone", "states": {}},
+                "components": {
+                    "minecraft:destructible_by_mining": {"value": 1.5},
+                    "minecraft:collision_box": {"origin": [-8, 0, -8], "size": [16, 16, 16]}
+                },
+                "sc:protocol_runtime_ids": [2]
+            }
+        }"#,
+    );
+    let obsidian_json = (
+        "blocks/minecraft/obsidian.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:obsidian", "states": {}},
+                "components": {
+                    "minecraft:destructible_by_mining": {"value": 35.0},
+                    "minecraft:collision_box": {"origin": [-8, 0, -8], "size": [16, 16, 16]}
+                },
+                "sc:protocol_runtime_ids": [3]
+            }
+        }"#,
+    );
+    let portal_body = serde_json::json!({
+        "format_version": "1.10.0",
+        "minecraft:block": {
+            "description": {
+                "identifier": "minecraft:portal",
+                "default_states": {"portal_axis": ["unknown", "x", "z"]}
+            },
+            "components": portal_components,
+            "sc:protocol_runtime_ids": [20, 21, 22]
+        }
+    })
+    .to_string();
+
+    let mut owned_specs: Vec<(String, String)> = vec![
+        (air_json.0.to_string(), air_json.1.to_string()),
+        (stone_json.0.to_string(), stone_json.1.to_string()),
+        (obsidian_json.0.to_string(), obsidian_json.1.to_string()),
+        ("blocks/minecraft/portal.json".to_string(), portal_body),
+    ];
+    for (path, body) in extra_blocks {
+        owned_specs.push(((*path).to_string(), (*body).to_string()));
+    }
+
+    let refs: Vec<(&str, &[u8])> = owned_specs
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_bytes()))
+        .collect();
+    let files: Vec<_> = owned_specs
+        .iter()
+        .map(|(p, b)| parse_block_file("test", p, b.as_bytes()).expect("block json parses"))
+        .collect();
+    let bundle = BlockJsonBundle {
+        schema_version: 1,
+        network_id_mode: "hashed".to_string(),
+        fingerprint: fingerprint_bundle(&refs, "hashed"),
+        files,
+        loot_tables: BTreeMap::new(),
+    };
+    let (snapshot, _) =
+        compile_bundle(&bundle, "test", &BlockBundleBudgets::default(), &|_| None, &|_| true)
+            .expect("bundle compiles");
+    let block_registry = BlockStateRegistry::from_block_snapshot(&snapshot);
+    let mut flags_table = BlockComponentFlags::default();
+    flags_table.build_from_snapshot(&snapshot);
+
+    world.insert_resource(block_registry);
+    world.insert_resource(flags_table);
+    world
+        .get_resource::<BlockJsonRegistry>()
+        .unwrap()
+        .publish(Arc::new(snapshot));
+    PortalPalette::from_world(world)
+}
+
+#[test]
+fn non_player_mob_and_inanimate_policies_with_waiting_block_commit_and_visibility_fence() {
+    let (world, palette, _, _) = build_portal_test_world();
+    world.insert_resource(ChunkEntityIndex::default());
+    let (ow_id, nether_id, end_id) = mount_trio_worlds(&world, None);
+
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), Some(63), palette.obsidian);
+    cache_chunk(&world, &end_id, ChunkPosition::new(6, -1), None, palette.obsidian);
+    cache_chunk(&world, &end_id, ChunkPosition::new(6, 0), None, palette.obsidian);
+    write_cached_block(
+        &world,
+        &ow_id,
+        BlockPosition::new(4, 65, 4),
+        palette.end_portal.unwrap(),
+    );
+
+    let pig = spawn_test_ecs_entity(
+        &world,
+        &ow_id,
+        GameWorldId(0),
+        101,
+        "minecraft:pig",
+        true,
+        Position::new(4.5, 65.0, 4.5),
+    );
+    let dragon = spawn_test_ecs_entity(
+        &world,
+        &ow_id,
+        GameWorldId(0),
+        102,
+        "minecraft:ender_dragon",
+        true,
+        Position::new(4.5, 65.0, 4.5),
+    );
+    let ow_chunk_key = world.get_component::<EntityChunkKey>(&pig).unwrap().0.unwrap();
+
+    let mut sys = PortalTestSystems::new();
+    // Tick 1: Pig triggers End portal charge & enters LoadingChunks; Ender Dragon is denied by deny_entities.
+    // Tick 2: Pig finishes LoadingChunks, schedules End obsidian platform blocks, and parks in
+    // WaitingBlockCommit BEFORE apply_block_changes runs.
+    sys.transit.run(&world);
+    sys.transit.run(&world);
+    assert_eq!(
+        world.get_component::<MinecraftWorldId>(&pig).unwrap().as_ref(),
+        &ow_id,
+        "pig must wait in WaitingBlockCommit before destination blocks commit"
+    );
+    assert_eq!(
+        world.get_component::<MinecraftWorldId>(&dragon).unwrap().as_ref(),
+        &ow_id,
+        "boss mob in deny_entities must never enter portal"
+    );
+    assert_eq!(
+        world
+            .get_resource::<PortalTransitCoordinator>()
+            .unwrap()
+            .non_player_in_flight_count(),
+        1
+    );
+
+    // Apply platform blocks (PostUpdate) -> Tick 3 sees BlockChangeResult, fences visibility, and transfers pig!
+    sys.apply.run(&world);
+    assert_eq!(
+        read_cached_block(
+            &world,
+            &end_id,
+            BlockPosition::new(END_PLATFORM_CENTER_X, END_PLATFORM_FLOOR_Y, END_PLATFORM_CENTER_Z)
+        ),
+        Some(palette.obsidian)
+    );
+    sys.transit.run(&world);
+
+    assert_eq!(
+        world.get_component::<MinecraftWorldId>(&pig).unwrap().as_ref(),
+        &end_id
+    );
+    assert_eq!(
+        world.get_component::<EntityLocation>(&pig).unwrap().space_id,
+        end_id
+    );
+    assert_eq!(
+        world.get_component::<EntityLocation>(&dragon).unwrap().space_id,
+        ow_id
+    );
+    let pig_tf = *world.get_component::<Transform>(&pig).unwrap().read();
+    assert!((pig_tf.position.x - 100.5).abs() < 0.01);
+    assert!((pig_tf.position.y - 49.0).abs() < 0.01);
+    assert!((pig_tf.position.z - 0.5).abs() < 0.01);
+    assert_eq!(pig_tf.velocity.x, 0.0);
+    assert_eq!(pig_tf.velocity.y, 0.0);
+    assert_eq!(pig_tf.velocity.z, 0.0);
+    assert_eq!(
+        world.get_component::<EntityChunkKey>(&pig).unwrap().0,
+        None,
+        "fence_entity_visibility must reset EntityChunkKey for viewer_sync re-indexing"
+    );
+    assert!(
+        !world
+            .get_resource::<ChunkEntityIndex>()
+            .unwrap()
+            .entities_in(&ow_id, ow_chunk_key)
+            .contains(&pig),
+        "old world ChunkEntityIndex must drop transferred mob"
+    );
+    let pig_portal = world
+        .get_component::<PortalPlayerState>(&pig)
+        .unwrap()
+        .inner
+        .read()
+        .clone();
+    assert!(pig_portal.must_exit_portal);
+    assert_eq!(pig_portal.cooldown_ticks, 299);
+
+    // Now test `mobs: false, inanimate: true` via sc:portal policy reload.
+    let updated_palette = republish_portal_blocks(
+        &world,
+        serde_json::json!({
+            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+            "sc:portal": {
+                "kind": "nether",
+                "destination": {"mode": "dimension_link", "channel": "nether"},
+                "arrival": "link_or_build_portal",
+                "entities": {
+                    "players": true,
+                    "mobs": false,
+                    "inanimate": true,
+                    "items": false,
+                    "non_player_can_create_structure": false,
+                    "charge_ticks_non_player": 1,
+                    "non_player_cooldown_ticks": 50
+                }
+            }
+        }),
+        &[],
+    );
+    cache_chunk(&world, &nether_id, ChunkPosition::new(0, 0), Some(63), updated_palette.obsidian);
+    let portal_x = updated_palette.nether_portal_x.unwrap();
+    // Build a small portal pane in Overworld at (8, 65, 8) AND matching existing pane in Nether at (1, 65, 1).
+    write_cached_block(&world, &ow_id, BlockPosition::new(8, 65, 8), portal_x);
+    write_cached_block(&world, &nether_id, BlockPosition::new(1, 65, 1), portal_x);
+
+    let denied_sheep = spawn_test_ecs_entity(
+        &world,
+        &ow_id,
+        GameWorldId(0),
+        103,
+        "minecraft:sheep",
+        true,
+        Position::new(8.5, 65.0, 8.5),
+    );
+    let boat = spawn_test_ecs_entity(
+        &world,
+        &ow_id,
+        GameWorldId(0),
+        104,
+        "minecraft:boat",
+        false,
+        Position::new(8.5, 65.0, 8.5),
+    );
+    {
+        let items = world.get_resource::<ItemRegistry>().unwrap();
+        let _ = items.register(ItemDefinition::new(2, "minecraft:stone").max_stack_size(64));
+        let mut drops = world.get_resource_mut::<ItemDropStore>().unwrap();
+        let mut outbox = world.get_resource_mut::<NetworkOutbox>().unwrap();
+        let mut pub_ = IntentPublisher::new(&mut outbox).with_world(&world);
+        assert!(drops.spawn_checked(
+            ow_id.clone(),
+            ItemStack::new(2, 1),
+            Position::new(8.5, 65.15, 8.5),
+            Velocity::default(),
+            &items,
+            &mut pub_,
+        ));
+    }
+
+    for _ in 0..40 {
+        sys.transit.run(&world);
+        if world.get_component::<MinecraftWorldId>(&boat).unwrap().as_ref() == &nether_id {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        world.get_component::<MinecraftWorldId>(&boat).unwrap().as_ref(),
+        &nether_id,
+        "inanimate entity must pass when entities.inanimate = true"
+    );
+    assert_eq!(
+        world.get_component::<MinecraftWorldId>(&denied_sheep).unwrap().as_ref(),
+        &ow_id,
+        "mob must stay when entities.mobs = false"
+    );
+    assert_eq!(
+        world.get_resource::<ItemDropStore>().unwrap().count_in_world(&ow_id),
+        1,
+        "item drop must stay when entities.items = false"
+    );
+    assert_eq!(
+        world.get_resource::<ItemDropStore>().unwrap().count_in_world(&nether_id),
+        0,
+        "item drop must not reach destination when entities.items = false"
+    );
+}
+
+#[test]
+fn item_drop_portal_transit_respects_policy_waiting_commit_cooldown_and_capacity() {
+    let (world, palette, _, _) = build_portal_test_world();
+    let (ow_id, nether_id, end_id) = mount_trio_worlds(&world, None);
+
+    {
+        let items = world.get_resource::<ItemRegistry>().unwrap();
+        let _ = items.register(ItemDefinition::new(1, "minecraft:apple").max_stack_size(64));
+    }
+
+    let stone = palette
+        .solid_blocks
+        .iter()
+        .copied()
+        .map(BlockRuntimeId)
+        .find(|&id| id != palette.obsidian)
+        .unwrap_or(palette.obsidian);
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), Some(63), stone);
+    for dcx in -1..=1 {
+        for dcz in -1..=1 {
+            cache_chunk(&world, &nether_id, ChunkPosition::new(dcx, dcz), Some(63), stone);
+        }
+    }
+
+    // Place a lit Overworld portal pane at (8, 65, 8) -> maps 8:1 to (1, 65, 1) in Nether (empty, worker creates portal).
+    write_cached_block(
+        &world,
+        &ow_id,
+        BlockPosition::new(8, 65, 8),
+        palette.nether_portal_x.unwrap(),
+    );
+
+    {
+        let items = world.get_resource::<ItemRegistry>().unwrap();
+        let mut drops = world.get_resource_mut::<ItemDropStore>().unwrap();
+        let mut outbox = world.get_resource_mut::<NetworkOutbox>().unwrap();
+        let mut pub_ = IntentPublisher::new(&mut outbox).with_world(&world);
+        assert!(drops.spawn_checked(
+            ow_id.clone(),
+            ItemStack::new(1, 3),
+            Position::new(8.5, 65.15, 8.5),
+            Velocity::new(0.2, 0.1, 0.0),
+            &items,
+            &mut pub_,
+        ));
+        let _ = outbox.drain();
+    }
+
+    let mut sys = PortalTestSystems::new();
+    // Advance until async worker finishes and pushes destination portal blocks into BlockChangeQueue.
+    let mut queued = false;
+    for _ in 0..80 {
+        sys.transit.run(&world);
+        if world.get_resource::<BlockChangeQueue>().unwrap().len() > 0 {
+            queued = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(queued, "worker must enqueue Nether portal blocks for item drop");
+
+    // Must NOT move drop before WaitingBlockCommit observes BlockChangeResult!
+    {
+        let drops = world.get_resource::<ItemDropStore>().unwrap();
+        assert_eq!(drops.count_in_world(&ow_id), 1);
+        assert_eq!(drops.count_in_world(&nether_id), 0);
+    }
+
+    sys.apply.run(&world);
+    sys.transit.run(&world);
+
+    {
+        let drops = world.get_resource::<ItemDropStore>().unwrap();
+        assert_eq!(drops.count_in_world(&ow_id), 0, "drop must despawn from source");
+        assert_eq!(drops.count_in_world(&nether_id), 1, "drop must spawn in destination");
+        let dst_items = drops.active_drops_in(&nether_id);
+        assert_eq!(dst_items.len(), 1);
+        assert_eq!(dst_items[0].1.count, 3);
+    }
+
+    let intents = world.get_resource_mut::<NetworkOutbox>().unwrap().drain();
+    assert!(
+        intents
+            .iter()
+            .any(|i| matches!(i, NetworkIntent::DespawnItemEntity(d) if d.world_id == ow_id)),
+        "source world DespawnItemEntity must be emitted"
+    );
+    assert!(
+        intents
+            .iter()
+            .any(|i| matches!(i, NetworkIntent::SpawnItemEntity(s) if s.world_id == nether_id && s.stack.count == 3)),
+        "destination world SpawnItemEntity must be emitted"
+    );
+
+    // Subsequent ticks must NOT bounce item back while portal_cooldown_ticks == 300 > 0!
+    for _ in 0..10 {
+        sys.transit.run(&world);
+    }
+    assert_eq!(world.get_resource::<ItemDropStore>().unwrap().count_in_world(&ow_id), 0);
+    assert_eq!(world.get_resource::<ItemDropStore>().unwrap().count_in_world(&nether_id), 1);
+
+    // Destination capacity saturation guard: fill end_id to MAX_ACTIVE_DROPS_PER_WORLD,
+    // verify transfer_drop_between_worlds fails closed without losing source drop!
+    {
+        let items = world.get_resource::<ItemRegistry>().unwrap();
+        let mut drops = world.get_resource_mut::<ItemDropStore>().unwrap();
+        let mut outbox = world.get_resource_mut::<NetworkOutbox>().unwrap();
+        let mut pub_ = IntentPublisher::new(&mut outbox).with_world(&world);
+        for _ in 0..ItemDropStore::MAX_ACTIVE_DROPS_PER_WORLD {
+            assert!(drops.spawn_checked(
+                end_id.clone(),
+                ItemStack::new(1, 1),
+                Position::new(0.5, 65.0, 0.5),
+                Velocity::default(),
+                &items,
+                &mut pub_,
+            ));
+        }
+        let mut cursor = 0;
+        let cand = drops
+            .collect_portal_drop_candidates(&mut cursor, ItemDropStore::MAX_ACTIVE_DROPS_PER_WORLD + 8)
+            .into_iter()
+            .find(|c| c.world_id == nether_id)
+            .expect("source drop in nether_id");
+        assert!(
+            drops
+                .transfer_drop_between_worlds(
+                    &nether_id,
+                    cand.handle,
+                    &end_id,
+                    Position::new(100.5, 49.0, 0.5),
+                    300,
+                    &mut pub_,
+                )
+                .is_none(),
+            "saturated destination store must reject drop transfer without data loss"
+        );
+        assert_eq!(drops.count_in_world(&nether_id), 1);
+        assert_eq!(drops.count_in_world(&end_id), ItemDropStore::MAX_ACTIVE_DROPS_PER_WORLD);
+    }
+}
+
+#[test]
+fn custom_sc_portal_fixed_dimension_fixed_position_and_custom_dimension_links() {
+    let (world, _, _, _) = build_portal_test_world();
+    let palette = republish_portal_blocks(
+        &world,
+        serde_json::json!({
+            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+        }),
+        &[
+            (
+                "blocks/custom/link_rift.json",
+                r#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {"identifier": "custom:link_rift", "states": {}},
+                        "components": {
+                            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                            "sc:portal": {
+                                "kind": "rift",
+                                "destination": {"mode": "dimension_link", "channel": "rift"},
+                                "arrival": "dimension_spawn",
+                                "charge_ticks_survival": 2,
+                                "trigger_sound": "custom.rift.charge",
+                                "trigger_sound_interval": 1,
+                                "travel_sound": "custom.rift.arrive",
+                                "entities": {"players": true, "mobs": false, "inanimate": false, "items": false}
+                            }
+                        },
+                        "sc:protocol_runtime_ids": [500]
+                    }
+                }"#,
+            ),
+            (
+                "blocks/custom/direct_gate.json",
+                r#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {"identifier": "custom:direct_gate", "states": {}},
+                        "components": {
+                            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                            "sc:portal": {
+                                "kind": "direct_gate",
+                                "destination": {"mode": "fixed_dimension", "dimension": "custom:sky_arena"},
+                                "arrival": {"fixed_position": {"x": 42, "y": 80, "z": -16}},
+                                "charge_ticks_survival": 1,
+                                "travel_sound": "custom.direct.warp"
+                            }
+                        },
+                        "sc:protocol_runtime_ids": [501]
+                    }
+                }"#,
+            ),
+        ],
+    );
+
+    let group_id = test_group_id();
+    let mut manager = MinecraftWorldManager::new();
+    manager.ensure_group(group_id, "world", std::path::PathBuf::from("world"), Default::default(), true);
+
+    let mut ow_dim = dim_overworld();
+    ow_dim.portal.links.insert("rift".to_string(), "custom:sky_arena".to_string());
+    let mut ow_data = MinecraftWorldData::default();
+    ow_data.world_type = Some(WorldType::Overworld);
+    let ow_mc = MinecraftWorld::new(
+        MinecraftWorldId::random(),
+        "world".to_string(),
+        std::path::PathBuf::from("world"),
+        ow_data,
+        WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
+    )
+    .with_dimension_binding(group_id, ow_dim);
+
+    let mut sky_dim = DimensionType::vanilla_overworld();
+    sky_dim.type_id = DimensionTypeId(10);
+    sky_dim.identifier = "custom:sky_arena".to_string();
+    sky_dim.storage.leveldb_dimension_id = 10;
+    let mut sky_data = MinecraftWorldData::default();
+    sky_data.world_type = Some(WorldType::Overworld);
+    sky_data.spawn_x = 12;
+    sky_data.spawn_y = 120;
+    sky_data.spawn_z = -4;
+    let sky_mc = MinecraftWorld::new(
+        MinecraftWorldId::random(),
+        "world_sky".to_string(),
+        std::path::PathBuf::from("world"),
+        sky_data,
+        WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
+    )
+    .with_dimension_binding(group_id, sky_dim);
+
+    let ow_id = manager.push_world_in_group(group_id, WorldType::Overworld, ow_mc);
+    let sky_id = manager.push_world_in_group(group_id, WorldType::Overworld, sky_mc);
+    world.insert_resource(manager);
+
+    let reg = world.get_resource::<BlockStateRegistry>().unwrap().clone();
+    let link_rift_id = reg.runtime_id(reg.state_of("custom:link_rift", &[]).unwrap()).unwrap();
+    let direct_gate_id = reg.runtime_id(reg.state_of("custom:direct_gate", &[]).unwrap()).unwrap();
+
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), Some(63), palette.obsidian);
+    cache_chunk(&world, &sky_id, ChunkPosition::new(0, -1), Some(63), palette.obsidian);
+    cache_chunk(&world, &sky_id, ChunkPosition::from_world(42, -16), Some(79), palette.obsidian);
+    write_cached_block(&world, &ow_id, BlockPosition::new(3, 65, 3), link_rift_id);
+    write_cached_block(&world, &ow_id, BlockPosition::new(10, 65, 10), direct_gate_id);
+
+    let p_link = spawn_test_player(&world, &ow_id, Position::new(3.5, 65.0, 3.5), Gamemode::Survival);
+    let p_direct = spawn_test_player(&world, &ow_id, Position::new(10.5, 65.0, 10.5), Gamemode::Survival);
+
+    let mut sys = PortalTestSystems::new();
+    // Tick 1: p_link charges 1/2 (emits custom trigger_sound); p_direct completes 1/1 -> LoadingChunks.
+    sys.transit.run(&world);
+    assert!(sys.read_transfer_requests(&world).is_empty());
+
+    // Tick 2: p_direct publishes FixedDimension + FixedPosition TransferRequest; p_link completes 2/2 -> LoadingChunks.
+    sys.transit.run(&world);
+    let first_reqs = sys.read_transfer_requests(&world);
+    assert_eq!(first_reqs.len(), 1);
+    assert_eq!(first_reqs[0].entity, p_direct);
+    assert_eq!(first_reqs[0].target_space_id, sky_id);
+    assert!((first_reqs[0].target_position.x - 42.5).abs() < 0.01);
+    assert!((first_reqs[0].target_position.y - 80.0).abs() < 0.01);
+    assert!((first_reqs[0].target_position.z - (-15.5)).abs() < 0.01);
+
+    // Tick 3: p_link resolves custom channel "rift" to custom:sky_arena safe spawn!
+    sys.transit.run(&world);
+    let second_reqs = sys.read_transfer_requests(&world);
+    assert_eq!(second_reqs.len(), 1);
+    assert_eq!(second_reqs[0].entity, p_link);
+    assert_eq!(second_reqs[0].target_space_id, sky_id);
+    assert!((second_reqs[0].target_position.x - 12.0).abs() < 0.05);
+    assert!((second_reqs[0].target_position.y - 120.0).abs() < 0.05);
+    assert!((second_reqs[0].target_position.z - (-4.0)).abs() < 0.05);
+
+    let cues: Vec<SoundCue> = world
+        .get_resource_mut::<NetworkOutbox>()
+        .unwrap()
+        .drain()
+        .into_iter()
+        .filter_map(|i| match i {
+            NetworkIntent::PlaySound(p) => Some(p.cue),
+            _ => None,
+        })
+        .collect();
+    assert!(cues.contains(&SoundCue::Custom(Arc::from("custom.rift.charge"))));
+    assert!(cues.contains(&SoundCue::Custom(Arc::from("custom.rift.arrive"))));
+    assert!(cues.contains(&SoundCue::Custom(Arc::from("custom.direct.warp"))));
+}
+
+#[test]
+fn non_player_cannot_create_structure_when_policy_disallows_it() {
+    let (world, _, _, _) = build_portal_test_world();
+    let palette = republish_portal_blocks(
+        &world,
+        serde_json::json!({
+            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+            "sc:portal": {
+                "kind": "nether",
+                "destination": {"mode": "dimension_link", "channel": "nether"},
+                "arrival": "link_or_build_portal",
+                "entities": {
+                    "players": true,
+                    "mobs": true,
+                    "inanimate": false,
+                    "items": false,
+                    "non_player_can_create_structure": false,
+                    "charge_ticks_non_player": 1
+                }
+            }
+        }),
+        &[],
+    );
+    let (ow_id, nether_id, _) = mount_trio_worlds(&world, None);
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), Some(63), palette.obsidian);
+    cache_chunk(&world, &nether_id, ChunkPosition::new(0, 0), Some(63), palette.obsidian);
+    write_cached_block(
+        &world,
+        &ow_id,
+        BlockPosition::new(8, 65, 8),
+        palette.nether_portal_x.unwrap(),
+    );
+
+    let pig = spawn_test_ecs_entity(
+        &world,
+        &ow_id,
+        GameWorldId(0),
+        201,
+        "minecraft:pig",
+        true,
+        Position::new(8.5, 65.0, 8.5),
+    );
+    let mut sys = PortalTestSystems::new();
+    for _ in 0..40 {
+        sys.transit.run(&world);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        world.get_component::<MinecraftWorldId>(&pig).unwrap().as_ref(),
+        &ow_id,
+        "mob must stay in Overworld when no destination portal exists and structure creation is disabled"
+    );
+    assert_eq!(
+        world.get_resource::<BlockChangeQueue>().unwrap().len(),
+        0,
+        "no portal/obsidian blocks may be queued when non_player_can_create_structure = false"
+    );
+}
+
+#[test]
+fn vanilla_pack_portals_allow_player_movement_walk_in_and_trigger_transfer() {
+    use crate::movement::{movement_input_drain, PlayerMovement};
+    use crate::net::PlayerInput;
+
+    let (world, _, _, _) = build_portal_test_world();
+
+    let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
+    let raw_files = [
+        ("blocks/air.json", std::fs::read(vanilla_blocks.join("air.json")).unwrap()),
+        ("blocks/obsidian.json", std::fs::read(vanilla_blocks.join("obsidian.json")).unwrap()),
+        ("blocks/fire.json", std::fs::read(vanilla_blocks.join("fire.json")).unwrap()),
+        ("blocks/portal.json", std::fs::read(vanilla_blocks.join("portal.json")).unwrap()),
+        ("blocks/end_portal.json", std::fs::read(vanilla_blocks.join("end_portal.json")).unwrap()),
+        (
+            "blocks/end_portal_frame.json",
+            std::fs::read(vanilla_blocks.join("end_portal_frame.json")).unwrap(),
+        ),
+    ];
+    let refs: Vec<(&str, &[u8])> = raw_files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    let files = refs
+        .iter()
+        .map(|(p, b)| parse_block_file("Vanilla-1.26.40", p, b).expect("parse vanilla block"))
+        .collect();
+    let bundle = BlockJsonBundle {
+        schema_version: 1,
+        network_id_mode: "hashed".to_string(),
+        fingerprint: fingerprint_bundle(&refs, "hashed"),
+        files,
+        loot_tables: BTreeMap::new(),
+    };
+    let (snapshot, _) = compile_bundle(
+        &bundle,
+        "Vanilla-1.26.40",
+        &BlockBundleBudgets::default(),
+        &|_| None,
+        &|_| true,
+    )
+    .expect("compile vanilla blocks");
+    let state_reg = BlockStateRegistry::from_block_snapshot(&snapshot);
+    let mut flags_table = BlockComponentFlags::default();
+    flags_table.build_from_snapshot(&snapshot);
+    let json_reg = BlockJsonRegistry::new();
+    json_reg.publish(Arc::new(snapshot));
+    world.insert_resource(json_reg);
+    world.insert_resource(state_reg);
+    world.insert_resource(flags_table);
+    world.insert_resource(PortalTransitCoordinator::default());
+
+    let palette = PortalPalette::from_world(&world);
+    let (ow_id, nether_id, end_id) = mount_trio_worlds(&world, None);
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), Some(63), palette.obsidian);
+    cache_chunk(&world, &nether_id, ChunkPosition::new(0, 0), Some(63), palette.obsidian);
+    cache_chunk(&world, &end_id, ChunkPosition::new(6, 0), None, palette.obsidian);
+    cache_chunk(&world, &end_id, ChunkPosition::new(6, -1), None, palette.obsidian);
+
+    // Build an existing obsidian Nether portal on the Nether side so planner resolves immediately.
+    build_obsidian_frame(
+        &world,
+        &nether_id,
+        &palette,
+        BlockPosition::new(1, 64, 1),
+        NetherPortalAxis::X,
+        2,
+        3,
+    );
+    write_cached_block(
+        &world,
+        &nether_id,
+        BlockPosition::new(1, 64, 1),
+        palette.nether_portal_x.unwrap(),
+    );
+    write_cached_block(
+        &world,
+        &ow_id,
+        BlockPosition::new(8, 65, 8),
+        palette.nether_portal_x.unwrap(),
+    );
+    write_cached_block(
+        &world,
+        &ow_id,
+        BlockPosition::new(12, 65, 8),
+        palette.end_portal.unwrap(),
+    );
+
+    // 1. Walk into Vanilla `minecraft:portal` via `movement_input_drain`.
+    let player_nether =
+        spawn_test_player(&world, &ow_id, Position::new(7.0, 64.0, 8.5), Gamemode::Creative);
+    world.add_component(&player_nether, PlayerMovement::default());
+    {
+        let pm = world.get_component::<PlayerMovement>(&player_nether).unwrap();
+        let mut s = pm.state.write();
+        s.push_input(
+            PlayerInput {
+                feet_x: 7.0,
+                feet_y: 64.0,
+                feet_z: 8.5,
+                tick: 1,
+                ..PlayerInput::default()
+            },
+            16,
+        );
+        s.push_input(
+            PlayerInput {
+                feet_x: 8.5,
+                feet_y: 64.0,
+                feet_z: 8.5,
+                tick: 2,
+                ..PlayerInput::default()
+            },
+            16,
+        );
+    }
+    let mut drain_sys = movement_input_drain.into_system();
+    drain_sys.run(&world);
+
+    let walked_pos = world
+        .get_component::<Transform>(&player_nether)
+        .unwrap()
+        .read()
+        .position;
+    assert!(
+        (walked_pos.x - 8.5).abs() < 1e-3,
+        "movement_input_drain must allow stepping into Vanilla minecraft:portal, got {walked_pos:?}"
+    );
+
+    let mut sys = PortalTestSystems::new();
+    let mut requests = Vec::new();
+    for _ in 0..20 {
+        sys.transit.run(&world);
+        requests.extend(sys.read_transfer_requests(&world));
+        if !requests.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        requests.len(),
+        1,
+        "walking into Vanilla Nether portal must trigger TransferRequest"
+    );
+    assert_eq!(requests[0].target_space_id, nether_id);
+
+    // 2. Walk into Vanilla `minecraft:end_portal` via `movement_input_drain`.
+    let player_end =
+        spawn_test_player(&world, &ow_id, Position::new(11.0, 64.0, 8.5), Gamemode::Survival);
+    world.add_component(&player_end, PlayerMovement::default());
+    {
+        let pm = world.get_component::<PlayerMovement>(&player_end).unwrap();
+        let mut s = pm.state.write();
+        s.push_input(
+            PlayerInput {
+                feet_x: 11.0,
+                feet_y: 64.0,
+                feet_z: 8.5,
+                tick: 1,
+                ..PlayerInput::default()
+            },
+            16,
+        );
+        s.push_input(
+            PlayerInput {
+                feet_x: 12.5,
+                feet_y: 64.0,
+                feet_z: 8.5,
+                tick: 2,
+                ..PlayerInput::default()
+            },
+            16,
+        );
+    }
+    drain_sys.run(&world);
+
+    let walked_end = world
+        .get_component::<Transform>(&player_end)
+        .unwrap()
+        .read()
+        .position;
+    assert!(
+        (walked_end.x - 12.5).abs() < 1e-3,
+        "movement_input_drain must allow stepping into Vanilla minecraft:end_portal, got {walked_end:?}"
+    );
+
+    requests.clear();
+    for _ in 0..20 {
+        sys.transit.run(&world);
+        sys.apply.run(&world);
+        requests.extend(sys.read_transfer_requests(&world));
+        if !requests.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        requests.len(),
+        1,
+        "walking into Vanilla End portal must trigger TransferRequest"
+    );
+    assert_eq!(requests[0].target_space_id, end_id);
+}
+
+

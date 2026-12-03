@@ -188,6 +188,15 @@ pub fn movement_input_drain(world: World, mut outbox: ResMut<NetworkOutbox>) {
             .unwrap_or_else(PhysicsBody::player);
 
         let mut state = movement.state.write();
+        // Dimension transfer lock: discard stale pre-transfer inputs so we never send
+        // source-dimension MovePlayer(Reset) while the client is switching dimensions.
+        if world
+            .get_resource::<crate::transfer::TransferCoordinator>()
+            .is_some_and(|tc| tc.is_transferring(&entity))
+        {
+            state.input_buffer.clear();
+            continue;
+        }
         // Teleport lock: ignore movement inputs until done.
         if state.teleport_position.is_some() {
             state.input_buffer.clear();

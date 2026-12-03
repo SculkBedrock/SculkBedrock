@@ -415,7 +415,10 @@ impl ThreeLayerRegionDriver for BuiltinWorldGenerator {
         let cx = key.position.x;
         let cz = key.position.z;
         let beard = self.beardifier_for_chunk(cx, cz);
-        let (chunk, height_map) = self.layer1.generate_base_chunk_with_beardifier(cx, cz, &beard);
+        let (mut chunk, height_map) = self.layer1.generate_base_chunk_with_beardifier(cx, cz, &beard);
+        if chunk.min_y != min_y || chunk.max_y != max_y || chunk.dimension != key.dimension {
+            chunk = fit_chunk_to_bounds(chunk, key.dimension, min_y, max_y);
+        }
         Ok(Arc::new(BaseSnapshot::new(
             key.dimension,
             key.position,
@@ -518,5 +521,67 @@ impl ThreeLayerRegionDriver for BuiltinWorldGenerator {
 
     fn decoration_depends_on_occupancy(&self) -> bool {
         self.layer3.catalog.vanilla.is_none()
+    }
+}
+
+/// Adapts a generated base chunk from its noise column bounds to the hosting dimension's
+/// vertical bounds (for example, padding End terrain `[0, 127]` to `[0, 255]` with empty air
+/// subchunks and clamped top/bottom 3D biome sections).
+fn fit_chunk_to_bounds(source: Chunk, target_dimension: i32, min_y: i32, max_y: i32) -> Chunk {
+    if source.min_y == min_y && source.max_y == max_y && source.dimension == target_dimension {
+        return source;
+    }
+    let mut out = Chunk::empty(source.position, target_dimension, min_y, max_y);
+    let dst_count = out.subchunks.len();
+    let dst_first_sy = min_y.div_euclid(sc_world::chunk::SUBCHUNK_SIZE);
+    let src_first_sy = source.min_y.div_euclid(sc_world::chunk::SUBCHUNK_SIZE);
+    let src_biomes = source.biomes;
+    for sc in source.subchunks {
+        let sy = i32::from(sc.index.y);
+        let dst_idx = sy - dst_first_sy;
+        if dst_idx >= 0 && (dst_idx as usize) < dst_count {
+            out.subchunks[dst_idx as usize] = sc;
+        }
+    }
+    if !src_biomes.is_empty() && dst_count > 0 {
+        let mut out_biomes = Vec::with_capacity(dst_count);
+        for dst_sc in &out.subchunks {
+            let sy = i32::from(dst_sc.index.y);
+            let rel = sy - src_first_sy;
+            let biome = if rel < 0 {
+                src_biomes.first()
+            } else if (rel as usize) >= src_biomes.len() {
+                src_biomes.last()
+            } else {
+                src_biomes.get(rel as usize)
+            };
+            if let Some(b) = biome {
+                out_biomes.push(b.clone());
+            }
+        }
+        out.biomes = out_biomes;
+    }
+    out.block_entities = source.block_entities;
+    out.data_3d_heightmap = source.data_3d_heightmap;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_world::chunk::{ChunkPosition, PalettedBiomeStorage};
+
+    #[test]
+    fn fit_chunk_to_bounds_pads_end_column_to_full_dimension_height() {
+        let mut src = Chunk::empty(ChunkPosition::new(6, 0), 2, 0, 127);
+        src.set_block_at(0, 4, 48, 0, BlockRuntimeId(49));
+        src.biomes = vec![PalettedBiomeStorage::single(9); src.subchunks.len()];
+
+        let fitted = fit_chunk_to_bounds(src, 2, 0, 255);
+        assert_eq!((fitted.min_y, fitted.max_y), (0, 255));
+        assert_eq!(fitted.subchunks.len(), 16);
+        assert_eq!(fitted.biomes.len(), 16);
+        assert_eq!(fitted.block_at_layer(0, 4, 48, 0), Some(BlockRuntimeId(49)));
+        assert_eq!(fitted.biomes[15], PalettedBiomeStorage::single(9));
     }
 }

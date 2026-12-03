@@ -263,10 +263,37 @@ fn handle_player_action_dimension_change_ack(
         };
         match connection.on_dimension_change_ack() {
             DimensionAckStep::Inactive => {
-                log::debug!(
-                    "[interaction] Ignoring unsolicited DIMENSION_CHANGE_ACK from {:?}",
-                    event.entity
-                );
+                // Direct cross-dimension transfers may finish streaming and clear the barrier
+                // before the client's delayed DIMENSION_CHANGE_ACK arrives. Refresh the client's
+                // chunk publisher center/radius (matching PowerNukkitX) so chunks always render.
+                if let Some(view) = world.get_component::<sc_world::chunk_view::ChunkView>(&event.entity) {
+                    let (center, radius) = {
+                        let data = view.read();
+                        (data.center, ((data.radius.max(1) + 1) * 16) as u32)
+                    };
+                    let y = world
+                        .get_component::<sc_entity::motion::Transform>(&event.entity)
+                        .map(|tf| tf.inner.read().position.y.floor() as i32)
+                        .unwrap_or(64);
+                    let world_clone = world.clone();
+                    let entity = event.entity;
+                    SCECSAsync::runtime().spawn(async move {
+                        if let Some(conn) = world_clone.get_component::<PlayerConnection>(&entity) {
+                            let _ = conn
+                                .send_packet(
+                                    crate::protocol::server::chunk::NetworkChunkPublisherUpdate {
+                                        x: center.x * 16 + 8,
+                                        y,
+                                        z: center.z * 16 + 8,
+                                        radius,
+                                        saved_chunks: Vec::new(),
+                                    },
+                                    true,
+                                )
+                                .await;
+                        }
+                    });
+                }
             }
             DimensionAckStep::SendFinal(packet) => {
                 let world_clone = world.clone();
@@ -289,6 +316,45 @@ fn handle_player_action_dimension_change_ack(
                     "[interaction] DIMENSION_CHANGE_ACK completed op={operation_id} wire_dim={confirmed_wire_dimension} for {:?}",
                     event.entity
                 );
+                let pub_info = world
+                    .get_component::<sc_world::chunk_view::ChunkView>(&event.entity)
+                    .map(|view| {
+                        let data = view.read();
+                        let y = world
+                            .get_component::<sc_entity::motion::Transform>(&event.entity)
+                            .map(|tf| tf.inner.read().position.y.floor() as i32)
+                            .unwrap_or(64);
+                        (data.center.x * 16 + 8, y, data.center.z * 16 + 8, ((data.radius.max(1) + 1) * 16) as u32)
+                    });
+                let world_clone = world.clone();
+                let entity = event.entity;
+                SCECSAsync::runtime().spawn(async move {
+                    if let Some(conn) = world_clone.get_component::<PlayerConnection>(&entity) {
+                        if let Some((x, y, z, radius)) = pub_info {
+                            let _ = conn
+                                .send_packet(
+                                    crate::protocol::server::chunk::NetworkChunkPublisherUpdate {
+                                        x,
+                                        y,
+                                        z,
+                                        radius,
+                                        saved_chunks: Vec::new(),
+                                    },
+                                    true,
+                                )
+                                .await;
+                        }
+                        let _ = conn
+                            .send_packet(
+                                crate::protocol::server::login::PlayStatus {
+                                    status:
+                                        crate::protocol::server::login::PlayStatus::PLAYER_SPAWN,
+                                },
+                                true,
+                            )
+                            .await;
+                    }
+                });
                 world.send_event(sc_game::DimensionChangeAckEvent {
                     entity: event.entity,
                     operation_id,

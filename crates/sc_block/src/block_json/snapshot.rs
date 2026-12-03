@@ -8,6 +8,7 @@
 
 use super::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 use sc_nbt::compound::CompoundNbt;
 use sc_nbt::NbtValue;
 use sc_packloader::block::PropValue;
@@ -176,6 +177,10 @@ pub struct BlockJsonSnapshot {
     ///
     /// Compiled `sc:crafting_table` declaration (`None` means no crafting table; same length as `states`).
     pub crafting_tables: Vec<Option<CraftingTableDecl>>,
+    /// 编译后的 `sc:portal` 声明（`None` 表示非传送门；与 `states` 等长）。
+    ///
+    /// Compiled `sc:portal` declaration (`None` means not a portal; same length as `states`).
+    pub portals: Vec<Option<Arc<PortalCompiled>>>,
     /// 非固定组件的原样值（名到值；schema 由插件注册校验，冷路径）。
     ///
     /// Non-fixed component verbatim values (name to value; schema validated by plugin registration, cold path).
@@ -411,12 +416,17 @@ impl BlockJsonSnapshot {
         if self.unbreakable.get(idx).copied().unwrap_or(false) {
             bits |= flags::UNBREAKABLE;
         }
+        let has_portal = self.portals.get(idx).is_some_and(Option::is_some);
         let is_no_collision = self
             .collision
             .get(idx)
-            .is_some_and(|c| c.as_ref().is_some_and(Vec::is_empty));
+            .is_some_and(|c| c.as_ref().is_some_and(Vec::is_empty))
+            || (has_portal && self.collision_of(index).is_none());
         if is_no_collision {
             bits |= flags::NO_COLLISION;
+        }
+        if has_portal {
+            bits |= flags::PORTAL;
         }
         let light_dampening = self.light_dampening_of(index);
 
@@ -624,6 +634,20 @@ impl BlockJsonSnapshot {
     /// - `index`: 状态稠密下标
     pub fn crafting_table_of(&self, index: u32) -> Option<&CraftingTableDecl> {
         self.crafting_tables.get(index as usize)?.as_ref()
+    }
+
+    /// 编译期 `sc:portal` 声明（`None` = 非传送门）。
+    ///
+    /// Compiled `sc:portal` declaration (`None` = not a portal).
+    pub fn portal_of(&self, index: u32) -> Option<&PortalCompiled> {
+        self.portals.get(index as usize)?.as_deref()
+    }
+
+    /// 共享引用的 `sc:portal` 声明，供异步 Worker 零拷贝持有。
+    ///
+    /// Shared-reference `sc:portal` declaration for zero-copy worker snapshots.
+    pub fn portal_arc_of(&self, index: u32) -> Option<&Arc<PortalCompiled>> {
+        self.portals.get(index as usize)?.as_ref()
     }
 
     /// 该方块状态是否带交互容器或工作站。

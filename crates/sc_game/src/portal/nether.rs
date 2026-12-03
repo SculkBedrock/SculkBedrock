@@ -488,6 +488,24 @@ where
     to_clear
 }
 
+/// Options governing data-driven `LinkOrBuildPortal` target resolution.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PortalLinkPlanOptions<'a> {
+    pub portal_kind: &'a str,
+    pub frame_block: &'a str,
+    pub allow_create_structure: bool,
+}
+
+impl Default for PortalLinkPlanOptions<'_> {
+    fn default() -> Self {
+        Self {
+            portal_kind: "nether",
+            frame_block: "minecraft:obsidian",
+            allow_create_structure: true,
+        }
+    }
+}
+
 /// Pure off-thread worker planner for Nether Portal linking / creation.
 ///
 /// Operates exclusively on pre-cloned `(ChunkPosition, Arc<ChunkColumn>)` snapshots and
@@ -505,8 +523,42 @@ pub fn plan_nether_portal_link(
     preferred_yaw: f32,
     palette: &PortalPalette,
 ) -> PortalDestinationPlan {
+    plan_portal_link_with_options(
+        chunks,
+        ideal_x,
+        ideal_y,
+        ideal_z,
+        search_radius,
+        dst_min_y,
+        dst_max_y,
+        preferred_axis,
+        preferred_yaw,
+        palette,
+        PortalLinkPlanOptions::default(),
+    )
+    .expect("default options allow creating destination structure")
+}
+
+/// Parameterized off-thread worker planner for `PortalArrivalCompiled::LinkOrBuildPortal`.
+///
+/// Returns `None` when no matching portal exists within `search_radius` and
+/// `options.allow_create_structure` is `false`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_portal_link_with_options(
+    chunks: &HashMap<ChunkPosition, Arc<ChunkColumn>>,
+    ideal_x: i32,
+    ideal_y: i32,
+    ideal_z: i32,
+    search_radius: i32,
+    dst_min_y: i32,
+    dst_max_y: i32,
+    preferred_axis: NetherPortalAxis,
+    preferred_yaw: f32,
+    palette: &PortalPalette,
+    options: PortalLinkPlanOptions<'_>,
+) -> Option<PortalDestinationPlan> {
     // Stage 1: Scan loaded/preloaded chunks within horizontal `search_radius` for closest existing portal.
-    if let Some((best_pos, _best_axis)) = find_closest_portal_pane(
+    if let Some((best_pos, _best_axis)) = find_closest_portal_pane_for_kind(
         chunks,
         ideal_x,
         ideal_y,
@@ -515,28 +567,42 @@ pub fn plan_nether_portal_link(
         dst_min_y,
         dst_max_y,
         palette,
+        options.portal_kind,
     ) {
         let read_fn = |p: BlockPosition| read_block_map(chunks, dst_min_y, dst_max_y, p);
-        if let Some(frame) =
-            verify_lit_nether_portal_at(&read_fn, dst_min_y, dst_max_y, best_pos, palette)
-        {
-            return PortalDestinationPlan {
-                landing_position: frame.landing_position(),
-                yaw: preferred_yaw,
-                blocks_to_build: Vec::new(),
-                reused_existing: true,
-            };
+        if options.portal_kind == "nether" && options.frame_block == "minecraft:obsidian" {
+            if let Some(frame) =
+                verify_lit_nether_portal_at(&read_fn, dst_min_y, dst_max_y, best_pos, palette)
+            {
+                return Some(PortalDestinationPlan {
+                    landing_position: frame.landing_position(),
+                    yaw: preferred_yaw,
+                    blocks_to_build: Vec::new(),
+                    reused_existing: true,
+                });
+            }
         }
-        let center = fallback_center_for_portal(&read_fn, dst_min_y, dst_max_y, best_pos, palette);
-        return PortalDestinationPlan {
+        let center = fallback_center_for_portal_kind(
+            &read_fn,
+            dst_min_y,
+            dst_max_y,
+            best_pos,
+            palette,
+            options.portal_kind,
+        );
+        return Some(PortalDestinationPlan {
             landing_position: center,
             yaw: preferred_yaw,
             blocks_to_build: Vec::new(),
             reused_existing: true,
-        };
+        });
     }
 
-    // Stage 2: Build a safe 2x3 obsidian + portal structure around `(ideal_x, ideal_y, ideal_z)`.
+    if !options.allow_create_structure {
+        return None;
+    }
+
+    // Stage 2: Build a safe 2x3 frame + portal structure around `(ideal_x, ideal_y, ideal_z)`.
     let (build_origin, build_axis) = find_safe_build_spot(
         chunks,
         ideal_x,
@@ -547,7 +613,17 @@ pub fn plan_nether_portal_link(
         preferred_axis,
         palette,
     );
-    build_2x3_portal_plan(chunks, dst_min_y, dst_max_y, build_origin, build_axis, preferred_yaw, palette)
+    Some(build_2x3_portal_plan(
+        chunks,
+        dst_min_y,
+        dst_max_y,
+        build_origin,
+        build_axis,
+        preferred_yaw,
+        palette,
+        options.portal_kind,
+        options.frame_block,
+    ))
 }
 
 #[inline]
@@ -568,7 +644,7 @@ fn read_block_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn find_closest_portal_pane(
+fn find_closest_portal_pane_for_kind(
     chunks: &HashMap<ChunkPosition, Arc<ChunkColumn>>,
     ideal_x: i32,
     ideal_y: i32,
@@ -577,6 +653,7 @@ fn find_closest_portal_pane(
     min_y: i32,
     max_y: i32,
     palette: &PortalPalette,
+    portal_kind: &str,
 ) -> Option<(BlockPosition, PortalBlockAxis)> {
     let min_cx = (ideal_x - radius).div_euclid(16);
     let max_cx = (ideal_x + radius).div_euclid(16);
@@ -614,9 +691,12 @@ fn find_closest_portal_pane(
                     let Some(id) = guard.block_at(lx as u8, wy, lz as u8) else {
                         continue;
                     };
-                    let Some(axis) = palette.nether_portal_axis(id) else {
+                    if !palette.is_portal_of_kind(id, portal_kind) {
                         continue;
-                    };
+                    }
+                    let axis = palette
+                        .nether_portal_axis(id)
+                        .unwrap_or(PortalBlockAxis::Unknown);
                     let dy = (wy - ideal_y) as i64;
                     let d2 = dx * dx + dy * dy + dz * dz;
                     let candidate = BlockPosition::new(wx, wy, wz);
@@ -642,12 +722,13 @@ fn find_closest_portal_pane(
     best.map(|(_, pos, axis)| (pos, axis))
 }
 
-fn fallback_center_for_portal<F>(
+fn fallback_center_for_portal_kind<F>(
     read_block: &F,
     min_y: i32,
     max_y: i32,
     pane: BlockPosition,
     palette: &PortalPalette,
+    portal_kind: &str,
 ) -> Position
 where
     F: Fn(BlockPosition) -> Option<BlockRuntimeId>,
@@ -655,7 +736,7 @@ where
     let mut bottom_y = pane.y;
     while bottom_y > min_y {
         let below = BlockPosition::new(pane.x, bottom_y - 1, pane.z);
-        if read_block(below).is_some_and(|id| palette.is_nether_portal(id)) {
+        if read_block(below).is_some_and(|id| palette.is_portal_of_kind(id, portal_kind)) {
             bottom_y -= 1;
         } else {
             break;
@@ -671,7 +752,7 @@ where
     let mut min_h = 0;
     while min_h > -MAX_PORTAL_INNER_WIDTH {
         let p = BlockPosition::new(pane.x + dx * (min_h - 1), bottom_y, pane.z + dz * (min_h - 1));
-        if read_block(p).is_some_and(|id| palette.is_nether_portal(id)) {
+        if read_block(p).is_some_and(|id| palette.is_portal_of_kind(id, portal_kind)) {
             min_h -= 1;
         } else {
             break;
@@ -680,7 +761,7 @@ where
     let mut max_h = 0;
     while max_h < MAX_PORTAL_INNER_WIDTH {
         let p = BlockPosition::new(pane.x + dx * (max_h + 1), bottom_y, pane.z + dz * (max_h + 1));
-        if read_block(p).is_some_and(|id| palette.is_nether_portal(id)) {
+        if read_block(p).is_some_and(|id| palette.is_portal_of_kind(id, portal_kind)) {
             max_h += 1;
         } else {
             break;
@@ -808,6 +889,7 @@ fn find_safe_build_spot(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_2x3_portal_plan(
     chunks: &HashMap<ChunkPosition, Arc<ChunkColumn>>,
     min_y: i32,
@@ -816,16 +898,21 @@ fn build_2x3_portal_plan(
     axis: NetherPortalAxis,
     yaw: f32,
     palette: &PortalPalette,
+    portal_kind: &str,
+    frame_block: &str,
 ) -> PortalDestinationPlan {
-    let portal_id = axis.portal_state(palette).unwrap_or(palette.obsidian);
-    let obsidian = palette.obsidian;
+    let frame_id = palette.frame_block_default(frame_block);
+    let portal_id = palette
+        .portal_state_for_kind(portal_kind, axis.as_portal_block_axis())
+        .or_else(|| axis.portal_state(palette))
+        .unwrap_or(frame_id);
     let air = palette.air;
     let (hx, hz) = axis.unit_h();
     let (nx, nz) = axis.unit_normal();
 
     let mut blocks = Vec::with_capacity(48);
 
-    // Clear 3-tall step-off clearance on both normal sides and provide obsidian support beneath if needed.
+    // Clear 3-tall step-off clearance on both normal sides and provide frame support beneath if needed.
     for w in 0..2 {
         for &n in &[-1, 1] {
             let floor_pos = BlockPosition::new(
@@ -836,7 +923,7 @@ fn build_2x3_portal_plan(
             let floor_solid = read_block_map(chunks, min_y, max_y, floor_pos)
                 .is_some_and(|id| palette.is_solid_ground(id));
             if !floor_solid {
-                blocks.push((floor_pos, obsidian));
+                blocks.push((floor_pos, frame_id));
             }
             for dy in 0..3 {
                 blocks.push((
@@ -851,7 +938,7 @@ fn build_2x3_portal_plan(
         }
     }
 
-    // Build full 4x5 obsidian ring (bottom sill y-1, top cap y+3, side walls w=-1 and w=2).
+    // Build full 4x5 frame ring (bottom sill y-1, top cap y+3, side walls w=-1 and w=2).
     for w in -1..=2 {
         blocks.push((
             BlockPosition::new(
@@ -859,7 +946,7 @@ fn build_2x3_portal_plan(
                 bottom_origin.y - 1,
                 bottom_origin.z + hz * w,
             ),
-            obsidian,
+            frame_id,
         ));
         blocks.push((
             BlockPosition::new(
@@ -867,7 +954,7 @@ fn build_2x3_portal_plan(
                 bottom_origin.y + 3,
                 bottom_origin.z + hz * w,
             ),
-            obsidian,
+            frame_id,
         ));
     }
     for dy in 0..3 {
@@ -877,7 +964,7 @@ fn build_2x3_portal_plan(
                 bottom_origin.y + dy,
                 bottom_origin.z - hz,
             ),
-            obsidian,
+            frame_id,
         ));
         blocks.push((
             BlockPosition::new(
@@ -885,7 +972,7 @@ fn build_2x3_portal_plan(
                 bottom_origin.y + dy,
                 bottom_origin.z + hz * 2,
             ),
-            obsidian,
+            frame_id,
         ));
     }
 

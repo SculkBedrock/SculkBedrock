@@ -61,7 +61,7 @@ pub use item::{
 pub use player::{
     MoveEntityAbsolute, MovePlayer, PlayerMoveMode, RemoveEntity, RespawnPlayer, SetEntityMotion,
     SyncAirSupply, SyncGamemode, SyncPlayerSwimming, SyncSpawnAndTime, BeginDimensionTransition,
-    AbortDimensionTransition,
+    AbortDimensionTransition, FinishDimensionTransition,
 };
 
 
@@ -225,6 +225,7 @@ pub enum NetworkIntent {
     SyncAirSupply(SyncAirSupply),
     BeginDimensionTransition(BeginDimensionTransition),
     AbortDimensionTransition(AbortDimensionTransition),
+    FinishDimensionTransition(FinishDimensionTransition),
     SyncGamemode(SyncGamemode),
     SyncSpawnAndTime(SyncSpawnAndTime),
 }

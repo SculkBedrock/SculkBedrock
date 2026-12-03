@@ -42,12 +42,17 @@ use sc_packloader::block::{BlockBundleBudgets, BlockJsonBundle};
 
 pub mod compile;
 pub mod legacy;
+pub mod portal;
 pub mod snapshot;
 
 pub use compile::compile_bundle;
 pub use legacy::{
     compare_legacy_snapshot, global_preexisting_lookup, publish_legacy_support,
     BlockJsonRegistry, EquivalenceReport,
+};
+pub use portal::{
+    PortalArrivalCompiled, PortalCompiled, PortalDestinationCompiled, PortalEntityPolicyCompiled,
+    PortalLinkBuildCompiled,
 };
 pub use snapshot::{BlockJsonSnapshot, SnapState, SnapType};
 
@@ -504,6 +509,7 @@ mod tests {
         assert_eq!(snap.can_contain_liquid.len(), snap.state_count());
         assert_eq!(snap.mining.len(), snap.state_count());
         assert_eq!(snap.drops.len(), snap.state_count());
+        assert_eq!(snap.portals.len(), snap.state_count());
         assert_eq!(snap.plugin_components.len(), snap.state_count());
         // None when mining/drops are undeclared (nothing guessed).
         assert!(snap.mining_of(axis_y).is_none());
@@ -1331,6 +1337,127 @@ mod tests {
         )
         .expect_err("缺 air 必须拒绝");
         assert!(e.to_string().contains("缺少 minecraft:air"), "实际：{e}");
+    }
+
+    #[test]
+    fn sc_portal_sets_flag_and_compiles_dense_column() {
+        let portal_block = (
+            "blocks/minecraft/portal.json".to_string(),
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "minecraft:portal", "default_states": {"portal_axis": ["x", "z"]}},
+                    "components": {
+                        "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                        "sc:portal": {
+                            "kind": "nether",
+                            "destination": {"mode": "dimension_link", "channel": "nether"},
+                            "entities": {"players": true, "mobs": true, "items": true}
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [200, 201]
+                }
+            }"#.as_bytes().to_vec(),
+        );
+        let bundle = bundle_of(&[raw_air(), portal_block], "hashed");
+        let (snap, _warnings) = compile_bundle(
+            &bundle,
+            PACK,
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("sc:portal snapshot should compile");
+        assert_eq!(snap.portals.len(), snap.state_count());
+        let portal_ty = snap.type_by_identifier("minecraft:portal").unwrap();
+        let st_idx = portal_ty.state_ids[0];
+        let flags = snap.flag_bits(st_idx);
+        assert_ne!(flags & crate::state::flags::PORTAL, 0);
+        assert_ne!(flags & crate::state::flags::NO_COLLISION, 0);
+        let portal = snap.portal_of(st_idx).expect("portal compiled");
+        assert_eq!(portal.kind.as_ref(), "nether");
+        assert!(portal.entities.mobs);
+        assert!(portal.entities.items);
+    }
+
+    #[test]
+    fn sc_portal_without_explicit_collision_box_defaults_to_no_collision_and_vanilla_portals_pass() {
+        let bare_portal = (
+            "blocks/custom/bare_portal.json".to_string(),
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "custom:bare_portal", "states": {}},
+                    "components": {
+                        "sc:portal": {
+                            "kind": "custom_rift",
+                            "destination": {"mode": "dimension_link", "channel": "nether"}
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [210]
+                }
+            }"#
+            .as_bytes()
+            .to_vec(),
+        );
+        let bundle = bundle_of(&[raw_air(), bare_portal], "hashed");
+        let (snap, _) = compile_bundle(
+            &bundle,
+            PACK,
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("bare sc:portal without collision_box compiles");
+        let idx = snap.type_by_identifier("custom:bare_portal").unwrap().state_ids[0];
+        let bits = snap.flag_bits(idx);
+        assert_ne!(bits & crate::state::flags::PORTAL, 0);
+        assert_ne!(bits & crate::state::flags::NO_COLLISION, 0);
+        assert_ne!(bits & crate::state::flags::TRANSPARENT, 0);
+        assert_eq!(bits & crate::state::flags::SOLID, 0, "portal block must never default to SOLID");
+
+        // Verify real Vanilla-1.26.40 portal.json and end_portal.json compile with NO_COLLISION and !SOLID.
+        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
+        let v_air = (
+            "blocks/air.json".to_string(),
+            std::fs::read(vanilla_blocks.join("air.json")).expect("vanilla air.json"),
+        );
+        let v_portal = (
+            "blocks/portal.json".to_string(),
+            std::fs::read(vanilla_blocks.join("portal.json")).expect("vanilla portal.json"),
+        );
+        let v_end_portal = (
+            "blocks/end_portal.json".to_string(),
+            std::fs::read(vanilla_blocks.join("end_portal.json")).expect("vanilla end_portal.json"),
+        );
+        let vanilla_bundle = bundle_of(&[v_air, v_portal, v_end_portal], "hashed");
+        let (vanilla_snap, _) = compile_bundle(
+            &vanilla_bundle,
+            "Vanilla-1.26.40",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("vanilla portals bundle compiles");
+
+        for ident in ["minecraft:portal", "minecraft:end_portal"] {
+            let ty = vanilla_snap.type_by_identifier(ident).unwrap();
+            for &sid in &ty.state_ids {
+                let f = vanilla_snap.flag_bits(sid);
+                assert_ne!(f & crate::state::flags::PORTAL, 0, "{ident} missing PORTAL flag");
+                assert_ne!(
+                    f & crate::state::flags::NO_COLLISION,
+                    0,
+                    "{ident} must have NO_COLLISION so players can enter"
+                );
+                assert_eq!(
+                    f & crate::state::flags::SOLID,
+                    0,
+                    "{ident} must NOT be SOLID"
+                );
+            }
+        }
     }
 
 }

@@ -166,11 +166,47 @@ pub(crate) fn serverbound_loading_screen(
 ) {
     for event in event_reader.read() {
         if let Some(connection) = world.get_component::<PlayerConnection>(&event.entity) {
+            let status = connection.get_status();
             debug!(
-                "[Player] ServerboundLoadingScreen received: status={:?}, payload={}B",
-                connection.get_status(),
-                event.packet.payload.len()
+                "[Player] ServerboundLoadingScreen received: status={:?}, payload={:02x?}",
+                status,
+                event.packet.payload
             );
+            // When the client closes a post-login dimension-change loading screen
+            // (`EndLoadingScreen`: varint 2 -> 0x02 or zigzag 2 -> 0x04), send
+            // `PlayerAction(DIMENSION_CHANGE_ACK = 14)` so the client immediately
+            // unlocks movement without waiting for its 10-second fallback timer.
+            if status == PlayerConnectionStatus::InGame
+                && event
+                    .packet
+                    .payload
+                    .first()
+                    .copied()
+                    .is_some_and(|b| b == 2 || b == 4)
+            {
+                if let Some(entity_id) = world.get_component::<sc_entity::MinecraftEntityId>(&event.entity) {
+                    let runtime_entity_id = entity_id.0;
+                    let conn = connection.clone();
+                    SCECSAsync::runtime().spawn(async move {
+                        let _ = conn
+                            .send_packet(
+                                crate::protocol::client::action::PlayerAction {
+                                    runtime_entity_id,
+                                    action: crate::protocol::client::action::PlayerActionType::DIMENSION_CHANGE_ACK,
+                                    block_x: 0,
+                                    block_y: 0,
+                                    block_z: 0,
+                                    result_x: 0,
+                                    result_y: 0,
+                                    result_z: 0,
+                                    face: 0,
+                                },
+                                true,
+                            )
+                            .await;
+                    });
+                }
+            }
         }
     }
 }
