@@ -275,6 +275,41 @@ fn compile_fluid_test_bundle() -> (
         }"#,
     );
 
+    // 数据驱动"可被流体冲毁"：下界传送门（不掉落）与火把（按掉落表结算）。
+    let portal = (
+        "blocks/minecraft/portal.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:portal", "states": {}},
+                "components": {
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:unbreakable": {},
+                    "sc:fluid_reaction": {
+                        "action": "destroy",
+                        "fluids": ["water", "lava"],
+                        "drop_loot": false
+                    }
+                },
+                "sc:protocol_runtime_ids": [18]
+            }
+        }"#,
+    );
+    let torch = (
+        "blocks/minecraft/torch.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:torch", "states": {}},
+                "components": {
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:fluid_reaction": {"action": "destroy", "drop_loot": true},
+                    "minecraft:loot": {"table": "loot_tables/blocks/oak_stairs.json"}
+                },
+                "sc:protocol_runtime_ids": [21]
+            }
+        }"#,
+    );
     let seagrass = (
         "blocks/minecraft/seagrass.json",
         r#"{
@@ -538,6 +573,8 @@ fn compile_fluid_test_bundle() -> (
         obsidian,
         glass,
         tallgrass,
+        portal,
+        torch,
         oak_stairs,
         oak_slab,
         seagrass,
@@ -1026,6 +1063,74 @@ fn water_flows_non_cascading_one_hop_per_5_ticks_up_to_7_blocks() {
             .iter()
             .any(|i| matches!(i, NetworkIntent::PlayParticle(p) if p.cue == ParticleCue::BlockBreak)),
         "fluid flow must not emit block break particles"
+    );
+}
+
+#[test]
+fn fluid_flow_destroys_declared_fluid_reaction_target_without_drops() {
+    let mut h = TestHarness::new(WorldType::Overworld);
+    fill_stone_floor(&h.world, &h.world_id, &h.reg, 64, -6..=6, -6..=6);
+
+    let water0 = liquid_hash(&h.reg, "minecraft:water", 0);
+    let portal = block_hash(&h.reg, "minecraft:portal");
+    let target = BlockPosition::new(1, 65, 0);
+    push_block_via_queue(&h.world, &h.world_id, target, 0, portal);
+    push_block_via_queue(&h.world, &h.world_id, BlockPosition::new(0, 65, 0), 0, water0);
+    h.step_one();
+    h.step_ticks(6);
+
+    assert_eq!(
+        get_block(&h.world, &h.world_id, target, 0),
+        liquid_hash(&h.reg, "minecraft:flowing_water", 1),
+        "声明 sc:fluid_reaction: destroy 的方块必须被流入的水替换"
+    );
+    let drops = h
+        .world
+        .get_resource::<ItemDropStore>()
+        .unwrap()
+        .active_drops_in(&h.world_id);
+    assert!(
+        drops.is_empty(),
+        "drop_loot=false 的冲毁不得产生掉落物"
+    );
+    let intents = h.drain_intents();
+    assert!(
+        !intents.iter().any(
+            |i| matches!(i, NetworkIntent::PlayParticle(p) if p.cue == ParticleCue::BlockBreak)
+        ),
+        "drop_loot=false 的冲毁不得产生方块破坏粒子"
+    );
+}
+
+#[test]
+fn fluid_flow_destroy_with_drop_loot_settles_loot_table() {
+    let mut h = TestHarness::new(WorldType::Overworld);
+    fill_stone_floor(&h.world, &h.world_id, &h.reg, 64, -6..=6, -6..=6);
+
+    let water0 = liquid_hash(&h.reg, "minecraft:water", 0);
+    let torch = block_hash(&h.reg, "minecraft:torch");
+    let target = BlockPosition::new(1, 65, 0);
+    push_block_via_queue(&h.world, &h.world_id, target, 0, torch);
+    push_block_via_queue(&h.world, &h.world_id, BlockPosition::new(0, 65, 0), 0, water0);
+    h.step_one();
+    h.step_ticks(6);
+
+    assert_eq!(
+        get_block(&h.world, &h.world_id, target, 0),
+        liquid_hash(&h.reg, "minecraft:flowing_water", 1),
+        "声明 drop_loot=true 的方块同样被水替换"
+    );
+    let drops = h
+        .world
+        .get_resource::<ItemDropStore>()
+        .unwrap()
+        .active_drops_in(&h.world_id);
+    let stairs_id = h.items.runtime_id_by_name("minecraft:oak_stairs").unwrap();
+    assert!(
+        drops
+            .iter()
+            .any(|(_, stack)| stack.runtime_id == stairs_id && stack.count == 1),
+        "drop_loot=true 的冲毁必须按掉落表结算掉落"
     );
 }
 

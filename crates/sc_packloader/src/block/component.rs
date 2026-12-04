@@ -19,6 +19,7 @@
 //! | `RandomTick` | `sc:random_tick` | 服务端标志：随机刻候选过滤 |
 //! | `NeedsSupport` | `sc:needs_support` | 服务端标志：支撑条件数据引用 |
 //! | `CanContainLiquid` | `sc:can_contain_liquid` | 服务端标志：是否允许液体层 |
+//! | `FluidReaction` | `sc:fluid_reaction` | 服务端标志：流体接触动作（`block`/`destroy`）、流体白名单、是否掉落 |
 //! | `Unbreakable` | `sc:unbreakable` | 服务端标志：与 mining 互斥 |
 //! | `Mining` | `sc:mining` | 挖掘速度/收获/效率调整（`formula_version=1` 精确公式） |
 //! | `Portal` | `sc:portal` | 服务端传送门定义：通道、充能时长、音效、实体准入策略 |
@@ -253,6 +254,64 @@ pub struct NeedsSupport {
 /// Whether a liquid layer is allowed (server-only concept).
 #[derive(Clone, Component, Deserialize, Debug)]
 pub struct CanContainLiquid(pub bool);
+
+/// 流体接触时的反应动作（`sc:fluid_reaction.action`）。
+///
+/// What happens when a fluid reaches this block (`sc:fluid_reaction.action`).
+#[derive(Clone, Copy, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FluidReactionAction {
+    /// 阻挡流体（默认；与未声明该组件等价）。
+    ///
+    /// Block the fluid (default; equivalent to not declaring the component).
+    #[default]
+    Block,
+    /// 被流体冲毁，由流体占据该格。
+    ///
+    /// Destroyed by the fluid, which then occupies the cell.
+    Destroy,
+}
+
+/// 缺省掉落策略：与"方块被破坏"一致，掉落表照常结算。
+///
+/// Default drop policy: same as a broken block, the loot table is settled.
+fn default_fluid_reaction_drop_loot() -> bool {
+    true
+}
+
+/// 流体反应声明（`sc:fluid_reaction`）。
+///
+/// Fluid reaction declaration (`sc:fluid_reaction`).
+///
+/// 表达"**不可被普通方块覆盖，但可被流体冲毁**"这一类通用能力
+/// （下界传送门、火把、红石粉、按钮、铁轨等）。它与 `sc:replaceable` 正交：
+/// 后者允许玩家直接覆盖放置，本组件只影响流体接触。
+///
+/// Models the generic "not directly replaceable by a placed block, but destroyed by
+/// fluid" capability (Nether portal, torches, redstone dust, buttons, rails, ...).
+/// It is orthogonal to `sc:replaceable`: that one governs player placement, this one
+/// only governs fluid contact.
+#[derive(Clone, Component, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct FluidReaction {
+    /// 反应动作（默认 `block`）。
+    ///
+    /// Reaction action (defaults to `block`).
+    #[serde(default)]
+    pub action: FluidReactionAction,
+    /// 允许触发该反应的流体 `kind` 白名单（与 `sc:liquid.kind` 对齐）；
+    /// 省略或为空表示匹配全部流体。
+    ///
+    /// Fluid `kind` whitelist (matching `sc:liquid.kind`); omitted or empty matches
+    /// every fluid.
+    #[serde(default)]
+    pub fluids: Vec<String>,
+    /// 冲毁后是否按掉落表结算掉落（下界传送门为 `false`）。
+    ///
+    /// Whether the destroy settles the loot table (Nether portal uses `false`).
+    #[serde(default = "default_fluid_reaction_drop_loot")]
+    pub drop_loot: bool,
+}
 
 /// 不可破坏（无原版自定义方块对应；与 mining 互斥，
 /// 由 `sc_block` 在合并状态上检查）。
@@ -1150,6 +1209,7 @@ mod tests {
                 "sc:can_contain_liquid",
                 "sc:chest",
                 "sc:crafting_table",
+                "sc:fluid_reaction",
                 "sc:furnace",
                 "sc:hazard",
                 "sc:liquid",

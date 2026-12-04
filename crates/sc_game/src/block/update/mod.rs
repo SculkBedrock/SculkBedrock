@@ -577,10 +577,14 @@ fn execute_due_updates(
             item.layer,
         );
         for write in plan.writes {
-            if change_queue
-                .try_push_with_expectation(write.change, write.expectation)
-                .is_none()
-            {
+            // 冲毁 `sc:fluid_reaction` 目标的写入带破坏上下文（决定是否结算掉落）。
+            let pushed = match write.break_context {
+                Some(context) => {
+                    change_queue.try_push_break(write.change, write.expectation, context)
+                }
+                None => change_queue.try_push_with_expectation(write.change, write.expectation),
+            };
+            if pushed.is_none() {
                 skipped = skipped.saturating_add(1);
                 break;
             }

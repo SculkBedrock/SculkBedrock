@@ -8,7 +8,9 @@ use super::{
     BlockPlacementReservations, PlaceBlockRequest,
 };
 use crate::block::capabilities::BlockCapabilities;
-use crate::block::update::fluid::{can_flow_into_l0, liquid_props_of, liquid_runtime_for_depth};
+use crate::block::update::fluid::{
+    can_flow_into_l0, fluid_destroy_reaction, liquid_props_of, liquid_runtime_for_depth,
+};
 use crate::net::{
     IntentPublisher, NetworkOutbox, ParticleCue, PendingConnectionFaults,
     PendingInventoryResync, PlayParticle, PlaySound, ResyncInventory, SoundCue, SyncHeldItem,
@@ -21,8 +23,8 @@ use sc_block::position::BlockPosition;
 use sc_block::registry::BlockStateRegistry;
 use sc_block::state::{flags, BlockComponentFlags, BlockStateId};
 use sc_block::write::{
-    update_flags, BlockChange, BlockChangeCause, BlockChangeQueue, BlockExpectation,
-    CompanionLayerChange,
+    update_flags, BlockBreakContext, BlockChange, BlockChangeCause, BlockChangeQueue,
+    BlockExpectation, CompanionLayerChange,
 };
 use sc_ecs::entity::EntityId;
 use sc_ecs::world::World;
@@ -391,7 +393,14 @@ fn place_liquid_on_use(
 
     if chosen.is_none() {
         let clicked_replaceable = clicked_snap_l0.is_some_and(|l0| {
-            can_flow_into_l0(block_registry, snapshot, flags_table, air, l0.state, None)
+            can_flow_into_l0(
+                block_registry,
+                snapshot,
+                flags_table,
+                air,
+                l0.state,
+                Some(liquid_kind),
+            )
         });
         let candidate = match spec.target {
             UsePlaceTargetMode::Auto => {
@@ -415,7 +424,14 @@ fn place_liquid_on_use(
                         chosen = Some((candidate, 1, l1, Some(l0)));
                     }
                 }
-            } else if can_flow_into_l0(block_registry, snapshot, flags_table, air, l0.state, None) {
+            } else if can_flow_into_l0(
+                block_registry,
+                snapshot,
+                flags_table,
+                air,
+                l0.state,
+                Some(liquid_kind),
+            ) {
                 let already_same_source = liquid_props_of(block_registry, snapshot, l0.state)
                     .is_some_and(|(_, f, d)| f.kind.as_ref() == liquid_kind && d == 0);
                 if !already_same_source {
@@ -466,6 +482,29 @@ fn place_liquid_on_use(
         cause: BlockChangeCause::Player(request.entity),
         flags: update_flags::DEFAULT,
     };
+    // 倒流体冲毁 `sc:fluid_reaction` 目标时，按声明的掉落策略补破坏上下文
+    // （下界传送门 `drop_loot: false` → 保持 None，不结算掉落）。
+    let break_context = if target_layer == 0 {
+        fluid_destroy_reaction(
+            block_registry,
+            snapshot,
+            flags_table,
+            primary_exp.state,
+            Some(liquid_kind),
+        )
+        .filter(|reaction| reaction.drop_loot)
+        .map(|_| BlockBreakContext {
+            hand: sc_block::mining_drops::HandSnapshot {
+                item: None,
+                efficiency_level: 0,
+                fortune_level: 0,
+            },
+            creative: false,
+            initial_damage: 0,
+        })
+    } else {
+        None
+    };
     let pushed_id = if target_layer == 0 {
         if let Some(l1) = other_exp.filter(|e| e.state != air) {
             queue.try_push_paired(
@@ -477,8 +516,10 @@ fn place_liquid_on_use(
                     expected_state: Some(l1.state),
                     flags: update_flags::DEFAULT,
                 },
-                None,
+                break_context,
             )
+        } else if let Some(context) = break_context {
+            queue.try_push_break(change, primary_exp, context)
         } else {
             queue.try_push_with_expectation(change, primary_exp)
         }

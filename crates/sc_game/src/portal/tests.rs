@@ -18,7 +18,7 @@ use crate::world::{EntityLocation, GameWorldEntry, GameWorldId, GameWorldMap, Wo
 use sc_block::block_json::{compile_bundle, BlockJsonRegistry};
 use sc_block::position::BlockPosition;
 use sc_block::registry::BlockStateRegistry;
-use sc_block::state::BlockComponentFlags;
+use sc_block::state::{BlockComponentFlags, BlockPropertyValue};
 use sc_block::update::{BlockTickClock, BlockUpdateQueue, BlockUpdateStats};
 use sc_block::write::{
     apply_block_changes, update_flags, BlockChange, BlockChangeCause, BlockChangeQueue,
@@ -124,6 +124,11 @@ fn build_portal_test_world() -> (
                 },
                 "components": {
                     "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                    "sc:fluid_reaction": {
+                        "action": "destroy",
+                        "fluids": ["water", "lava"],
+                        "drop_loot": false
+                    },
                     "sc:portal": {
                         "kind": "nether",
                         "destination": {"mode": "dimension_link", "channel": "nether"},
@@ -822,6 +827,77 @@ fn breaking_one_obsidian_cascades_and_clears_entire_nether_portal() {
         palette.nether_portal_z,
         "unrelated Z portal must remain untouched"
     );
+}
+
+#[test]
+fn fluid_replacing_one_pane_cascades_but_preserves_the_fluid_cell() {
+    let (world, palette, _, _) = build_portal_test_world();
+    let (ow_id, _, _) = mount_trio_worlds(&world, None);
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), None, palette.obsidian);
+
+    let origin = BlockPosition::new(4, 10, 4);
+    build_obsidian_frame(&world, &ow_id, &palette, origin, NetherPortalAxis::X, 3, 4);
+    for dy in 0..4 {
+        for dx in 0..3 {
+            write_cached_block(
+                &world,
+                &ow_id,
+                BlockPosition::new(4 + dx, 10 + dy, 4),
+                palette.nether_portal_x.unwrap(),
+            );
+        }
+    }
+
+    let mut sys = PortalTestSystems::new();
+    // 流体（此处用已注册的 lava 状态代表）冲毁其中一格门片。
+    let wet = BlockPosition::new(5, 11, 4);
+    let lava = {
+        let registry = world.get_resource::<BlockStateRegistry>().unwrap();
+        registry
+            .state_of(
+                "minecraft:lava",
+                &[("liquid_depth", BlockPropertyValue::Int(0))],
+            )
+            .and_then(|id| registry.runtime_id(id))
+            .expect("lava fixture state")
+            .0
+    };
+    world
+        .get_resource_mut::<BlockChangeQueue>()
+        .unwrap()
+        .push(BlockChange {
+            world_id: ow_id.clone(),
+            position: wet,
+            layer: 0,
+            state: BlockRuntimeId(lava),
+            cause: BlockChangeCause::Plugin,
+            flags: update_flags::DEFAULT,
+        });
+    // 第一次：落盘 + 记录 PortalNeighborQueue；第二次：cleanup 级联清理其余门片。
+    sys.step_block_pipeline(&world);
+    sys.step_block_pipeline(&world);
+
+    assert_eq!(
+        read_cached_block(&world, &ow_id, wet),
+        Some(BlockRuntimeId(lava)),
+        "已被流体占据的格子不得被清理写入覆写成空气"
+    );
+    let mut cleared = 0;
+    for dy in 0..4 {
+        for dx in 0..3 {
+            let pos = BlockPosition::new(4 + dx, 10 + dy, 4);
+            if pos == wet {
+                continue;
+            }
+            assert_eq!(
+                read_cached_block(&world, &ow_id, pos),
+                Some(palette.air),
+                "其余门片必须整面级联熄灭"
+            );
+            cleared += 1;
+        }
+    }
+    assert_eq!(cleared, 11);
 }
 
 #[test]

@@ -156,6 +156,12 @@ pub struct BlockJsonSnapshot {
     ///
     /// `sc:can_contain_liquid`.
     pub can_contain_liquid: Vec<Option<bool>>,
+    /// 编译后的 `sc:fluid_reaction`（`None` 表示该状态不被流体冲毁；
+    /// 与 `states` 等长）。
+    ///
+    /// Compiled `sc:fluid_reaction` (`None` means fluids cannot destroy this state;
+    /// same length as `states`).
+    pub fluid_reactions: Vec<Option<crate::fluid::FluidReactionCompiled>>,
     /// 编译后的 `sc:mining` profile（`None` 表示本状态无挖掘配置，走旧路径；
     /// 以 `BlockStateId` 稠密寻址，与 `states` 等长）。
     ///
@@ -446,6 +452,13 @@ impl BlockJsonSnapshot {
         if self.hazards.get(idx).is_some_and(Option::is_some) {
             bits |= flags::HAZARD;
         }
+        if self
+            .fluid_reactions
+            .get(idx)
+            .is_some_and(Option::is_some)
+        {
+            bits |= flags::FLUID_BREAKABLE;
+        }
         let light_dampening = self.light_dampening_of(index);
 
         if is_air || is_unknown || is_liquid || is_no_collision || is_replaceable {
@@ -607,6 +620,15 @@ impl BlockJsonSnapshot {
             .get(index as usize)
             .copied()
             .flatten()
+    }
+
+    /// 编译后的 `sc:fluid_reaction`（热路径只读；`None` 表示不被流体冲毁）。
+    ///
+    /// Compiled `sc:fluid_reaction` (hot-path read-only; `None` means fluids cannot destroy it).
+    ///
+    /// - `index`: 状态稠密下标
+    pub fn fluid_reaction_of(&self, index: u32) -> Option<&crate::fluid::FluidReactionCompiled> {
+        self.fluid_reactions.get(index as usize)?.as_ref()
     }
 
     /// 编译后的 `sc:mining` profile（热路径只读；`None` 表示无挖掘，走旧路径）。

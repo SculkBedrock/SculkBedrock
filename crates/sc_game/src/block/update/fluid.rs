@@ -8,7 +8,7 @@
 
 use crate::net::{ParticleCue, SoundCue};
 use sc_block::block_json::BlockJsonSnapshot;
-use sc_block::fluid::FluidCompiled;
+use sc_block::fluid::{FluidCompiled, FluidReactionCompiled};
 use sc_block::position::BlockPosition;
 use sc_block::registry::BlockStateRegistry;
 use sc_block::state::{flags, BlockComponentFlags, BlockStateId};
@@ -96,6 +96,11 @@ pub struct EffectiveFluid<'a> {
 pub struct PlannedBlockWrite {
     pub change: BlockChange,
     pub expectation: BlockExpectation,
+    /// 冲毁 `sc:fluid_reaction` 目标时的破坏上下文（`None` = 普通流体写入）。
+    ///
+    /// Break context when this write destroys an `sc:fluid_reaction` target
+    /// (`None` = an ordinary fluid write).
+    pub break_context: Option<sc_block::write::BlockBreakContext>,
 }
 
 /// Non-blocking cosmetic effect produced alongside world mutations (Branch B).
@@ -215,7 +220,11 @@ pub fn liquid_runtime_for_depth(
 }
 
 /// Whether fluid can displace a cell's Layer 0 block horizontally or vertically (air, replaceable
-/// non-solid cover, or same liquid; never auto-waterlogs dry `can_contain_liquid` blocks).
+/// non-solid cover, same liquid, or a data-driven `sc:fluid_reaction: destroy` target; never
+/// auto-waterlogs dry `can_contain_liquid` blocks).
+///
+/// `incoming_kind` is the entering fluid's `kind` (`None` = "any fluid", the convention already
+/// used by the same-kind liquid check); it gates the `sc:fluid_reaction` whitelist.
 #[inline]
 pub fn can_flow_into_l0(
     registry: &BlockStateRegistry,
@@ -223,7 +232,7 @@ pub fn can_flow_into_l0(
     flags_table: &BlockComponentFlags,
     air: BlockRuntimeId,
     target_l0: BlockRuntimeId,
-    same_kind: Option<&str>,
+    incoming_kind: Option<&str>,
 ) -> bool {
     if target_l0 == air {
         return true;
@@ -235,12 +244,38 @@ pub fn can_flow_into_l0(
         return true;
     }
     if let Some(other_fluid) = snapshot.fluid_of(state_id.0) {
-        return same_kind.is_none_or(|kind| other_fluid.kind.as_ref() == kind);
+        return incoming_kind.is_none_or(|kind| other_fluid.kind.as_ref() == kind);
     }
     if flags_table.has(state_id, flags::CAN_CONTAIN_LIQUID) {
         return false;
     }
-    flags_table.has(state_id, flags::REPLACEABLE)
+    if flags_table.has(state_id, flags::REPLACEABLE) {
+        return true;
+    }
+    // 数据驱动的"可被流体冲毁"（下界传送门、火把等）：由方块 JSON 的
+    // `sc:fluid_reaction` 声明，核心层不指名任何具体方块。
+    fluid_destroy_reaction(registry, snapshot, flags_table, target_l0, incoming_kind).is_some()
+}
+
+/// 取 `target_l0` 上匹配 `incoming_kind` 的 `sc:fluid_reaction: destroy` 声明。
+///
+/// Returns the `sc:fluid_reaction: destroy` declaration matching `incoming_kind` on
+/// `target_l0`, if any. Cheap: one dense flag probe for every non-declaring block.
+#[inline]
+pub fn fluid_destroy_reaction<'a>(
+    registry: &BlockStateRegistry,
+    snapshot: &'a BlockJsonSnapshot,
+    flags_table: &BlockComponentFlags,
+    target_l0: BlockRuntimeId,
+    incoming_kind: Option<&str>,
+) -> Option<&'a FluidReactionCompiled> {
+    let state_id = registry.by_runtime_id(target_l0)?;
+    if !flags_table.has(state_id, flags::FLUID_BREAKABLE) {
+        return None;
+    }
+    snapshot
+        .fluid_reaction_of(state_id.0)
+        .filter(|reaction| reaction.allows(incoming_kind))
 }
 
 /// Returns whether a cell contains a same-kind liquid at Layer 0 or Layer 1.
@@ -328,6 +363,7 @@ fn try_mix_decision<V: FluidWorldView>(
                                 incarnation: below_cell.incarnation,
                                 generation: below_cell.generation,
                             },
+                        break_context: None,
                         });
                         plan.effects.push(PlannedEffect {
                             pos: below,
@@ -377,6 +413,7 @@ fn try_mix_decision<V: FluidWorldView>(
                             incarnation: ef.cell.incarnation,
                             generation: ef.cell.generation,
                         },
+                    break_context: None,
                     });
                     plan.effects.push(PlannedEffect {
                         pos,
@@ -427,6 +464,7 @@ fn try_mix_decision<V: FluidWorldView>(
                         incarnation: other.cell.incarnation,
                         generation: other.cell.generation,
                     },
+                break_context: None,
                 });
                 plan.effects.push(PlannedEffect {
                     pos: npos,
@@ -562,6 +600,89 @@ pub fn fluid_step_decision<V: FluidWorldView>(
     pos: BlockPosition,
     target_layer: u8,
 ) -> FluidStepPlan {
+    let mut plan = fluid_step_decision_impl(
+        world_id,
+        view,
+        registry,
+        snapshot,
+        flags_table,
+        pos,
+        target_layer,
+    );
+    attach_fluid_destroy_break_contexts(&mut plan, registry, snapshot, flags_table);
+    plan
+}
+
+/// 给"冲毁 `sc:fluid_reaction` 目标"的写入补上破坏上下文。
+///
+/// Attaches a break context to writes that destroy an `sc:fluid_reaction` target.
+///
+/// 破坏上下文决定 `facts.rs` 是否把这次写入当成"方块被破坏"来结算：
+/// - `drop_loot: false`（下界传送门）：保持 `None`，不结算掉落、不出破坏粒子；
+/// - `drop_loot: true`（火把等）：补一个空手、非创造的上下文，掉落表照常结算。
+///
+/// The break context decides whether `facts.rs` settles this write as a block break:
+/// - `drop_loot: false` (Nether portal): stays `None`, no loot and no break particle;
+/// - `drop_loot: true` (torches, ...): an empty-hand non-creative context settles the
+///   loot table as usual.
+///
+/// 统一在这里补，而不是在每个 `plan.writes.push` 点重复判断：写入的"前态"就是
+/// `expectation.state`，与流体种类无关地覆盖所有扩散路径（向下、水平、混合）。
+///
+/// Doing it once here instead of at every `plan.writes.push` site covers every spread
+/// path (downward, horizontal, mixing) uniformly: a write's previous state is exactly
+/// `expectation.state`.
+fn attach_fluid_destroy_break_contexts(
+    plan: &mut FluidStepPlan,
+    registry: &BlockStateRegistry,
+    snapshot: &BlockJsonSnapshot,
+    flags_table: &BlockComponentFlags,
+) {
+    for write in &mut plan.writes {
+        if write.change.layer != 0 || write.break_context.is_some() {
+            continue;
+        }
+        let incoming_kind = registry
+            .by_runtime_id(write.change.state)
+            .and_then(|id| snapshot.fluid_of(id.0))
+            .map(|fluid| fluid.kind.as_ref());
+        // 只有"写入的确实是流体"才算冲毁；非流体写入（如混流固化成石头）
+        // 不携带破坏上下文，避免误结算掉落。
+        let Some(incoming_kind) = incoming_kind else {
+            continue;
+        };
+        let Some(reaction) = fluid_destroy_reaction(
+            registry,
+            snapshot,
+            flags_table,
+            write.expectation.state,
+            Some(incoming_kind),
+        ) else {
+            continue;
+        };
+        if reaction.drop_loot {
+            write.break_context = Some(sc_block::write::BlockBreakContext {
+                hand: sc_block::mining_drops::HandSnapshot {
+                    item: None,
+                    efficiency_level: 0,
+                    fortune_level: 0,
+                },
+                creative: false,
+                initial_damage: 0,
+            });
+        }
+    }
+}
+
+fn fluid_step_decision_impl<V: FluidWorldView>(
+    world_id: &MinecraftWorldId,
+    view: &V,
+    registry: &BlockStateRegistry,
+    snapshot: &BlockJsonSnapshot,
+    flags_table: &BlockComponentFlags,
+    pos: BlockPosition,
+    target_layer: u8,
+) -> FluidStepPlan {
     let mut plan = FluidStepPlan::default();
     let Some(ef) = effective_fluid_at(view, registry, snapshot, flags_table, pos) else {
         return plan;
@@ -670,6 +791,7 @@ pub fn fluid_step_decision<V: FluidWorldView>(
                         incarnation: ef.cell.incarnation,
                         generation: ef.cell.generation,
                     },
+                break_context: None,
                 });
                 return plan;
             }
@@ -696,6 +818,7 @@ pub fn fluid_step_decision<V: FluidWorldView>(
                                 incarnation: ef.cell.incarnation,
                                 generation: ef.cell.generation,
                             },
+                        break_context: None,
                         });
                         // Defer outward propagation from this cell until the depth change commits on the next step
                         // (Wait: if drying `new_d > active_depth`, don't push water into new neighbors!).
@@ -762,6 +885,7 @@ pub fn fluid_step_decision<V: FluidWorldView>(
                                         incarnation: below_cell.incarnation,
                                         generation: below_cell.generation,
                                     },
+                                break_context: None,
                                 });
                             }
                         }
@@ -837,6 +961,7 @@ pub fn fluid_step_decision<V: FluidWorldView>(
                     incarnation: ncell.incarnation,
                     generation: ncell.generation,
                 },
+            break_context: None,
             });
         }
     }

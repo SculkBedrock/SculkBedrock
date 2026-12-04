@@ -51,7 +51,7 @@ use sc_world::storage::{ChunkColumn, ChunkKey};
 use sc_world::world::MinecraftWorld;
 use tokio::sync::oneshot;
 
-use crate::block::interaction::block_at;
+use crate::block::interaction::{block_at, block_snapshot};
 use crate::damage::Dead;
 use crate::entity::spawn::living_entity_count;
 use crate::entity::visibility::fence_entity_visibility;
@@ -377,15 +377,26 @@ pub fn portal_cleanup_tick(
             collect_broken_nether_portal_panes(&read_fn, min_y, max_y, pos, visited_n, &palette)
         {
             if cleared_positions.insert((world_id.clone(), pane_pos)) {
-                let _ = change_queue.push(BlockChange {
-                    world_id: world_id.clone(),
-                    position: pane_pos,
-                    layer: 0,
-                    state: palette.air,
-                    cause: BlockChangeCause::Command,
-                    // 清理必须让客户端立刻重绘，否则会留下"幽灵"传送门方块。
-                    flags: update_flags::DEFAULT,
-                });
+                // 带前置期望：Region 并行下流体可能已抢先占据该格。若此时它不再是
+                // 传送门方块，写入被拒绝，水流不会被抹成空气。
+                let Some(expectation) = block_snapshot(&manager, &world_id, &pane_pos) else {
+                    continue;
+                };
+                if !palette.is_nether_portal(expectation.state) {
+                    continue;
+                }
+                let _ = change_queue.try_push_with_expectation(
+                    BlockChange {
+                        world_id: world_id.clone(),
+                        position: pane_pos,
+                        layer: 0,
+                        state: palette.air,
+                        cause: BlockChangeCause::Command,
+                        // 清理必须让客户端立刻重绘，否则会留下"幽灵"传送门方块。
+                        flags: update_flags::DEFAULT,
+                    },
+                    expectation,
+                );
             }
         }
 
@@ -403,15 +414,24 @@ pub fn portal_cleanup_tick(
                         && activated_centers.insert((world_id.clone(), ring.center))
                     {
                         for fill_pos in &ring.fill_positions {
-                            let _ = change_queue.push(BlockChange {
-                                world_id: world_id.clone(),
-                                position: *fill_pos,
-                                layer: 0,
-                                state: end_portal_id,
-                                cause: BlockChangeCause::Command,
-                                // 末地传送门 3x3 必须在激活瞬间对客户端可见。
-                                flags: update_flags::DEFAULT,
-                            });
+                            // 激活填充同样带前置期望：并发流体/玩家改动会让写入安全失败，
+                            // 而不是把已变化的格子覆盖成传送门。
+                            let Some(expectation) = block_snapshot(&manager, &world_id, fill_pos)
+                            else {
+                                continue;
+                            };
+                            let _ = change_queue.try_push_with_expectation(
+                                BlockChange {
+                                    world_id: world_id.clone(),
+                                    position: *fill_pos,
+                                    layer: 0,
+                                    state: end_portal_id,
+                                    cause: BlockChangeCause::Command,
+                                    // 末地传送门 3x3 必须在激活瞬间对客户端可见。
+                                    flags: update_flags::DEFAULT,
+                                },
+                                expectation,
+                            );
                         }
                         let mut publisher = IntentPublisher::new(&mut outbox).with_world(&world);
                         publisher.publish(PlaySound {
@@ -432,15 +452,25 @@ pub fn portal_cleanup_tick(
                     collect_broken_end_portal_tiles(&read_fn, pos, visited_e, &palette)
                 {
                     if cleared_positions.insert((world_id.clone(), tile_pos)) {
-                        let _ = change_queue.push(BlockChange {
-                            world_id: world_id.clone(),
-                            position: tile_pos,
-                            layer: 0,
-                            state: palette.air,
-                            cause: BlockChangeCause::Command,
-                            // 同上：碎裂的末地传送门方块必须立即从客户端消失。
-                            flags: update_flags::DEFAULT,
-                        });
+                        let Some(expectation) = block_snapshot(&manager, &world_id, &tile_pos)
+                        else {
+                            continue;
+                        };
+                        if !palette.is_end_portal(expectation.state) {
+                            continue;
+                        }
+                        let _ = change_queue.try_push_with_expectation(
+                            BlockChange {
+                                world_id: world_id.clone(),
+                                position: tile_pos,
+                                layer: 0,
+                                state: palette.air,
+                                cause: BlockChangeCause::Command,
+                                // 同上：碎裂的末地传送门方块必须立即从客户端消失。
+                                flags: update_flags::DEFAULT,
+                            },
+                            expectation,
+                        );
                     }
                 }
             }

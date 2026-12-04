@@ -3,7 +3,70 @@
 //! Compiled fluid and scheduled-tick configuration derived from
 //! `sc:liquid` and `sc:block_tick` block components.
 
-use sc_packloader::block::{BlockTick, Liquid};
+use sc_packloader::block::{BlockTick, FluidReaction, Liquid};
+
+/// 流体反应的编译视图（存储在 `BlockJsonSnapshot::fluid_reactions` 稠密列）。
+///
+/// Compiled fluid-reaction view stored in `BlockJsonSnapshot::fluid_reactions`.
+///
+/// 只有声明了 `sc:fluid_reaction` 且动作为 `destroy` 的状态才会占用一个 `Some`；
+/// 其余状态为 `None`，热路径先看 [`crate::state::flags::FLUID_BREAKABLE`] 位再取本列。
+///
+/// Only states declaring `sc:fluid_reaction` with `action: destroy` occupy a `Some`;
+/// the hot path checks [`crate::state::flags::FLUID_BREAKABLE`] before reading this column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FluidReactionCompiled {
+    /// 触发反应的流体 `kind` 白名单（空 = 全部流体）。
+    ///
+    /// Fluid `kind` whitelist (empty = every fluid).
+    pub fluids: Vec<Box<str>>,
+    /// 冲毁后是否结算掉落表。
+    ///
+    /// Whether the destroy settles the loot table.
+    pub drop_loot: bool,
+}
+
+impl FluidReactionCompiled {
+    /// 从 `sc:fluid_reaction` 组件构造编译视图；`action: block` 返回 `None`
+    /// （与未声明等价，不占位）。
+    ///
+    /// Builds the compiled view from `sc:fluid_reaction`; `action: block` returns `None`
+    /// (equivalent to undeclared, occupying no slot).
+    pub fn from_component(reaction: &FluidReaction) -> Option<Self> {
+        if reaction.action != sc_packloader::block::FluidReactionAction::Destroy {
+            return None;
+        }
+        Some(Self {
+            fluids: reaction
+                .fluids
+                .iter()
+                .map(|k| Box::from(k.as_str()))
+                .collect(),
+            drop_loot: reaction.drop_loot,
+        })
+    }
+
+    /// 该反应是否由 `incoming_kind` 触发。
+    ///
+    /// Whether `incoming_kind` triggers this reaction.
+    ///
+    /// `None` 表示调用方只做"是否有流体能进入"的存在性判断（不知道具体种类）：
+    /// 与 `sc:liquid` 的 `same_kind: None` 约定一致，按"任意流体"处理。
+    /// 真正的写入路径总是传入具体 `kind`，因此白名单不会被静默放宽。
+    ///
+    /// `None` means the caller only asks "could any fluid enter" without knowing the
+    /// kind; consistent with the `sc:liquid` `same_kind: None` convention it matches
+    /// any fluid. Real write paths always pass a concrete `kind`, so the whitelist is
+    /// never silently widened.
+    #[inline]
+    pub fn allows(&self, incoming_kind: Option<&str>) -> bool {
+        if self.fluids.is_empty() {
+            return true;
+        }
+        incoming_kind.is_none_or(|kind| self.fluids.iter().any(|f| f.as_ref() == kind))
+    }
+}
+
 
 /// 流体在下界维度的覆盖参数（已编译期规约）。
 ///

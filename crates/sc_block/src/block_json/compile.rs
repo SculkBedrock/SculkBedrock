@@ -167,6 +167,17 @@ fn compile_state_columns(
             Some(c.0)
         }
     };
+    // `sc:fluid_reaction`：只有 `action: destroy` 才占位；`block` 与未声明等价。
+    let fluid_reaction: Option<crate::fluid::FluidReactionCompiled> =
+        match get(sc_packloader::block::FluidReaction::NAME) {
+            None => None,
+            Some(v) => {
+                let r: sc_packloader::block::FluidReaction = serde_json::from_value(v).map_err(
+                    |e| bad(sc_packloader::block::FluidReaction::NAME, format!("内部不一致：{e}")),
+                )?;
+                crate::fluid::FluidReactionCompiled::from_component(&r)
+            }
+        };
     // ---- Post-merge semantic checks (cross-layer conflicts; single layers already rejected in packloader, final state rechecked here) ----
     // destructible plus unbreakable (different keys; permutations may each carry one).
     if merged.contains_key(DestructibleByMining::NAME) && merged.contains_key(Unbreakable::NAME) {
@@ -251,6 +262,7 @@ fn compile_state_columns(
     snapshot.random_tick.push(random_tick);
     snapshot.needs_support.push(needs_support);
     snapshot.can_contain_liquid.push(can_contain_liquid);
+    snapshot.fluid_reactions.push(fluid_reaction);
     snapshot.mining.push(mining);
     snapshot.drops.push(drops);
     snapshot.chests.push(chest);
@@ -560,6 +572,7 @@ pub fn compile_bundle(
         random_tick: Vec::with_capacity(total_states),
         needs_support: Vec::with_capacity(total_states),
         can_contain_liquid: Vec::with_capacity(total_states),
+        fluid_reactions: Vec::with_capacity(total_states),
         mining: Vec::with_capacity(total_states),
         drops: Vec::with_capacity(total_states),
         chests: Vec::with_capacity(total_states),

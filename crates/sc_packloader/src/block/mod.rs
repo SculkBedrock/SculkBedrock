@@ -12,7 +12,8 @@ pub mod parse;
 
 pub use component::{
     collision_boxes_of, is_ignored_component, BlockTick, CanContainLiquid, Chest, CollisionBox,
-    CollisionBoxes, CraftingTable, DestructibleByMining, EfficiencyRule, Furnace, Hazard,
+    CollisionBoxes, CraftingTable, DestructibleByMining, EfficiencyRule, FluidReaction,
+    FluidReactionAction, Furnace, Hazard,
     HazardDamage, HazardDamageCause, HazardFreeze, HazardIgnite, HazardTrigger, LightDampening,
     LightEmission, Liquid, LiquidNetherOverride, Mining, MiningRule, MiningToolEntry, NeedsSupport,
     Plant, PlantAdjacentLiquid, PlantColumnState, PlantDoublePart, PlantGrowthDirection,
@@ -73,6 +74,7 @@ components_export![
     RandomTick = "sc:random_tick",
     NeedsSupport = "sc:needs_support",
     CanContainLiquid = "sc:can_contain_liquid",
+    FluidReaction = "sc:fluid_reaction",
     Hazard = "sc:hazard",
     Plant = "sc:plant",
     Portal = "sc:portal",

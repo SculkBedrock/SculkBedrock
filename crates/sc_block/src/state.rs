@@ -101,6 +101,10 @@ pub mod flags {
     pub const NO_COLLISION: u64 = 1 << 11;
     pub const PORTAL: u64 = 1 << 12;
     pub const HAZARD: u64 = 1 << 13;
+    /// 该状态可被流体冲毁（`sc:fluid_reaction.action == destroy`）。
+    ///
+    /// This state is destroyed by fluids (`sc:fluid_reaction.action == destroy`).
+    pub const FLUID_BREAKABLE: u64 = 1 << 14;
 }
 
 /// 以 [`BlockStateId`] 为下标的稠密能力位掩码表。

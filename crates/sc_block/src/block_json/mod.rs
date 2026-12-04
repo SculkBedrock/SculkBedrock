@@ -1390,6 +1390,75 @@ mod tests {
     }
 
     #[test]
+    fn sc_fluid_reaction_sets_flag_and_compiles_dense_column() {
+        let portal_block = (
+            "blocks/minecraft/portal.json".to_string(),
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "minecraft:portal", "default_states": {"portal_axis": ["x", "z"]}},
+                    "components": {
+                        "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                        "sc:fluid_reaction": {
+                            "action": "destroy",
+                            "fluids": ["water", "lava"],
+                            "drop_loot": false
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [200, 201]
+                }
+            }"#.as_bytes().to_vec(),
+        );
+        // `action: block`（缺省）与未声明等价：不置位、不占稠密列。
+        let stone_block = (
+            "blocks/minecraft/stone.json".to_string(),
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "minecraft:stone", "states": {}},
+                    "components": {
+                        "sc:fluid_reaction": {"action": "block"},
+                        "minecraft:collision_box": {"origin": [-8, 0, -8], "size": [16, 16, 16]}
+                    },
+                    "sc:protocol_runtime_ids": [202]
+                }
+            }"#.as_bytes().to_vec(),
+        );
+        let bundle = bundle_of(&[raw_air(), portal_block, stone_block], "hashed");
+        let (snap, _warnings) = compile_bundle(
+            &bundle,
+            PACK,
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("sc:fluid_reaction snapshot should compile");
+        assert_eq!(snap.fluid_reactions.len(), snap.state_count());
+
+        let portal_ty = snap.type_by_identifier("minecraft:portal").unwrap();
+        let portal_idx = portal_ty.state_ids[0];
+        assert_ne!(
+            snap.flag_bits(portal_idx) & crate::state::flags::FLUID_BREAKABLE,
+            0,
+            "action=destroy 必须置 FLUID_BREAKABLE"
+        );
+        let reaction = snap.fluid_reaction_of(portal_idx).expect("reaction compiled");
+        assert!(!reaction.drop_loot);
+        assert!(reaction.allows(Some("water")));
+        assert!(reaction.allows(Some("lava")));
+        assert!(!reaction.allows(Some("milk")));
+
+        let stone_ty = snap.type_by_identifier("minecraft:stone").unwrap();
+        let stone_idx = stone_ty.state_ids[0];
+        assert_eq!(
+            snap.flag_bits(stone_idx) & crate::state::flags::FLUID_BREAKABLE,
+            0,
+            "action=block 不得置位"
+        );
+        assert!(snap.fluid_reaction_of(stone_idx).is_none());
+    }
+
+    #[test]
     fn sc_portal_without_explicit_collision_box_defaults_to_no_collision_and_vanilla_portals_pass() {
         let bare_portal = (
             "blocks/custom/bare_portal.json".to_string(),
@@ -1466,6 +1535,31 @@ mod tests {
                     "{ident} must NOT be SOLID"
                 );
             }
+        }
+
+        // 真实版本包：下界传送门声明了 `sc:fluid_reaction`（被水/岩浆冲毁、不掉落），
+        // 末地传送门不声明（流体被阻挡）。
+        let nether_portal = vanilla_snap.type_by_identifier("minecraft:portal").unwrap();
+        for &sid in &nether_portal.state_ids {
+            assert_ne!(
+                vanilla_snap.flag_bits(sid) & crate::state::flags::FLUID_BREAKABLE,
+                0,
+                "vanilla minecraft:portal must be FLUID_BREAKABLE"
+            );
+            let reaction = vanilla_snap
+                .fluid_reaction_of(sid)
+                .expect("vanilla portal fluid reaction compiled");
+            assert!(!reaction.drop_loot, "portal destruction must not drop loot");
+            assert!(reaction.allows(Some("water")));
+            assert!(reaction.allows(Some("lava")));
+        }
+        let end_portal = vanilla_snap.type_by_identifier("minecraft:end_portal").unwrap();
+        for &sid in &end_portal.state_ids {
+            assert_eq!(
+                vanilla_snap.flag_bits(sid) & crate::state::flags::FLUID_BREAKABLE,
+                0,
+                "minecraft:end_portal must never be destroyed by fluids"
+            );
         }
     }
 
