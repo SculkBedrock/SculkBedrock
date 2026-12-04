@@ -495,7 +495,7 @@ pub(crate) fn order_chunks(
 
         if let Some(ticket) = publisher_ticket {
             let task_world = world.clone();
-            let task_view = view.clone();
+            let task_view = view;
             let manager_world = world.clone();
             let handle = SCECSAsync::runtime().spawn(async move {
                 let mut ticket_guard = PublisherTicketGuard::new(task_view.clone(), ticket);
@@ -744,7 +744,7 @@ pub(crate) fn send_next_chunk(world: World, settings: Res<ChunkSendSettings>) {
         };
 
         let task_world = world.clone();
-        let task_view = view.clone();
+        let task_view = view;
         let manager_world = world.clone();
         let handle = SCECSAsync::runtime().spawn(async move {
             send_chunks_batch(
@@ -1337,7 +1337,7 @@ mod tests {
         let (count, active_secs) = TEST_METER.take_window(Instant::now());
         assert_eq!(count, 2);
         assert!(
-            active_secs >= 0.01 && active_secs < 0.05,
+            (0.01..0.05).contains(&active_secs),
             "active_secs={active_secs} must exclude 60ms idle gap"
         );
     }

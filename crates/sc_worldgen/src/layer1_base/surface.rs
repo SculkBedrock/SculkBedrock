@@ -312,83 +312,86 @@ impl CompiledSurfaceSystem {
                 let mut stone_depth_above = 0i32;
                 let mut min_solid_y = i32::MAX;
                 let mut fluid_height = i32::MIN;
-                let mut secondary_depth_cache: Option<f32> = None;
-                let mut steep_cache: Option<bool> = None;
-                let mut noise_2d_cache: [(NoiseId, f64); 8] = [(NoiseId(0), 0.0); 8];
-                let mut noise_2d_len: usize = 0;
-
                 let loop_start_y = top_block.min(self.max_y);
-                for wy in (self.min_y..=loop_start_y).rev() {
-                    let blk = grid.get(lx, wy, lz);
-                    if blk == self.blocks.air {
-                        stone_depth_above = 0;
-                        fluid_height = i32::MIN;
-                        continue;
-                    }
-                    if blk == self.blocks.water
-                        || blk == self.blocks.lava
-                        || (default_fluid == self.blocks.water || default_fluid == self.blocks.lava)
-                            && blk == default_fluid
-                    {
-                        if fluid_height == i32::MIN {
-                            fluid_height = wy + 1;
-                        }
-                        continue;
-                    }
-
-                    if min_solid_y >= wy {
-                        let shift = self.min_y << 4;
-                        min_solid_y = shift;
-                        for search_y in ((self.min_y - 1)..wy).rev() {
-                            if search_y < self.min_y {
-                                min_solid_y = search_y + 1;
-                                break;
-                            }
-                            let sb = grid.get(lx, search_y, lz);
-                            if sb == self.blocks.air
-                                || sb == self.blocks.water
-                                || sb == self.blocks.lava
-                            {
-                                min_solid_y = search_y + 1;
-                                break;
-                            }
-                        }
-                    }
-
-                    stone_depth_above += 1;
-                    let stone_depth_below = wy - min_solid_y + 1;
-
-                    let maybe_blk = {
-                        let mut ctx = ColumnEvalCtx {
-                            system: self,
-                            grid,
-                            biomes,
-                            voronoi_cache: &mut voronoi_cache,
-                            single_biome,
-                            biome_present: &biome_present,
-                            sampler,
-                            vein_bufs: &vein_bufs,
-                            lx,
-                            lz,
-                            wx,
-                            wy,
-                            wz,
-                            run_depth,
-                            stone_depth_above,
-                            stone_depth_below,
-                            fluid_height,
-                            surface_min_y,
-                            secondary_depth_cache: &mut secondary_depth_cache,
-                            steep_cache: &mut steep_cache,
-                            noise_2d_cache: &mut noise_2d_cache,
-                            noise_2d_len: &mut noise_2d_len,
-                            cached_biome: None,
-                        };
-                        eval_rule(active_rule, &mut ctx)
+                {
+                    // 每列只构造一次求值上下文，逐方块仅更新位置/深度字段：
+                    // 逐方块重建 20+ 字段结构体在整列 130+ 个实心方块上会累积成热点。
+                    let mut ctx = ColumnEvalCtx {
+                        system: self,
+                        biomes,
+                        voronoi_cache: &mut voronoi_cache,
+                        single_biome,
+                        biome_present: &biome_present,
+                        sampler,
+                        vein_bufs: &vein_bufs,
+                        lx,
+                        lz,
+                        wx,
+                        wz,
+                        wy: self.min_y,
+                        run_depth,
+                        stone_depth_above: 0,
+                        stone_depth_below: 0,
+                        fluid_height: i32::MIN,
+                        surface_min_y,
+                        secondary_depth_cache: None,
+                        steep_cache: None,
+                        noise_2d_cache: [(NoiseId(0), 0.0); 8],
+                        noise_2d_len: 0,
+                        cached_biome: None,
                     };
+                    for wy in (self.min_y..=loop_start_y).rev() {
+                        let blk = grid.get(lx, wy, lz);
+                        if blk == self.blocks.air {
+                            stone_depth_above = 0;
+                            fluid_height = i32::MIN;
+                            continue;
+                        }
+                        if blk == self.blocks.water
+                            || blk == self.blocks.lava
+                            || (default_fluid == self.blocks.water
+                                || default_fluid == self.blocks.lava)
+                                && blk == default_fluid
+                        {
+                            if fluid_height == i32::MIN {
+                                fluid_height = wy + 1;
+                            }
+                            continue;
+                        }
 
-                    if let Some(new_blk) = maybe_blk {
-                        grid.set(lx, wy, lz, new_blk);
+                        if min_solid_y >= wy {
+                            let shift = self.min_y << 4;
+                            min_solid_y = shift;
+                            for search_y in ((self.min_y - 1)..wy).rev() {
+                                if search_y < self.min_y {
+                                    min_solid_y = search_y + 1;
+                                    break;
+                                }
+                                let sb = grid.get(lx, search_y, lz);
+                                if sb == self.blocks.air
+                                    || sb == self.blocks.water
+                                    || sb == self.blocks.lava
+                                {
+                                    min_solid_y = search_y + 1;
+                                    break;
+                                }
+                            }
+                        }
+
+                        stone_depth_above += 1;
+                        ctx.wy = wy;
+                        ctx.stone_depth_above = stone_depth_above;
+                        ctx.stone_depth_below = wy - min_solid_y + 1;
+                        ctx.fluid_height = fluid_height;
+                        // 只有群系依赖 `wy`（Voronoi 放大含垂直抖动），必须逐方块失效；
+                        // `secondary_depth`（采样 `(wx, 0, wz)`）、`is_steep`（只读相邻列
+                        // `highest_exclusive`，而本列写入全是固→固替换、不改变列顶）、
+                        // `noise_2d`（同样采样 `(wx, 0, wz)`）三者整列恒定，按列复用。
+                        ctx.cached_biome = None;
+
+                        if let Some(new_blk) = eval_rule(active_rule, &mut ctx, grid) {
+                            grid.set(lx, wy, lz, new_blk);
+                        }
                     }
                 }
 
@@ -615,13 +618,8 @@ impl CompiledSurfaceSystem {
         let wz = (grid.cz << 4) + i32::from(lz);
         let run_depth = self.compute_run_depth(sampler.noises, wx, wz);
         let surface_min_y = compute_surface_min_y(corner_est, lx, lz, run_depth);
-        let mut secondary_depth_cache: Option<f32> = None;
-        let mut steep_cache: Option<bool> = None;
-        let mut noise_2d_cache: [(NoiseId, f64); 8] = [(NoiseId(0), 0.0); 8];
-        let mut noise_2d_len: usize = 0;
         let mut ctx = ColumnEvalCtx {
             system: self,
-            grid,
             biomes,
             voronoi_cache,
             single_biome,
@@ -638,13 +636,13 @@ impl CompiledSurfaceSystem {
             stone_depth_below: 1,
             fluid_height: if under_fluid { wy + 1 } else { i32::MIN },
             surface_min_y,
-            secondary_depth_cache: &mut secondary_depth_cache,
-            steep_cache: &mut steep_cache,
-            noise_2d_cache: &mut noise_2d_cache,
-            noise_2d_len: &mut noise_2d_len,
+            secondary_depth_cache: None,
+            steep_cache: None,
+            noise_2d_cache: [(NoiseId(0), 0.0); 8],
+            noise_2d_len: 0,
             cached_biome: None,
         };
-        eval_rule(root_rule, &mut ctx)
+        eval_rule(root_rule, &mut ctx, grid)
     }
 }
 
@@ -701,7 +699,6 @@ fn compute_surface_min_y(corner_est: &[i32; 4], lx: u8, lz: u8, run_depth: i32) 
 
 struct ColumnEvalCtx<'a, 'b> {
     system: &'a CompiledSurfaceSystem,
-    grid: &'a FlatChunkGrid<'a>,
     biomes: &'a ChunkBiomeCache,
     voronoi_cache: &'a mut VoronoiCornerCache,
     single_biome: Option<ResolvedBiome>,
@@ -718,17 +715,17 @@ struct ColumnEvalCtx<'a, 'b> {
     stone_depth_below: i32,
     fluid_height: i32,
     surface_min_y: i32,
-    secondary_depth_cache: &'a mut Option<f32>,
-    steep_cache: &'a mut Option<bool>,
-    noise_2d_cache: &'a mut [(NoiseId, f64); 8],
-    noise_2d_len: &'a mut usize,
+    secondary_depth_cache: Option<f32>,
+    steep_cache: Option<bool>,
+    noise_2d_cache: [(NoiseId, f64); 8],
+    noise_2d_len: usize,
     cached_biome: Option<ResolvedBiome>,
 }
 
 impl<'a, 'b> ColumnEvalCtx<'a, 'b> {
     #[inline]
     fn sample_noise_2d_cached(&mut self, nid: NoiseId) -> f64 {
-        let len = *self.noise_2d_len;
+        let len = self.noise_2d_len;
         for &(id, val) in &self.noise_2d_cache[..len] {
             if id == nid {
                 return val;
@@ -742,7 +739,7 @@ impl<'a, 'b> ColumnEvalCtx<'a, 'b> {
         ));
         if len < self.noise_2d_cache.len() {
             self.noise_2d_cache[len] = (nid, v);
-            *self.noise_2d_len = len + 1;
+            self.noise_2d_len = len + 1;
         }
         v
     }
@@ -760,7 +757,7 @@ impl<'a, 'b> ColumnEvalCtx<'a, 'b> {
 
     #[inline]
     fn secondary_depth(&mut self) -> f32 {
-        if let Some(v) = *self.secondary_depth_cache {
+        if let Some(v) = self.secondary_depth_cache {
             return v;
         }
         let v = self
@@ -772,18 +769,18 @@ impl<'a, 'b> ColumnEvalCtx<'a, 'b> {
                     .sample_double_perlin_f32(nid, f64::from(self.wx), 0.0, f64::from(self.wz))
             })
             .unwrap_or(0.0);
-        *self.secondary_depth_cache = Some(v);
+        self.secondary_depth_cache = Some(v);
         v
     }
 
     #[inline]
-    fn is_steep(&mut self) -> bool {
-        if let Some(v) = *self.steep_cache {
+    fn is_steep(&mut self, grid: &FlatChunkGrid<'_>) -> bool {
+        if let Some(v) = self.steep_cache {
             return v;
         }
         let lx = self.lx as i32;
         let lz = self.lz as i32;
-        let top = |cx: i32, cz: i32| self.grid.highest_exclusive(cx as u8, cz as u8);
+        let top = |cx: i32, cz: i32| grid.highest_exclusive(cx as u8, cz as u8);
         let z_sub = 0.max(lz - 1);
         let z_add = 15.min(lz + 1);
         let steep = if top(lx, z_add) >= top(lx, z_sub) + 4 {
@@ -793,26 +790,30 @@ impl<'a, 'b> ColumnEvalCtx<'a, 'b> {
             let x_add = 15.min(lx + 1);
             top(x_sub, lz) >= top(x_add, lz) + 4
         };
-        *self.steep_cache = Some(steep);
+        self.steep_cache = Some(steep);
         steep
     }
 }
 
-fn eval_rule(rule: &CompiledRule, ctx: &mut ColumnEvalCtx<'_, '_>) -> Option<BlockRuntimeId> {
+fn eval_rule(
+    rule: &CompiledRule,
+    ctx: &mut ColumnEvalCtx<'_, '_>,
+    grid: &FlatChunkGrid<'_>,
+) -> Option<BlockRuntimeId> {
     match rule {
         CompiledRule::Block(blk) => Some(*blk),
         CompiledRule::Bandlands => Some(pick_terracotta_band(ctx)),
         CompiledRule::Sequence(items) => {
             for r in items {
-                if let Some(b) = eval_rule(r, ctx) {
+                if let Some(b) = eval_rule(r, ctx, grid) {
                     return Some(b);
                 }
             }
             None
         }
         CompiledRule::Condition { cond, then_run } => {
-            if eval_condition(cond, ctx) {
-                eval_rule(then_run, ctx)
+            if eval_condition(cond, ctx, grid) {
+                eval_rule(then_run, ctx, grid)
             } else {
                 None
             }
@@ -969,7 +970,11 @@ fn prune_rule_for_chunk(
     }
 }
 
-fn eval_condition(cond: &CompiledCondition, ctx: &mut ColumnEvalCtx<'_, '_>) -> bool {
+fn eval_condition(
+    cond: &CompiledCondition,
+    ctx: &mut ColumnEvalCtx<'_, '_>,
+    grid: &FlatChunkGrid<'_>,
+) -> bool {
     match cond {
         CompiledCondition::BiomeMask { dense_ids, bitset } => {
             let overlaps = (ctx.biome_present[0] & bitset[0])
@@ -1063,12 +1068,11 @@ fn eval_condition(cond: &CompiledCondition, ctx: &mut ColumnEvalCtx<'_, '_>) -> 
                 return false;
             }
             let mapped = 1.0f32
-                + (ctx.wy as f32 - *true_at_and_below as f32)
-                    / (*false_at_and_above as f32 - *true_at_and_below as f32)
-                    * (-1.0f32);
+                + -((ctx.wy as f32 - *true_at_and_below as f32)
+                    / (*false_at_and_above as f32 - *true_at_and_below as f32));
             positional.at(ctx.wx, ctx.wy, ctx.wz).next_f32() < mapped
         }
-        CompiledCondition::Steep => ctx.is_steep(),
+        CompiledCondition::Steep => ctx.is_steep(grid),
         CompiledCondition::Hole => ctx.run_depth <= 0,
         CompiledCondition::AbovePreliminarySurface => ctx.wy >= ctx.surface_min_y,
         CompiledCondition::Temperature => {
@@ -1087,7 +1091,7 @@ fn eval_condition(cond: &CompiledCondition, ctx: &mut ColumnEvalCtx<'_, '_>) -> 
                 ctx.system.sea_level,
             ) < 0.15f32
         }
-        CompiledCondition::Not(inner) => !eval_condition(inner, ctx),
+        CompiledCondition::Not(inner) => !eval_condition(inner, ctx, grid),
         CompiledCondition::AlwaysFalse => false,
     }
 }

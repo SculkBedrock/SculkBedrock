@@ -25,7 +25,7 @@ fn main() {
     let value: i8 = args[4].parse().expect("byte value");
 
     let bytes = fs::read(input).expect("read input");
-    let mut reader = ByteReader::from(bytes.clone());
+    let mut reader = ByteReader::from(bytes);
     // 8-byte level.dat header (written back verbatim).
     let magic = reader.read_bytes(8).expect("magic");
     let nbt = NbtReader::from_reader(&mut reader)

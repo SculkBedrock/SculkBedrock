@@ -348,13 +348,11 @@ pub(super) fn handle_key(
         }
         // Plain characters.
         (KeyCode::Char(c), m)
-            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
-        {
-            if editor.len_chars() < config.max_input_chars {
+            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT)
+            && editor.len_chars() < config.max_input_chars => {
                 editor.insert_char(c);
                 *need_complete_refresh = true;
             }
-        }
         _ => {}
     }
 }

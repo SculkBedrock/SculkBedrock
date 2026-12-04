@@ -12,7 +12,7 @@ use crate::layer3_decoration::access::FeatureAccess;
 use crate::layer3_decoration::vanilla::ir::{
     BlockTags, FoliagePlacer, IntProvider, MangroveRootPlacerConfig, StateProvider, TreeConfig,
     TreeDecorator, TrunkPlacer, block_name, get_f32, get_i32, java_canonical_name, next_between,
-    resolve_state, state_map,
+    resolve_state, state_map, state_with_property,
 };
 use crate::random::ChunkRandom;
 
@@ -684,19 +684,14 @@ fn log_axis(start: (i32, i32, i32), end: (i32, i32, i32)) -> &'static str {
 }
 
 fn with_log_axis(state: BlockRuntimeId, axis: &str) -> BlockRuntimeId {
-    let Some(entry) = block_name(state) else {
-        return state;
-    };
-    let mut props = state_map(&entry);
-    if props.contains_key("pillar_axis") {
-        props.insert("pillar_axis".to_string(), axis.to_string());
-        resolve_state(&entry.name, &props)
-    } else if props.contains_key("axis") {
-        props.insert("axis".to_string(), axis.to_string());
-        resolve_state(&entry.name, &props)
-    } else {
-        state
+    // 备忘录命中时零分配；未命中才回落 `state_map` + `resolve_state`（与原实现同语义）。
+    if let Some(v) = state_with_property(state, "pillar_axis", axis) {
+        return v;
     }
+    if let Some(v) = state_with_property(state, "axis", axis) {
+        return v;
+    }
+    state
 }
 
 /// 樱花树干 placer（PumpkinMC `CherryTrunkPlacer` 1:1 移植）。
@@ -1516,15 +1511,7 @@ fn place_foliage_block(ctx: &mut TreeCtx<'_, '_>, p: (i32, i32, i32)) -> bool {
 }
 
 fn with_property(state: BlockRuntimeId, key: &str, value: &str) -> BlockRuntimeId {
-    let Some(entry) = block_name(state) else {
-        return state;
-    };
-    let mut props = state_map(&entry);
-    if !props.contains_key(key) {
-        return state;
-    }
-    props.insert(key.to_string(), value.to_string());
-    resolve_state(&entry.name, &props)
+    state_with_property(state, key, value).unwrap_or(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,7 +1581,7 @@ fn apply_decorator(
                     );
                 if above_ok
                     && ground_solid
-                    && ctx.access.motion_blocking_y(p.0, p.2, true, ctx.tags) + 1 <= above.1
+                    && ctx.access.motion_blocking_y(p.0, p.2, true, ctx.tags) < above.1
                 {
                     let state = provider.get(ctx.rng, ctx.access, above, ctx.tags);
                     ctx.set(above, state);

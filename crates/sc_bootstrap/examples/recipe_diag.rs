@@ -3,7 +3,6 @@
 //! on-disk version pack, printing counts / errors / disabled entries so the
 //! wire-path failure can be localized.
 
-use sc_packloader::pack_loader::pack::zipped::PackSource;
 use sc_packloader::recipe_source::{
     read_recipes_from_resource_pack, RecipeSourceBudgets, RecipeSourceFile,
 };
@@ -33,7 +32,7 @@ fn main() {
 
     let mut behavior_packs = selected.take_behavior_packs();
     println!("nested behavior packs: {}", behavior_packs.len());
-    behavior_packs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    behavior_packs.sort_by_key(|(a, _)| *a);
 
     let budgets = RecipeSourceBudgets::default();
     let mut files: Vec<RecipeSourceFile> = Vec::new();
@@ -72,7 +71,7 @@ fn main() {
         .collect();
     drop(files);
     match RecipeRegistrySnapshot::compile(&inputs, &sc_recipe::CompileBudgets::default(), false) {
-        Ok((snapshot, diagnostics)) => {
+        Ok((_snapshot, diagnostics)) => {
             println!(
                 "compiled: {} recipes, {} disabled, fingerprint {}",
                 diagnostics.recipe_count,

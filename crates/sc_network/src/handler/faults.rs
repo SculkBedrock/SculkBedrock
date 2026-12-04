@@ -112,7 +112,7 @@ fn isolate_fault(world: &World, fault: ConnectionFault) -> bool {
     let Some(connection) = world.get_component::<PlayerConnection>(&entity) else {
         return false;
     };
-    let connection = connection.clone();
+    let connection = connection;
     let reason = t_log!("console.fault.desync", reason = fault.reason).into_owned();
     SCECSAsync::runtime().spawn(async move {
         let _ = connection.disconnect(&reason, false).await;
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn an_absent_registry_is_a_no_op() {
         let world = World::new();
-        assert_eq!(take_faults_and_isolate(world.clone()), 0);
+        assert_eq!(take_faults_and_isolate(world), 0);
     }
 
     #[test]

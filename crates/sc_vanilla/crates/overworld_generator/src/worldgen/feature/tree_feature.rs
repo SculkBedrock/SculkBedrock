@@ -637,7 +637,7 @@ impl ObjectGeneratorFeature for JungleTreeFeature {
     fn get_generator(&self, random: &mut Xoroshiro128) -> Box<dyn ObjectGenerator> {
         match random.next_int_max(10) {
             0 => Box::new(JungleBigTree::new(10, 20, self.table.clone())),
-            4 | 5 | 6 => {
+            4..=6 => {
                 if fallen_roll(random) {
                     Box::new(FallenTree::of_wood(self.table.clone(), WoodType::Jungle))
                 } else {

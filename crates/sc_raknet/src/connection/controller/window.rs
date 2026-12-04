@@ -211,7 +211,7 @@ impl ReliableWindow {
             self.adjust();
         }
 
-        return WindowAccept::Accepted;
+        WindowAccept::Accepted
     }
 
     /// 推进窗口起点，移除队列中已交付的索引，并把窗口校正为 `size` 宽。
@@ -287,6 +287,14 @@ impl ReliableWindow {
     pub fn size(&self) -> u32 {
         self.size
     }
+}
+
+/// 往返时间窗口（当前仅保留最近一次 RTT）。
+///
+/// Round-trip-time window (currently only the most recent RTT).
+pub struct Window {
+    // last round trip time
+    pub rtt: u32,
 }
 
 #[cfg(test)]
@@ -399,12 +407,4 @@ mod tests {
         assert!(!window.queue.contains(&1));
         assert!(!window.queue.contains(&2));
     }
-}
-
-/// 往返时间窗口（当前仅保留最近一次 RTT）。
-///
-/// Round-trip-time window (currently only the most recent RTT).
-pub struct Window {
-    // last round trip time
-    pub rtt: u32,
 }

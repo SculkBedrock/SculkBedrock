@@ -305,7 +305,7 @@ fn wait_for_overworld(
             .map(|(_, name)| name)
             .collect::<Vec<_>>();
         if !found.iter().any(|name| name == overworld_name) {
-            if waited_secs % REMINDER_EVERY_SECS == 0 {
+            if waited_secs.is_multiple_of(REMINDER_EVERY_SECS) {
                 prompt(&found);
             }
             continue;
@@ -318,7 +318,7 @@ fn wait_for_overworld(
         if has_overworld_name(&worlds, overworld_name) {
             return Some(worlds);
         }
-        if waited_secs % REMINDER_EVERY_SECS == 0 {
+        if waited_secs.is_multiple_of(REMINDER_EVERY_SECS) {
             let found = worlds
                 .iter()
                 .map(|world| world.world_name.clone())
@@ -377,8 +377,8 @@ fn load_world(world: World, server_properties: Res<ServerProperties>) {
 
     for mut mc_world in worlds.clone() {
         let world_name = mc_world.world_name.clone();
-        trace!("World Name(FILE) >> {}", &mc_world.world_name);
-        trace!("World Name(NBT) >> {}", &world_name);
+        trace!("World Name(FILE) >> {}", mc_world.world_name);
+        trace!("World Name(NBT) >> {}", world_name);
         let (group_id, group_name, is_primary, ty, dim_type, default_domain) =
             if world_name == overworld_name {
                 has_overworld = true;
@@ -453,7 +453,7 @@ fn load_world(world: World, server_properties: Res<ServerProperties>) {
 
         mc_world.world_data.world_type = Some(ty.clone());
         let mc_world = mc_world.with_dimension_binding(group_id, dim_type);
-        trace!("World Type: {:?}", &ty);
+        trace!("World Type: {:?}", ty);
         world_manager.push_world_in_group(group_id, ty, mc_world);
     }
 

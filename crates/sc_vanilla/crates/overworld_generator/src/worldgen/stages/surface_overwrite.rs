@@ -51,9 +51,9 @@ impl NormalSurfaceOverwriteStage {
 
     /// Noise-range check for the mesa-plateau stone cover.
     fn is_in_range(noise: f32) -> bool {
-        (noise >= -0.909 && noise <= -0.5454)
-            || (noise >= -0.1818 && noise <= 0.1818)
-            || (noise >= 0.5454 && noise <= 0.909)
+        (-0.909..=-0.5454).contains(&noise)
+            || (-0.1818..=0.1818).contains(&noise)
+            || (0.5454..=0.909).contains(&noise)
     }
 }
 
@@ -101,11 +101,9 @@ impl GenerateStage for NormalSurfaceOverwriteStage {
                             .swamp_noise()
                             .get_value(lx as f64, y as f64, lz as f64)
                             > 0.0
-                        {
-                            if y == SEA_LEVEL - 1 {
+                            && y == SEA_LEVEL - 1 {
                                 ctx.chunk.set_block_state(x, y, z, 0, self.table.water);
                             }
-                        }
                     }
                     // Mangrove-swamp water patch.
                     MANGROVE_SWAMP => {
@@ -113,11 +111,9 @@ impl GenerateStage for NormalSurfaceOverwriteStage {
                             .swamp_noise()
                             .get_value(lx as f64, y as f64, lz as f64)
                             > 0.0
-                        {
-                            if y >= SEA_LEVEL - 2 && y < SEA_LEVEL {
+                            && (SEA_LEVEL - 2..SEA_LEVEL).contains(&y) {
                                 ctx.chunk.set_block_state(x, y, z, 0, self.table.water);
                             }
-                        }
                     }
                     // Mesa-plateau stone top cover.
                     MESA_PLATEAU_STONE => {

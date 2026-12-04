@@ -97,7 +97,7 @@ impl VanillaCatalog {
                     .as_array()
                     .map(|a| {
                         a.iter()
-                            .filter_map(|s| s.as_str().map(|s| short(s)))
+                            .filter_map(|s| s.as_str().map(short))
                             .collect()
                     })
                     .unwrap_or_default();

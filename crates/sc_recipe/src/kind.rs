@@ -111,6 +111,7 @@ impl RecipeKind {
 ///
 /// Tags are workstation conditions only; they never change the recipe kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum StationKind {
     CraftingTable,
     /// Player-inventory 2x2 crafting (no station block). Never parsed from
@@ -128,14 +129,10 @@ pub enum StationKind {
     CartographyTable,
     Loom,
     Grindstone,
+    #[default]
     Unknown,
 }
 
-impl Default for StationKind {
-    fn default() -> Self {
-        Self::Unknown
-    }
-}
 
 impl StationKind {
     /// 解析 `tags` 数组的一个条目（或旧版 `tags` 字符串）。

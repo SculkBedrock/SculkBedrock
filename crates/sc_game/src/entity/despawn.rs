@@ -29,10 +29,10 @@ use std::collections::HashSet;
 
 use crate::net::{IntentPublisher, IntentReliability, NetworkOutbox};
 
-/// 死亡动画停留 tick 数（0.5 秒 @20 TPS 的两倍，够播完 DEATH 表现）。
-///
-/// Ticks a corpse lingers before removal (long enough for the DEATH cue to play).
-pub const DEATH_LINGER_TICKS: u8 = 20;
+// 死亡滞留调参集中在 `crate::config::entity`；原路径通过 `pub use` 保留。
+// Death-linger tuning lives in `crate::config::entity`; the old path is
+// preserved through `pub use`.
+pub use crate::config::entity::DEATH_LINGER_TICKS;
 
 /// 死亡停留计数：到 0 时由 [`removal_tick`] 走唯一移除挂点。
 ///

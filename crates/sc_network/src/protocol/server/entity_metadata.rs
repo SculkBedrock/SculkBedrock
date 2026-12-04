@@ -45,6 +45,7 @@ pub mod EntityKeys {
     pub const ALWAYS_SHOW_NAMETAG: u32 = 81; // byte
     pub const SCORE_TAG: u32 = 84; // string
     pub const FLAGS_EXTENDED: u32 = 92; // long (extended flags, 64 bits and up)
+    pub const FREEZING_EFFECT_STRENGTH: u32 = 120; // float (0.0..=1.0)
     pub const COLLISION_BOX: u32 = 130; // vector3f
     pub const VISIBLE_MOB_EFFECTS: u32 = 131; // long
     pub const FILTERED_NAME: u32 = 132; // string

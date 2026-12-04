@@ -78,28 +78,15 @@ pub use palette::{CachedPortalPalette, EndPortalFrameState, FrameFacing, PortalP
 pub(crate) use tool::try_ignite_nether_portal_with_spec;
 pub use tool::try_use_portal_tool;
 
-/// Survival wait inside a Nether portal frame before travel begins (4s @ 20 TPS).
-pub const PORTAL_CHARGE_TICKS_SURVIVAL: u16 = 80;
-/// Creative wait inside a Nether portal frame.
-pub const PORTAL_CHARGE_TICKS_CREATIVE: u16 = 1;
-/// Consecutive portal-free ticks required before an arriving player may re-enter a portal.
-pub const EXIT_CLEARANCE_TICKS: u16 = 5;
-/// Minimum post-transfer tick backoff before charge begins again.
-pub const PORTAL_POST_TRANSFER_COOLDOWN_TICKS: u16 = 10;
-/// Bounded neighbor/activation check backlog queued from `BlockChanged` facts.
-pub const MAX_PORTAL_NEIGHBOR_QUEUE: usize = 2048;
-/// Bounded per-tick neighbor cleanups drained from `PortalNeighborQueue`.
-pub const MAX_PORTAL_CLEANUP_PER_TICK: usize = 256;
-/// Bounded concurrent portal preloading/linking jobs (total across players + non-players).
-pub const MAX_CONCURRENT_PORTAL_JOBS: usize = 128;
-/// Reserved cap for non-player entity & item-drop portal jobs so players are never starved.
-pub const MAX_NON_PLAYER_PORTAL_JOBS: usize = 32;
-/// Bounded per-tick portal overlap scans for non-player ECS entities and item drops each.
-pub const MAX_NON_PLAYER_PORTAL_SCANS_PER_TICK: usize = 128;
-/// Bounded concurrent background portal planner worker threads.
-pub const MAX_CONCURRENT_PORTAL_WORKERS: usize = 16;
-/// Maximum ticks to wait for target chunk preload, worker planning, or block commit.
-pub const MAX_PORTAL_PREP_TICKS: u32 = 400;
+// 传送门调参集中在 `crate::config::portal`；原路径通过 `pub use` 保留。
+// Portal tuning lives in `crate::config::portal`; the old paths are preserved
+// through `pub use`.
+pub use crate::config::portal::{
+    EXIT_CLEARANCE_TICKS, MAX_CONCURRENT_PORTAL_JOBS, MAX_CONCURRENT_PORTAL_WORKERS,
+    MAX_NON_PLAYER_PORTAL_JOBS, MAX_NON_PLAYER_PORTAL_SCANS_PER_TICK, MAX_PORTAL_CLEANUP_PER_TICK,
+    MAX_PORTAL_NEIGHBOR_QUEUE, MAX_PORTAL_PREP_TICKS, PORTAL_CHARGE_TICKS_CREATIVE,
+    PORTAL_CHARGE_TICKS_SURVIVAL, PORTAL_POST_TRANSFER_COOLDOWN_TICKS,
+};
 
 static NEXT_PORTAL_OP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -396,7 +383,8 @@ pub fn portal_cleanup_tick(
                     layer: 0,
                     state: palette.air,
                     cause: BlockChangeCause::Command,
-                    flags: update_flags::DEFAULT | update_flags::NO_GRAPHIC,
+                    // 清理必须让客户端立刻重绘，否则会留下"幽灵"传送门方块。
+                    flags: update_flags::DEFAULT,
                 });
             }
         }
@@ -421,7 +409,8 @@ pub fn portal_cleanup_tick(
                                 layer: 0,
                                 state: end_portal_id,
                                 cause: BlockChangeCause::Command,
-                                flags: update_flags::DEFAULT | update_flags::NO_GRAPHIC,
+                                // 末地传送门 3x3 必须在激活瞬间对客户端可见。
+                                flags: update_flags::DEFAULT,
                             });
                         }
                         let mut publisher = IntentPublisher::new(&mut outbox).with_world(&world);
@@ -449,7 +438,8 @@ pub fn portal_cleanup_tick(
                             layer: 0,
                             state: palette.air,
                             cause: BlockChangeCause::Command,
-                            flags: update_flags::DEFAULT | update_flags::NO_GRAPHIC,
+                            // 同上：碎裂的末地传送门方块必须立即从客户端消失。
+                            flags: update_flags::DEFAULT,
                         });
                     }
                 }
@@ -1322,6 +1312,8 @@ fn commit_non_player_ecs_transfer(
         let mut publisher = IntentPublisher::new(outbox).with_world(world);
         fence_entity_visibility(world, entity, &mut publisher);
     }
+    crate::region::fence_entity_region(world, entity);
+    world.remove_component::<crate::region::Migrating<crate::region::RegionId>>(entity);
 
     world.remove_component::<MinecraftWorldId>(entity);
     world.add_component(entity, prep.target_space_id.clone());
@@ -1332,6 +1324,12 @@ fn commit_non_player_ecs_transfer(
     {
         world.remove_component::<EntityLocation>(entity);
         world.add_component(entity, EntityLocation::from_world(dst_live, gw_id));
+        let dst_region = crate::region::region_of_world_pos(
+            gw_id,
+            plan.landing_position.x,
+            plan.landing_position.z,
+        );
+        crate::region::ensure_entity_region(world, entity, dst_region);
     }
 
     if let Some(transform) = world.get_component::<Transform>(entity) {
@@ -1406,7 +1404,7 @@ where
         if allow_trigger_sound && required > 1 && guard.charge_ticks < required {
             if let Some(sound_name) = portal.trigger_sound.as_deref() {
                 let interval = portal.trigger_sound_interval.max(1);
-                if (guard.charge_ticks - 1) % interval == 0 {
+                if (guard.charge_ticks - 1).is_multiple_of(interval) {
                     let mut publisher = IntentPublisher::new(outbox).with_world(world);
                     publisher.publish(PlaySound {
                         world_id: world_id.clone(),

@@ -260,6 +260,7 @@ impl BaseLayerGenerator {
             self.blocks,
         );
         let mut height_estimator = SurfaceHeightEstimateSampler::new(plan, dim.min_y);
+        height_estimator.reset_for_chunk(cx, cz);
 
         // 3. `sample_volume` 批量计算 `final_density` + 含水层填充岩土/水体/熔岩
         if let Some(final_id) = plan.slot("final_density") {
@@ -284,6 +285,13 @@ impl BaseLayerGenerator {
             }
 
             let mut aq_sampler = ChunkNoiseSampler::new(plan, &self.noises, scratch);
+            // 原版 `AquiferSampler.skipSamplingAboveY`：阈值以上的低密度体素只可能是海平面水或空气。
+            // 把阈值求值提到逐体素循环外（同一区块内结果恒定），逐体素只做一次整数比较。
+            let aquifer_skip_above = if aquifer.is_enabled() {
+                aquifer.skip_sampling_above_y(&mut aq_sampler, &mut height_estimator)
+            } else {
+                i32::MIN
+            };
             let base_x = cx * 16;
             let base_z = cz * 16;
             for lz in 0..16usize {
@@ -296,6 +304,12 @@ impl BaseLayerGenerator {
                         let density = density_buf[col_base + ly];
                         if density > 0.0 {
                             grid.set(lx as u8, wy, lz as u8, default_stone);
+                        } else if wy > aquifer_skip_above {
+                            // 与 `compute_substance` 的 `wy > skip_above` 分支逐位等价：
+                            // 该高度上 `get_fluid_level` 恒为顶层流体，`block_at` 仅在 `wy < sea_level` 时返回水。
+                            if wy < dim.sea_level {
+                                grid.set(lx as u8, wy, lz as u8, default_fluid);
+                            }
                         } else if let Some(blk) = aquifer.compute_substance(
                             &mut aq_sampler,
                             &mut height_estimator,
@@ -391,15 +405,39 @@ impl BaseLayerGenerator {
 
     /// 按世界坐标查询对应 Quart 的 Java 生物群系名称（用于 Beardifier / 出生点等快速过滤）。
     pub fn biome_name_at(&self, wx: i32, wy: i32, wz: i32) -> Option<&str> {
-        let mut scratch = self.scratch_pool.acquire();
-        let mut sampler = ChunkNoiseSampler::new(self.compiled.plan(), &self.noises, &mut scratch);
-        let mut hint = None;
-        let resolved =
-            self.biome_source
-                .sample_quart(&mut sampler, wx >> 2, wy >> 2, wz >> 2, &mut hint);
+        self.biome_dense_at(wx, wy, wz)
+            .and_then(|dense| self.biome_name_of(dense))
+    }
+
+    /// 按世界坐标查询对应 Quart 的生物群系稠密索引（避免 `String` 分配与全局暂存池争用）。
+    ///
+    /// 使用线程本地暂存缓冲区：该查询在 Beardifier 群系过滤与结构起源判定中被高频调用，
+    /// 走共享 `ScratchPool` 会在多 Worker 下形成全局互斥热点。
+    pub fn biome_dense_at(&self, wx: i32, wy: i32, wz: i32) -> Option<u16> {
+        thread_local! {
+            static BIOME_SCRATCH: std::cell::RefCell<Option<Box<ScratchBuffer>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        BIOME_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let plan = self.compiled.plan();
+            let buf = slot.get_or_insert_with(|| Box::new(ScratchBuffer::for_plan(plan)));
+            buf.reset_chunk_caches();
+            let mut sampler = ChunkNoiseSampler::new(plan, &self.noises, buf);
+            let mut hint = None;
+            let resolved =
+                self.biome_source
+                    .sample_quart(&mut sampler, wx >> 2, wy >> 2, wz >> 2, &mut hint);
+            Some(resolved.dense_idx)
+        })
+    }
+
+    /// 稠密索引 → Java 生物群系名称。
+    #[inline]
+    pub fn biome_name_of(&self, dense_idx: u16) -> Option<&str> {
         self.biome_source
             .biome_name_list()
-            .get(usize::from(resolved.dense_idx))
+            .get(usize::from(dense_idx))
             .map(String::as_str)
     }
 }

@@ -164,7 +164,7 @@ pub struct i24(pub i32);
 
 impl i24 {
     pub fn new(val: i32) -> Self {
-        if val >= -0x800000 && val <= 0x7FFFFF {
+        if (-0x800000..=0x7FFFFF).contains(&val) {
             Self(val)
         } else {
             panic!("i24: value out of range")

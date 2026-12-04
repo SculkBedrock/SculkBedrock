@@ -129,7 +129,7 @@ impl Plugin for ScheduleRunnerPlugin {
                         Ok(None)
                     };
                     loop {
-                        match tick(&app, wait) {
+                        match tick(app, wait) {
                             Ok(Some(delay)) => std::thread::sleep(delay),
                             Ok(None) => continue,
                             Err(exit) => return exit,

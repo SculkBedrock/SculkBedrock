@@ -583,8 +583,8 @@ impl LegacyTreeGenerator {
         next_bound: i32,
     ) {
         let block = level.get_block_if_cached_or_loaded(xx, yy, zz);
-        if !self.table.is_solid(block) {
-            if rand.next_int_max(3) == 0 {
+        if !self.table.is_solid(block)
+            && rand.next_int_max(3) == 0 {
                 let drops = rand.next_int_max(next_bound);
                 for i in 0..drops {
                     let block2 = level.get_block_if_cached_or_loaded(xx, yy - i, zz);
@@ -593,7 +593,6 @@ impl LegacyTreeGenerator {
                     }
                 }
             }
-        }
     }
 
     /// Nether placeTrunk override: no dirt pedestal,
@@ -675,15 +674,13 @@ impl LegacyTreeGenerator {
                 let cz = z + oz;
                 if level.get_block_if_cached_or_loaded(cx, cy, cz) == self.table.air
                     && level.get_block_if_cached_or_loaded(cx, cy - 1, cz) == self.table.air
-                {
-                    if (cx - x).abs() < max_size
+                    && (cx - x).abs() < max_size
                         && (cz - z).abs() < max_size
                         && self.is_horizontal_air_except(level, cx, cy, cz, face.opposite())
                     {
                         level.set_block_state_at(cx, cy, cz, 0, self.table.chorus_plant);
                         self.grow_immediately(level, rand, cx, cy, cz, max_size, age + 1);
                     }
-                }
             }
         } else {
             // Death
@@ -1198,7 +1195,7 @@ mod tests {
         spruce.generate(&mut level, &mut rand, 12, 64, 4);
         assert!((6..=9).contains(&spruce.tree_height()));
 
-        let mut jungle = LegacyTreeGenerator::new(LegacyTreeKind::Jungle, table.clone());
+        let mut jungle = LegacyTreeGenerator::new(LegacyTreeKind::Jungle, table);
         jungle.generate(&mut level, &mut rand, 12, 64, 12);
         assert!((4..=9).contains(&jungle.tree_height()));
     }
@@ -1241,7 +1238,7 @@ mod tests {
                 leaf_start_height_multiplier: 0.3,
                 base_leaf_radius: 3,
             },
-            table.clone(),
+            table,
         );
         // Default height 7 rolls nextInt(15) + 20, giving 20-34.
         tree.generate(&mut level, &mut rand, 8, 64, 8);

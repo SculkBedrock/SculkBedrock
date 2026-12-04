@@ -24,6 +24,8 @@ use sc_world::storage::ChunkKey;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::block::capabilities::BlockCapabilities;
+use crate::config::block_names::is_non_solid_fluid;
 use crate::damage::{apply_fall_damage, decide_fall_damage, FallDamageOutcome, LandingMaterial};
 use crate::net::{
     IntentPublisher, MoveEntityAbsolute, MovePlayer, NetworkOutbox, PendingConnectionFaults,
@@ -31,7 +33,10 @@ use crate::net::{
 };
 
 /// Input buffer cap per player: packets beyond it are dropped.
-pub const MAX_PENDING_INPUT: usize = 64;
+///
+/// 集中在 `config::net`；原导出名保持不变。
+/// Centralized in `config::net`; the exported name is unchanged.
+pub use crate::config::net::MAX_PENDING_MOVEMENT_INPUT as MAX_PENDING_INPUT;
 
 /// 当前玩家动作标志，来自最近一次消费的输入。
 ///
@@ -477,16 +482,27 @@ fn apply_position(client: &MinecraftClient, pos: Position) {
 /// `MinecraftEntityId` or `EntityAttributes.health` track fall state but
 /// still skip damage (e.g. demo/region entities before spawners run).
 pub fn movement_physics(world: World, mut outbox: ResMut<NetworkOutbox>) {
+    let mut faults = world.get_resource_mut::<PendingConnectionFaults>();
+    let mut publisher = IntentPublisher::new(&mut outbox)
+        .with_world(&world)
+        .maybe_with_faults(faults.as_deref_mut());
+    movement_physics_in_region(&world, None, &mut publisher);
+}
+
+/// 供 `BoundedRegionScheduler` 与兼容模式复用的区域过滤版实体物理系统：
+/// - `region = Some(r)` 时仅处理当前归属该 region 的非玩家物理实体；
+/// - `region = None` 时处理全部实体。
+pub fn movement_physics_in_region(
+    world: &World,
+    region: Option<crate::region::RegionId>,
+    publisher: &mut IntentPublisher<'_>,
+) {
     let Some(world_manager) = world.get_resource::<MinecraftWorldManager>() else {
         return;
     };
     let block_registry = world.get_resource::<sc_block::registry::BlockStateRegistry>();
     let flags_table = world.get_resource::<sc_block::state::BlockComponentFlags>();
-    let mut faults = world.get_resource_mut::<PendingConnectionFaults>();
-    let mut publisher = IntentPublisher::new(&mut outbox)
-        .with_world(&world)
-        .maybe_with_faults(faults.as_deref_mut());
-    for entity in world.entities_with_component::<Transform>() {
+    for entity in crate::region::entities_in_region::<Transform>(world, region) {
         if world.get_component::<PlayerMovement>(&entity).is_some() {
             continue;
         }
@@ -593,7 +609,7 @@ pub fn movement_physics(world: World, mut outbox: ResMut<NetworkOutbox>) {
                     damage,
                     landing
                 );
-                apply_fall_damage(&world, &entity, runtime.0, damage, &mut publisher);
+                apply_fall_damage(world, &entity, runtime.0, damage, publisher);
             }
         }
     }
@@ -704,17 +720,9 @@ pub(crate) fn is_solid_state(
         return false;
     }
     if let (Some(flags_table), Some(registry)) = (flags_table, block_registry) {
-        if !flags_table.is_empty() {
-            if let Some(dense) =
-                registry.by_runtime_id(sc_world::chunk::BlockRuntimeId(runtime_id))
-            {
-                use sc_block::state::flags;
-                return !flags_table.has(dense, flags::IS_AIR)
-                    && !flags_table.has(dense, flags::LIQUID)
-                    && !flags_table.has(dense, flags::NO_COLLISION)
-                    && !flags_table.has(dense, flags::REPLACEABLE);
-            }
-        }
+        return BlockCapabilities::new(registry, flags_table)
+            .is_solid_collision(sc_world::chunk::BlockRuntimeId(runtime_id))
+            .unwrap_or_else(|| is_solid_block(runtime_id, air));
     }
     is_solid_block(runtime_id, air)
 }
@@ -727,14 +735,7 @@ pub(crate) fn is_solid_block(runtime_id: u32, air: u32) -> bool {
     }
     let dict = sc_world::block_dictionary::BlockStateDictionary::global();
     if let Some(entry) = dict.get(runtime_id) {
-        if matches!(
-            entry.name.as_str(),
-            "minecraft:water"
-                | "minecraft:flowing_water"
-                | "minecraft:lava"
-                | "minecraft:flowing_lava"
-                | "minecraft:bubble_column"
-        ) {
+        if is_non_solid_fluid(entry.name.as_str()) {
             return false;
         }
     }
@@ -1000,7 +1001,7 @@ mod tests {
     fn swimming_transition_logic() {
         // 1. In water, start_swimming input -> transitions to swimming
         let in_water = true;
-        let inputs = vec![PlayerInput {
+        let inputs = [PlayerInput {
             start_swimming: true,
             ..PlayerInput::default()
         }];
@@ -1008,16 +1009,12 @@ mod tests {
         let req_stop = inputs.iter().any(|i| i.stop_swimming);
         let current_swimming = false;
         let next_swimming = if current_swimming {
-            if !in_water || req_stop { false } else { true }
-        } else if req_start && in_water {
-            true
-        } else {
-            false
-        };
+            !(!in_water || req_stop)
+        } else { req_start && in_water };
         assert!(next_swimming, "explicit start_swimming in water must enter swimming");
 
         // 2. Sprinting in water without start_swimming flag -> does NOT synthesize start
-        let inputs_sprint_only = vec![PlayerInput {
+        let inputs_sprint_only = [PlayerInput {
             sprinting: true,
             move_z: 1.0,
             ..PlayerInput::default()
@@ -1027,7 +1024,7 @@ mod tests {
 
         // 3. Swimming, leaves water (!in_water) -> exits swimming immediately
         let in_water_surfaced = false;
-        let inputs_normal = vec![PlayerInput {
+        let inputs_normal = [PlayerInput {
             sprinting: true,
             ..PlayerInput::default()
         }];
@@ -1035,12 +1032,8 @@ mod tests {
         let req_stop = inputs_normal.iter().any(|i| i.stop_swimming);
         let current_swimming = true;
         let next_swimming = if current_swimming {
-            if !in_water_surfaced || req_stop { false } else { true }
-        } else if req_start && in_water_surfaced {
-            true
-        } else {
-            false
-        };
+            !(!in_water_surfaced || req_stop)
+        } else { req_start && in_water_surfaced };
         assert!(!next_swimming, "swimming must terminate when entity surfaces/leaves water");
     }
 

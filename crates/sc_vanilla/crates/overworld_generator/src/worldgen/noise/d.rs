@@ -68,9 +68,7 @@ impl NoiseGeneratorImprovedD {
 
         for l in 0..256usize {
             let j = (random.next_bounded_int(256 - l as i32) + l as i32) as usize;
-            let k = permutations[l];
-            permutations[l] = permutations[j];
-            permutations[j] = k;
+            permutations.swap(l, j);
             permutations[l + 256] = permutations[l];
         }
 
@@ -141,7 +139,7 @@ impl NoiseGeneratorImprovedD {
                 }
 
                 let k2 = (i6 & 255) as usize;
-                d17 = d17 - i6 as f64;
+                d17 -= i6 as f64;
                 let d18 = d17 * d17 * d17 * (d17 * (d17 * 6.0 - 15.0) + 10.0);
 
                 for j6 in 0..z_size {
@@ -152,7 +150,7 @@ impl NoiseGeneratorImprovedD {
                     }
 
                     let l6 = (k6 & 255) as usize;
-                    d19 = d19 - k6 as f64;
+                    d19 -= k6 as f64;
                     let d20 = d19 * d19 * d19 * (d19 * (d19 * 6.0 - 15.0) + 10.0);
 
                     let i5 = perm[k2] as usize;
@@ -199,7 +197,7 @@ impl NoiseGeneratorImprovedD {
                 }
 
                 let j3 = (i3 & 255) as usize;
-                d5 = d5 - i3 as f64;
+                d5 -= i3 as f64;
                 let d6 = d5 * d5 * d5 * (d5 * (d5 * 6.0 - 15.0) + 10.0);
 
                 for k3 in 0..z_size {
@@ -210,7 +208,7 @@ impl NoiseGeneratorImprovedD {
                     }
 
                     let i4 = (l3 & 255) as usize;
-                    d7 = d7 - l3 as f64;
+                    d7 -= l3 as f64;
                     let d8 = d7 * d7 * d7 * (d7 * (d7 * 6.0 - 15.0) + 10.0);
 
                     for j4 in 0..y_size {
@@ -221,7 +219,7 @@ impl NoiseGeneratorImprovedD {
                         }
 
                         let l4 = k4 & 255;
-                        d9 = d9 - k4 as f64;
+                        d9 -= k4 as f64;
                         let d10 = d9 * d9 * d9 * (d9 * (d9 * 6.0 - 15.0) + 10.0);
 
                         // Y-layer cache, recomputed on grid change.
@@ -321,13 +319,13 @@ impl NoiseGeneratorOctavesD {
             let mut d2 = z_offset as f64 * d3 * z_scale;
             let mut k = floor_double_long(d0);
             let mut l = floor_double_long(d2);
-            d0 = d0 - k as f64;
-            d2 = d2 - l as f64;
+            d0 -= k as f64;
+            d2 -= l as f64;
             // `k % 16777216L` (remainders may be negative; Rust `%` matches).
             k %= 16777216;
             l %= 16777216;
-            d0 = d0 + k as f64;
-            d2 = d2 + l as f64;
+            d0 += k as f64;
+            d2 += l as f64;
             self.generator_collection[j].populate_noise_array(
                 &mut noise_array,
                 d0,
@@ -424,9 +422,7 @@ impl NoiseGeneratorSimplexD {
 
         for l in 0..256usize {
             let j = (rand.next_bounded_int(256 - l as i32) + l as i32) as usize;
-            let k = p[l];
-            p[l] = p[j];
-            p[j] = k;
+            p.swap(l, j);
             p[l + 256] = p[l];
         }
 

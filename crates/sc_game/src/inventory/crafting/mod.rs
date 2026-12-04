@@ -458,7 +458,7 @@ mod tests {
         state.acknowledge_save(snapshot.generation);
         assert!(!state.is_dirty());
         // Stale acknowledgements never clear newer dirt.
-        assert!(state.insert_input(ItemStack::new(1, 1)) == false);
+        assert!(!state.insert_input(ItemStack::new(1, 1)));
         let full = BlockProcessState::new(StationKind::Furnace, furnace_roles(), 3);
         full.set_output(ItemStack::new(2, 1));
         let dirtied = full.snapshot();

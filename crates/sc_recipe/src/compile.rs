@@ -987,7 +987,7 @@ pub fn compile_source(
     // server rejects (stations never match), so they stay out everywhere.
     if tags == ["deprecated"] {
         disabled_out.push(DisabledRecipe {
-            identifier: identifier.clone(),
+            identifier,
             kind: Some(kind),
             pack_name: source.pack_name.clone(),
             relative_path: source.relative_path.clone(),
@@ -1018,11 +1018,11 @@ pub fn compile_source(
             // everything else is a hard compile error.
             if reason.contains("unsupported components") {
                 disabled_out.push(DisabledRecipe {
-                    identifier: identifier.clone(),
+                    identifier,
                     kind: Some(kind),
                     pack_name: source.pack_name.clone(),
                     relative_path: source.relative_path.clone(),
-                    reason: reason.clone(),
+                    reason,
                 });
                 return Ok(None);
             }

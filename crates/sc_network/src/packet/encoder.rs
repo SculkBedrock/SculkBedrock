@@ -112,6 +112,12 @@ impl PackerEncoder {
     }
 }
 
+impl Default for PackerEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,7 +154,7 @@ mod tests {
     fn uncompressed_encoding_matches_serialized_batch_bytes() {
         let batch = sample_batch();
         let expected = batch
-            .clone()
+            
             .write_to_bytes()
             .expect("serialize expected batch")
             .as_slice()
@@ -166,7 +172,7 @@ mod tests {
         for algorithm in [CompressionAlgorithm::Zlib, CompressionAlgorithm::Snappy] {
             let batch = sample_batch();
             let expected = batch
-                .clone()
+                
                 .write_to_bytes()
                 .expect("serialize expected batch");
             let mut encoder = PackerEncoder::new();

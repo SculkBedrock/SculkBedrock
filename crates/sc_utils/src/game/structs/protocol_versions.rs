@@ -44,3 +44,9 @@ impl MinecraftProtocolVersions {
         self.vec.last().cloned()
     }
 }
+
+impl Default for MinecraftProtocolVersions {
+    fn default() -> Self {
+        Self::new()
+    }
+}

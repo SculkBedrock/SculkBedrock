@@ -358,7 +358,7 @@ fn spawn_with_mode(
         ResolvedMode::Plain => {
             let thread_handle = handle.clone();
             let lang =
-                crate::config::resolve_lang(config.lang.clone(), config.initial_lang.clone());
+                crate::config::resolve_lang(config.lang.clone(), config.initial_lang);
             let thread = std::thread::Builder::new()
                 .name("sc-console".into())
                 .spawn(move || plain_loop(thread_handle, input_tx, lang))?;
@@ -383,7 +383,7 @@ fn spawn_with_mode(
             let thread = std::thread::Builder::new()
                 .name("sc-console".into())
                 .spawn(move || gui_loop(thread_handle, log_rx, input_tx, &config))
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             Ok(ConsoleDriver {
                 handle,
                 input_rx: Some(input_rx),
@@ -977,7 +977,7 @@ fn gui_loop(
                     .search
                     .as_ref()
                     .map(|s| search_ctx_for(s, &search_query, now)),
-                copy_note: copy_note.clone(),
+                copy_note,
                 exit_prompt: (exit_prompt > 0.0).then_some(exit_prompt),
                 dropped_logs: handle.dropped_logs(),
                 provider_name: &name,

@@ -287,7 +287,7 @@ mod tests {
         let drops = roll_drops(&compiled, 0, true, None, |_, _| 0.0);
         assert_eq!(drops.len(), 1);
         // With require_harvest=false, unharvested still rolls.
-        let mut open = compiled.clone();
+        let mut open = compiled;
         open.require_harvest = false;
         let drops = roll_drops(&open, 0, false, None, |_, _| 0.0);
         assert_eq!(drops.len(), 1);

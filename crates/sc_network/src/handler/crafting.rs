@@ -143,171 +143,6 @@ pub fn auth_input_has_block_actions(block_action_count: usize) -> bool {
     block_action_count > 0
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::client::crafting_request::ItemStackRequestEntry;
-
-    #[test]
-    fn stack_request_translates_to_intent() {
-        let packet = ItemStackRequest {
-            requests: vec![ItemStackRequestEntry {
-                request_id: 11,
-                actions: vec![ItemStackRequestAction::CraftRecipe {
-                    recipe_network_id: 9,
-                    times: 2,
-                }],
-            }],
-        };
-        let lookup = |id: u32| {
-            if id == 9 {
-                Some("minecraft:test".to_string())
-            } else {
-                None
-            }
-        };
-        let intents = intents_from_stack_request(
-            &packet,
-            CraftActor {
-                player_id: 1,
-                entity_generation: 0,
-            },
-            CraftContext {
-                world_id: "w".to_string(),
-                dimension: 0,
-                station: StationKind::CraftingTable,
-                station_pos: None,
-                station_revision: 0,
-                client_claims_in_reach: true,
-            },
-            sc_recipe::RecipeRegistryFingerprint([0; 32]),
-            3,
-            4,
-            &lookup,
-        );
-        assert_eq!(intents.len(), 1);
-        assert_eq!(intents[0].recipe_id, "minecraft:test");
-        assert_eq!(intents[0].requested_count, 2);
-        assert_eq!(intents[0].operation_id, 11);
-        assert_eq!(intents[0].inventory_revision, 3);
-    }
-
-    #[test]
-    fn unknown_network_id_yields_no_intent() {
-        let packet = ItemStackRequest {
-            requests: vec![ItemStackRequestEntry {
-                request_id: 1,
-                actions: vec![ItemStackRequestAction::CraftRecipe {
-                    recipe_network_id: 999,
-                    times: 1,
-                }],
-            }],
-        };
-        let lookup = |_: u32| None;
-        let intents = intents_from_stack_request(
-            &packet,
-            CraftActor {
-                player_id: 1,
-                entity_generation: 0,
-            },
-            CraftContext {
-                world_id: "w".to_string(),
-                dimension: 0,
-                station: StationKind::CraftingTable,
-                station_pos: None,
-                station_revision: 0,
-                client_claims_in_reach: true,
-            },
-            sc_recipe::RecipeRegistryFingerprint([0; 32]),
-            0,
-            0,
-            &lookup,
-        );
-        assert!(intents.is_empty());
-    }
-
-    #[test]
-    fn transaction_deltas_cover_normal_only() {
-        assert_eq!(station_for_container(0, 0), StationKind::CraftingTable);
-        assert_eq!(station_for_container(29, 1), StationKind::Stonecutter);
-        assert!(auth_input_has_block_actions(2));
-        assert!(!auth_input_has_block_actions(0));
-    }
-
-    #[test]
-    fn take_place_slot_refs_map_to_game_containers() {
-        use crate::protocol::client::crafting_request::RequestSlotRef;
-        use sc_game::craft_inventory::{CraftContainer as C, InventoryAction as A};
-        let slot = |container_enum: u8, slot: u8| RequestSlotRef {
-            container_enum,
-            dynamic_slot: None,
-            slot,
-            net_id: 0,
-        };
-        // Pick up: backpack slot 10 -> cursor (29=INVENTORY, 59=CURSOR).
-        assert!(matches!(
-            translate_inventory_action(&ItemStackRequestAction::Move {
-                action_type: 0,
-                amount: Some(1),
-                source: slot(29, 10),
-                destination: slot(59, 0),
-            }),
-            A::Move {
-                amount: 1,
-                source,
-                destination,
-            } if source.container == C::Inventory
-                && source.slot == 10
-                && destination.container == C::Cursor
-        ));
-        // Grid uses CRAFTING_INPUT_CONTAINER(13); result slots use CREATED_OUTPUT(60)/50.
-        assert!(matches!(
-            translate_inventory_action(&ItemStackRequestAction::Move {
-                action_type: 1,
-                amount: Some(1),
-                source: slot(29, 9),
-                destination: slot(13, 28),
-            }),
-            A::Move { destination, .. } if destination.container == C::Grid && destination.slot == 28
-        ));
-        // Dynamic slots: Grid passes them through (workbench window id); other containers stay Unsupported.
-        let mut dynamic_grid = slot(13, 28);
-        dynamic_grid.dynamic_slot = Some(1);
-        assert!(matches!(
-            translate_inventory_action(&ItemStackRequestAction::Move {
-                action_type: 0,
-                amount: Some(1),
-                source: slot(29, 9),
-                destination: dynamic_grid,
-            }),
-            A::Move { destination, .. } if destination.container == C::Grid
-                && destination.dynamic == Some(1)
-        ));
-        let mut dynamic = slot(29, 9);
-        dynamic.dynamic_slot = Some(7);
-        assert!(matches!(
-            translate_inventory_action(&ItemStackRequestAction::Move {
-                action_type: 0,
-                amount: Some(1),
-                source: dynamic,
-                destination: slot(59, 0),
-            }),
-            A::Unsupported
-        ));
-    }
-
-    #[test]
-    fn creative_action_translates_to_grant_not_unsupported() {
-        use sc_game::craft_inventory::InventoryAction as A;
-        // The live creative take must survive translation (it used to be
-        // Unknown -> Unsupported, rejecting the whole request server-side).
-        assert!(matches!(
-            translate_inventory_action(&ItemStackRequestAction::CraftCreative { creative_id: 1 }),
-            A::Grant { creative_id: 1 }
-        ));
-    }
-}
-
 // ===================== Event translation =====================
 
 use sc_ecs::app::plugin::Plugin;
@@ -521,5 +356,170 @@ fn translate_inventory_action(
             stack_network_id: *stack_network_id,
         },
         _ => A::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::client::crafting_request::ItemStackRequestEntry;
+
+    #[test]
+    fn stack_request_translates_to_intent() {
+        let packet = ItemStackRequest {
+            requests: vec![ItemStackRequestEntry {
+                request_id: 11,
+                actions: vec![ItemStackRequestAction::CraftRecipe {
+                    recipe_network_id: 9,
+                    times: 2,
+                }],
+            }],
+        };
+        let lookup = |id: u32| {
+            if id == 9 {
+                Some("minecraft:test".to_string())
+            } else {
+                None
+            }
+        };
+        let intents = intents_from_stack_request(
+            &packet,
+            CraftActor {
+                player_id: 1,
+                entity_generation: 0,
+            },
+            CraftContext {
+                world_id: "w".to_string(),
+                dimension: 0,
+                station: StationKind::CraftingTable,
+                station_pos: None,
+                station_revision: 0,
+                client_claims_in_reach: true,
+            },
+            sc_recipe::RecipeRegistryFingerprint([0; 32]),
+            3,
+            4,
+            &lookup,
+        );
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].recipe_id, "minecraft:test");
+        assert_eq!(intents[0].requested_count, 2);
+        assert_eq!(intents[0].operation_id, 11);
+        assert_eq!(intents[0].inventory_revision, 3);
+    }
+
+    #[test]
+    fn unknown_network_id_yields_no_intent() {
+        let packet = ItemStackRequest {
+            requests: vec![ItemStackRequestEntry {
+                request_id: 1,
+                actions: vec![ItemStackRequestAction::CraftRecipe {
+                    recipe_network_id: 999,
+                    times: 1,
+                }],
+            }],
+        };
+        let lookup = |_: u32| None;
+        let intents = intents_from_stack_request(
+            &packet,
+            CraftActor {
+                player_id: 1,
+                entity_generation: 0,
+            },
+            CraftContext {
+                world_id: "w".to_string(),
+                dimension: 0,
+                station: StationKind::CraftingTable,
+                station_pos: None,
+                station_revision: 0,
+                client_claims_in_reach: true,
+            },
+            sc_recipe::RecipeRegistryFingerprint([0; 32]),
+            0,
+            0,
+            &lookup,
+        );
+        assert!(intents.is_empty());
+    }
+
+    #[test]
+    fn transaction_deltas_cover_normal_only() {
+        assert_eq!(station_for_container(0, 0), StationKind::CraftingTable);
+        assert_eq!(station_for_container(29, 1), StationKind::Stonecutter);
+        assert!(auth_input_has_block_actions(2));
+        assert!(!auth_input_has_block_actions(0));
+    }
+
+    #[test]
+    fn take_place_slot_refs_map_to_game_containers() {
+        use crate::protocol::client::crafting_request::RequestSlotRef;
+        use sc_game::craft_inventory::{CraftContainer as C, InventoryAction as A};
+        let slot = |container_enum: u8, slot: u8| RequestSlotRef {
+            container_enum,
+            dynamic_slot: None,
+            slot,
+            net_id: 0,
+        };
+        // Pick up: backpack slot 10 -> cursor (29=INVENTORY, 59=CURSOR).
+        assert!(matches!(
+            translate_inventory_action(&ItemStackRequestAction::Move {
+                action_type: 0,
+                amount: Some(1),
+                source: slot(29, 10),
+                destination: slot(59, 0),
+            }),
+            A::Move {
+                amount: 1,
+                source,
+                destination,
+            } if source.container == C::Inventory
+                && source.slot == 10
+                && destination.container == C::Cursor
+        ));
+        // Grid uses CRAFTING_INPUT_CONTAINER(13); result slots use CREATED_OUTPUT(60)/50.
+        assert!(matches!(
+            translate_inventory_action(&ItemStackRequestAction::Move {
+                action_type: 1,
+                amount: Some(1),
+                source: slot(29, 9),
+                destination: slot(13, 28),
+            }),
+            A::Move { destination, .. } if destination.container == C::Grid && destination.slot == 28
+        ));
+        // Dynamic slots: Grid passes them through (workbench window id); other containers stay Unsupported.
+        let mut dynamic_grid = slot(13, 28);
+        dynamic_grid.dynamic_slot = Some(1);
+        assert!(matches!(
+            translate_inventory_action(&ItemStackRequestAction::Move {
+                action_type: 0,
+                amount: Some(1),
+                source: slot(29, 9),
+                destination: dynamic_grid,
+            }),
+            A::Move { destination, .. } if destination.container == C::Grid
+                && destination.dynamic == Some(1)
+        ));
+        let mut dynamic = slot(29, 9);
+        dynamic.dynamic_slot = Some(7);
+        assert!(matches!(
+            translate_inventory_action(&ItemStackRequestAction::Move {
+                action_type: 0,
+                amount: Some(1),
+                source: dynamic,
+                destination: slot(59, 0),
+            }),
+            A::Unsupported
+        ));
+    }
+
+    #[test]
+    fn creative_action_translates_to_grant_not_unsupported() {
+        use sc_game::craft_inventory::InventoryAction as A;
+        // The live creative take must survive translation (it used to be
+        // Unknown -> Unsupported, rejecting the whole request server-side).
+        assert!(matches!(
+            translate_inventory_action(&ItemStackRequestAction::CraftCreative { creative_id: 1 }),
+            A::Grant { creative_id: 1 }
+        ));
     }
 }

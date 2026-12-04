@@ -720,7 +720,7 @@ impl ObjectGenerator for SavannaTree {
         let i = rand.next_int_max(3) + rand.next_int_max(3) + 5;
         let mut flag = true;
 
-        if y >= 1 && y + i + 1 <= 256 {
+        if y >= 1 && y + i < 256 {
             // Whole-volume grow-through check in three bands.
             for j in y..=y + 1 + i {
                 let k = if j == y {
@@ -739,7 +739,7 @@ impl ObjectGenerator for SavannaTree {
                         if !flag {
                             break;
                         }
-                        if j >= 0 && j < 256 {
+                        if (0..256).contains(&j) {
                             if !self
                                 .table
                                 .can_grow_into(level.get_block_if_cached_or_loaded(l, j, i1))
@@ -1852,7 +1852,7 @@ impl ObjectGenerator for DarkOakTree {
             // Bottom branches (with hanging trunks).
             for k3 in -1..=2 {
                 for j4 in -1..=2 {
-                    if (k3 < 0 || k3 > 1 || j4 < 0 || j4 > 1) && rand.next_int_max(3) <= 0 {
+                    if (!(0..=1).contains(&k3) || !(0..=1).contains(&j4)) && rand.next_int_max(3) <= 0 {
                         let l4 = rand.next_int_max(3) + 2;
 
                         for i5 in 0..l4 {
@@ -2540,7 +2540,7 @@ impl JungleBigTree {
         z: i32,
         height: i32,
     ) -> bool {
-        if !(y >= 1 && y + height + 1 <= 256) {
+        if !(y >= 1 && y + height < 256) {
             return false;
         }
         for i in 0..=1 + height {
@@ -2548,8 +2548,7 @@ impl JungleBigTree {
             for k in -j..=j {
                 for l in -j..=j {
                     let by = y + i;
-                    if by < 0
-                        || by >= 256
+                    if !(0..256).contains(&by)
                         || !self
                             .table
                             .can_grow_into(level.get_block_if_cached_or_loaded(x + k, by, z + l))
@@ -3016,7 +3015,7 @@ impl ObjectGenerator for PaleOakTree {
             // Bottom branches (with hanging trunks).
             for k3 in -1..=2 {
                 for j4 in -1..=2 {
-                    if (k3 < 0 || k3 > 1 || j4 < 0 || j4 > 1) && rand.next_int_max(3) <= 0 {
+                    if (!(0..=1).contains(&k3) || !(0..=1).contains(&j4)) && rand.next_int_max(3) <= 0 {
                         let l4 = rand.next_int_max(3) + 2;
 
                         for i5 in 0..l4 {

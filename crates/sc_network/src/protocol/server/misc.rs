@@ -1871,7 +1871,7 @@ mod tests {
         // exactly what the dimensions promise, never over-reading.
         assert_eq!(consistent_image(64, 64, &[]), (0, 0, [].as_slice()));
         assert_eq!(
-            consistent_image(64, 64, &vec![0u8; 10]),
+            consistent_image(64, 64, &[0u8; 10]),
             (0, 0, [].as_slice())
         );
         assert_eq!(consistent_image(0, 0, &[]), (0, 0, [].as_slice()));
@@ -2162,7 +2162,7 @@ mod tests {
             .enumerate()
             .map(|(i, raw)| {
                 let bytes = serde_json::to_vec(&raw).unwrap();
-                SourceRecipe::new("test", 0, &format!("{i}.json"), "1.12", raw, &bytes)
+                SourceRecipe::new("test", 0, format!("{i}.json"), "1.12", raw, &bytes)
             })
             .collect();
         let (snapshot, _) =

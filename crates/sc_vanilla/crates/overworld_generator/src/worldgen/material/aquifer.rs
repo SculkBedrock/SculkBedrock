@@ -700,11 +700,10 @@ impl Aquifer {
         surface_at_center_is_under_global_fluid_level: bool,
     ) -> i32 {
         let context = self.cached_point_context.set(x, y, z);
-        let partially_floodedness;
-        let fully_floodedness;
-        if is_deep_dark_region(&self.erosion, &self.depth, context) {
-            partially_floodedness = -1.0;
-            fully_floodedness = -1.0;
+        
+        
+        let (partially_floodedness, fully_floodedness) = if is_deep_dark_region(&self.erosion, &self.depth, context) {
+            (-1.0, -1.0)
         } else {
             let distance_below_surface = lowest_preliminary_surface + SURFACE_LEVEL_Y_OFFSET - y;
             let floodedness_factor = if surface_at_center_is_under_global_fluid_level {
@@ -719,9 +718,8 @@ impl Aquifer {
             );
             let fully_flooded_threshold = map(floodedness_factor, 1.0, 0.0, -0.3, 0.8);
             let partially_flooded_threshold = map(floodedness_factor, 1.0, 0.0, -0.8, 0.4);
-            partially_floodedness = floodedness_noise_value - partially_flooded_threshold;
-            fully_floodedness = floodedness_noise_value - fully_flooded_threshold;
-        }
+            (floodedness_noise_value - partially_flooded_threshold, floodedness_noise_value - fully_flooded_threshold)
+        };
 
         if fully_floodedness > 0.0 {
             return global_fluid.fluid_level;

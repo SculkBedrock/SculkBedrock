@@ -1579,7 +1579,7 @@ mod writeback_tests {
         assert!(desc.ensure_matches_stored(Some(&loaded)).is_ok());
 
         // Mismatched descriptor
-        let mut mismatched = desc.clone();
+        let mut mismatched = desc;
         mismatched.seed = 99999;
         assert!(mismatched.ensure_matches_stored(Some(&loaded)).is_err());
 

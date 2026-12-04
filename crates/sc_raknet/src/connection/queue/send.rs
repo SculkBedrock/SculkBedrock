@@ -262,7 +262,7 @@ impl SendQueue {
             // pass the buffer to the fragment queue.
             trace!("Write is now splitting, too large: {:?}", reliability);
 
-            let fragmented = self.fragment_queue.split_insert(&packet, self.mtu_size);
+            let fragmented = self.fragment_queue.split_insert(packet, self.mtu_size);
 
             if let Ok(frag_id) = fragmented {
                 // Take the fragmented frames out of the fragment queue so we actually
@@ -505,7 +505,7 @@ impl SendQueue {
         // send all the ready packets
         // TODO batch these packets together
         // TODO by lengths
-        for frame in self.ready.drain(..).collect::<Vec<Frame>>() {
+        for frame in std::mem::take(&mut self.ready) {
             if let Err(error) = self.send_frame(frame) {
                 trace!("SendQ: failed to send queued frame: {error}");
             }

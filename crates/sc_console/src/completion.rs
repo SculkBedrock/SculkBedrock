@@ -254,9 +254,7 @@ pub fn trigger_at(line: &str, cursor: usize) -> Option<(usize, String)> {
     }
     // Namespace slot takes precedence: after the last ':'.
     if let Some(rel) = token
-        .char_indices()
-        .filter(|(_, c)| *c == ':')
-        .last()
+        .char_indices().rfind(|(_, c)| *c == ':')
         .map(|(byte_idx, _)| token[..byte_idx].chars().count())
     {
         let query: String = token.chars().skip(rel + 1).collect();

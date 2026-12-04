@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sc_packloader::version_control::loader::VersionPackLoader;
-use sc_world::chunk::ChunkPosition;
+use sc_world::chunk::{BlockRuntimeId, Chunk, ChunkPosition, PalettedBiomeStorage, PalettedBlockStorage};
 use sc_world::chunk_executor::{ChunkSubmitError, WorldChunkExecutor};
 use sc_world::chunk_view::ChunkViewData;
 use sc_world::generation::pipeline::RegionGenerationCoordinator;
@@ -25,6 +25,7 @@ use sc_worldgen::{
     BuiltinWorldGenerator, CompiledPackAssets, CompiledWorldgen, WorldgenPackSources,
     WorldgenSources,
 };
+use sha2::{Digest, Sha256};
 
 fn version_packs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../version_packs")
@@ -103,6 +104,87 @@ fn percentile_ms(sorted_ms: &[f64], p: f64) -> f64 {
     sorted_ms[idx.min(sorted_ms.len() - 1)]
 }
 
+/// 把区块内容（子区块调色板 + 位打包字 + 生物群系 + 方块实体）折叠进摘要，
+/// 用于优化前后逐位一致性 A/B：任何方块、调色板顺序或群系写入变化都会改变摘要。
+fn hash_chunk(hasher: &mut Sha256, chunk: &Chunk) {
+    hasher.update(chunk.position.x.to_le_bytes());
+    hasher.update(chunk.position.z.to_le_bytes());
+    hasher.update(chunk.dimension.to_le_bytes());
+    hasher.update(chunk.min_y.to_le_bytes());
+    hasher.update(chunk.max_y.to_le_bytes());
+    hasher.update((chunk.subchunks.len() as u64).to_le_bytes());
+    for sc in &chunk.subchunks {
+        hasher.update([sc.index.y as u8]);
+        hasher.update((sc.layers.len() as u64).to_le_bytes());
+        for layer in &sc.layers {
+            match layer {
+                PalettedBlockStorage::Single(id) => {
+                    hasher.update([0u8]);
+                    hash_runtime_id(hasher, *id);
+                }
+                PalettedBlockStorage::Paletted { palette, words } => {
+                    hasher.update([1u8]);
+                    hasher.update((palette.len() as u64).to_le_bytes());
+                    for id in palette {
+                        hash_runtime_id(hasher, *id);
+                    }
+                    hasher.update((words.len() as u64).to_le_bytes());
+                    for w in words.iter() {
+                        hasher.update(w.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    hasher.update((chunk.biomes.len() as u64).to_le_bytes());
+    for b in &chunk.biomes {
+        match b {
+            PalettedBiomeStorage::Single(v) => {
+                hasher.update([0u8]);
+                hasher.update(v.to_le_bytes());
+            }
+            PalettedBiomeStorage::Paletted { palette, words } => {
+                hasher.update([1u8]);
+                hasher.update((palette.len() as u64).to_le_bytes());
+                for v in palette {
+                    hasher.update(v.to_le_bytes());
+                }
+                hasher.update((words.len() as u64).to_le_bytes());
+                for w in words.iter() {
+                    hasher.update(w.to_le_bytes());
+                }
+            }
+        }
+    }
+    hasher.update((chunk.block_entities.len() as u64).to_le_bytes());
+    for be in &chunk.block_entities {
+        hasher.update(format!("{be:?}").as_bytes());
+    }
+}
+
+fn hash_runtime_id(hasher: &mut Sha256, id: BlockRuntimeId) {
+    hasher.update(id.0.to_le_bytes());
+}
+
+fn print_stage_timings(label: &str, generator: &BuiltinWorldGenerator, chunks: usize) {
+    let snap = generator.stage_timings().snapshot();
+    let mut printed = false;
+    for (name, per_call, calls) in snap.per_call() {
+        if calls == 0 {
+            continue;
+        }
+        printed = true;
+        let per_chunk = per_call * calls as f64 / chunks.max(1) as f64;
+        println!(
+            "[worldgen_cps]   stage {label}/{name} calls={calls} calls/chunk={:.2} ms/call={per_call:.3} ms/chunk={per_chunk:.3}",
+            calls as f64 / chunks.max(1) as f64
+        );
+    }
+    if !printed {
+        println!("[worldgen_cps]   stage {label}/<disabled> (enable via --timings)");
+    }
+}
+
 fn main() {
     // 默认 317 块 = 默认视距 radius=10 的完整圆形登录视野；默认走实服同款 live 流水线。
     let mut chunks = 317usize;
@@ -114,6 +196,8 @@ fn main() {
     };
     let mut stage = "live".to_string();
     let mut seed = 42i64;
+    let mut timings = false;
+    let mut rounds = 1usize;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -121,6 +205,14 @@ fn main() {
             "--chunks" if i + 1 < args.len() => {
                 chunks = args[i + 1].parse().unwrap_or(chunks);
                 i += 2;
+            }
+            "--rounds" if i + 1 < args.len() => {
+                rounds = args[i + 1].parse().unwrap_or(rounds).max(1);
+                i += 2;
+            }
+            "--timings" => {
+                timings = true;
+                i += 1;
             }
             "--threads" if i + 1 < args.len() => {
                 threads_list = args[i + 1]
@@ -145,8 +237,50 @@ fn main() {
     let compiled = load_live_compiled_worldgen();
     let coords = circular_login_coords(chunks);
 
+    // 逐位一致性摘要模式：固定单线程顺序生成，把每个区块内容折叠进 SHA-256。
+    if stage == "digest" || stage == "digest-base" || stage == "digest-region" {
+        let generator = BuiltinWorldGenerator::new(&compiled, seed);
+        let coordinator = if stage == "digest-region" {
+            let driver = generator.three_layer_driver().expect("three layer driver");
+            Some(RegionGenerationCoordinator::new(driver, None))
+        } else {
+            None
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"sc-worldgen-digest-v1");
+        hasher.update(stage.as_bytes());
+        hasher.update(seed.to_le_bytes());
+        for &(cx, cz) in &coords {
+            let chunk = if stage == "digest-base" {
+                generator.generate_base_chunk(cx, cz)
+            } else if let Some(coord) = &coordinator {
+                let key = ChunkKey::new(0, ChunkPosition::new(cx, cz));
+                coord
+                    .generate_column(key, -64, 319)
+                    .expect("region digest generation")
+                    .column
+                    .read()
+                    .clone()
+            } else {
+                generator
+                    .generate_three_layer_chunk(cx, cz)
+                    .expect("digest chunk generation")
+            };
+            hash_chunk(&mut hasher, &chunk);
+        }
+        println!(
+            "[worldgen_cps] stage={stage} threads=1 chunks={} digest={:x}",
+            coords.len(),
+            hasher.finalize()
+        );
+        return;
+    }
+
     for &threads in &threads_list {
         let generator = Arc::new(BuiltinWorldGenerator::new(&compiled, seed));
+        if timings {
+            generator.stage_timings().enable();
+        }
 
         if stage == "live" {
             let descriptor = generator.descriptor().clone();
@@ -158,7 +292,11 @@ fn main() {
                     .with_cache_memory_limit(cap * 512 * 1024);
             }
             let provider = provider
-                .with_generator_and_descriptor(generator.clone(), descriptor, 0)
+                .with_generator_and_descriptor(
+                    generator.clone() as Arc<dyn WorldGenerator>,
+                    descriptor,
+                    0,
+                )
                 .expect("attach three-layer generator");
             let executor = WorldChunkExecutor::with_limits(threads, threads)
                 .expect("create WorldChunkExecutor");
@@ -208,55 +346,78 @@ fn main() {
                 "[worldgen_cps] stage=live threads={threads} chunks={produced} elapsed={elapsed:.3}s cps={:.1} p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms",
                 produced as f64 / elapsed
             );
+            if timings {
+                print_stage_timings(&format!("live/t{threads}"), &generator, produced);
+            }
             continue;
         }
 
-        let coordinator = if stage == "region" {
-            let driver = generator.three_layer_driver().expect("three layer driver");
-            Some(Arc::new(RegionGenerationCoordinator::new(driver, None)))
-        } else {
-            None
-        };
         let coords_arc = Arc::new(coords.clone());
-        let start = Instant::now();
-        let per_thread = (coords.len() + threads - 1) / threads;
-        let mut handles = Vec::with_capacity(threads);
-        for t in 0..threads {
-            let gen_ref = Arc::clone(&generator);
-            let coord_ref = coordinator.clone();
-            let coords_ref = Arc::clone(&coords_arc);
-            let mode = stage.clone();
-            handles.push(thread::spawn(move || {
-                let start_idx = t * per_thread;
-                let end_idx = ((t + 1) * per_thread).min(coords_ref.len());
-                let mut produced = 0usize;
-                for &(cx, cz) in &coords_ref[start_idx..end_idx] {
-                    if mode == "base" {
-                        let _ = gen_ref.generate_base_chunk(cx, cz);
-                    } else if let Some(coord) = &coord_ref {
-                        let _ = coord
-                            .generate_column(ChunkKey::new(0, ChunkPosition::new(cx, cz)), -64, 319)
-                            .expect("region generate");
-                    } else {
-                        let _ = gen_ref.generate_chunk(ChunkGenerationRequest {
-                            key: ChunkKey::new(0, ChunkPosition::new(cx, cz)),
-                            min_y: -64,
-                            max_y: 319,
-                        });
+        let per_thread = coords.len().div_ceil(threads);
+        let mut best_cps = 0.0f64;
+        let mut total_chunks = 0usize;
+        for round in 0..rounds {
+            // 每轮重建生成器与协调器：三层路径的基础快照/起源缓存是跨区块共享的，
+            // 复用会命中上一轮缓存而把后续轮次测成「纯拼装」。
+            let generator = Arc::new(BuiltinWorldGenerator::new(&compiled, seed));
+            if timings {
+                generator.stage_timings().enable();
+            }
+            let coordinator = if stage == "region" {
+                let driver = generator.three_layer_driver().expect("three layer driver");
+                Some(Arc::new(RegionGenerationCoordinator::new(driver, None)))
+            } else {
+                None
+            };
+            let start = Instant::now();
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let gen_ref = Arc::clone(&generator);
+                let coord_ref = coordinator.clone();
+                let coords_ref = Arc::clone(&coords_arc);
+                let mode = stage.clone();
+                handles.push(thread::spawn(move || {
+                    let start_idx = t * per_thread;
+                    let end_idx = ((t + 1) * per_thread).min(coords_ref.len());
+                    let mut produced = 0usize;
+                    for &(cx, cz) in &coords_ref[start_idx..end_idx] {
+                        if mode == "base" {
+                            let _ = gen_ref.generate_base_chunk(cx, cz);
+                        } else if let Some(coord) = &coord_ref {
+                            let _ = coord
+                                .generate_column(ChunkKey::new(0, ChunkPosition::new(cx, cz)), -64, 319)
+                                .expect("region generate");
+                        } else {
+                            let _ = gen_ref.generate_chunk(ChunkGenerationRequest {
+                                key: ChunkKey::new(0, ChunkPosition::new(cx, cz)),
+                                min_y: -64,
+                                max_y: 319,
+                            });
+                        }
+                        produced += 1;
                     }
-                    produced += 1;
-                }
-                produced
-            }));
+                    produced
+                }));
+            }
+            let mut total = 0usize;
+            for h in handles {
+                total += h.join().unwrap_or(0);
+            }
+            let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+            let cps = total as f64 / elapsed;
+            best_cps = best_cps.max(cps);
+            total_chunks = total;
+            println!(
+                "[worldgen_cps] stage={stage} threads={threads} round={round} chunks={total} elapsed={elapsed:.3}s cps={cps:.1}"
+            );
+            if timings {
+                print_stage_timings(&format!("{stage}/t{threads}"), &generator, total);
+            }
         }
-        let mut total = 0usize;
-        for h in handles {
-            total += h.join().unwrap_or(0);
+        if rounds > 1 {
+            println!(
+                "[worldgen_cps] stage={stage} threads={threads} chunks={total_chunks} best_cps={best_cps:.1}"
+            );
         }
-        let elapsed = start.elapsed().as_secs_f64().max(1e-9);
-        println!(
-            "[worldgen_cps] stage={stage} threads={threads} chunks={total} elapsed={elapsed:.3}s cps={:.1}",
-            total as f64 / elapsed
-        );
     }
 }

@@ -35,6 +35,27 @@ pub struct CachedCell {
     pub generation: u64,
 }
 
+impl CachedCell {
+    /// Guard expecting the cell's Layer 0 state to be unchanged when the write lands.
+    #[inline]
+    pub fn expect_layer0(&self) -> BlockExpectation {
+        BlockExpectation {
+            state: self.layer0,
+            incarnation: self.incarnation,
+            generation: self.generation,
+        }
+    }
+
+    /// Guard expecting the cell's Layer 1 state to be unchanged when the write lands.
+    #[inline]
+    pub fn expect_layer1(&self) -> BlockExpectation {
+        BlockExpectation {
+            state: self.layer1,
+            ..self.expect_layer0()
+        }
+    }
+}
+
 /// Abstract read-only view over cached chunks (unloaded cells return `None`).
 pub trait FluidWorldView {
     /// World vertical inclusive `[min_y, max_y]` bounds.
@@ -215,6 +236,9 @@ pub fn can_flow_into_l0(
     }
     if let Some(other_fluid) = snapshot.fluid_of(state_id.0) {
         return same_kind.is_none_or(|kind| other_fluid.kind.as_ref() == kind);
+    }
+    if flags_table.has(state_id, flags::CAN_CONTAIN_LIQUID) {
+        return false;
     }
     flags_table.has(state_id, flags::REPLACEABLE)
 }

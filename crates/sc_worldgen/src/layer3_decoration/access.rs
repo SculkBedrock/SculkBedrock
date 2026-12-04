@@ -248,6 +248,15 @@ impl<'a> FeatureAccess<'a> {
         b == self.air || b == self.cave_air || b == self.void_air
     }
 
+    /// 原版 `Blocks.AIR` / `Blocks.CAVE_AIR` 语义（**不含** `void_air`）。
+    ///
+    /// 与 `is_air_id(b) && name ∈ {air, cave_air}` 逐位等价，但省掉一次线程本地
+    /// 方块名解析（`with_block_name`），用于矿石暴露判定等逐方块热路径。
+    #[inline]
+    pub fn is_plain_air_id(&self, b: BlockRuntimeId) -> bool {
+        b == self.air || b == self.cave_air
+    }
+
     pub fn with_sea_level(mut self, sea_level: i32) -> Self {
         self.sea_level = sea_level;
         self
@@ -588,6 +597,9 @@ impl<'a> FeatureAccess<'a> {
     }
 
     /// 取回 `mark` 之后某特征产生的最终写入（同一坐标以最后一次为准）。
+    ///
+    /// 绝大多数特征只写 1~16 个方块；对这些小集合用线性去重（O(n²) 但 n 很小）即可，
+    /// 避免每个特征都分配一次哈希表——装饰阶段每起源要跑上百个特征。
     pub fn collect_since(&self, mark: usize) -> Vec<(i32, i32, i32, BlockRuntimeId)> {
         let slice = &self.log[mark.min(self.log.len())..];
         if slice.is_empty() {
@@ -596,6 +608,20 @@ impl<'a> FeatureAccess<'a> {
         if slice.len() == 1 {
             let ((x, y, z), b) = slice[0];
             return vec![(x, y, z, b)];
+        }
+        if slice.len() <= 16 {
+            let mut list: Vec<(i32, i32, i32, BlockRuntimeId)> = Vec::with_capacity(slice.len());
+            for &((x, y, z), b) in slice {
+                if let Some(slot) = list.iter_mut().find(|(lx, ly, lz, _)| {
+                    *lx == x && *ly == y && *lz == z
+                }) {
+                    slot.3 = b;
+                } else {
+                    list.push((x, y, z, b));
+                }
+            }
+            list.sort_unstable_by_key(|(x, y, z, _)| (*x, *y, *z));
+            return list;
         }
         let mut latest: AHashMap<(i32, i32, i32), BlockRuntimeId> =
             AHashMap::with_capacity(slice.len());

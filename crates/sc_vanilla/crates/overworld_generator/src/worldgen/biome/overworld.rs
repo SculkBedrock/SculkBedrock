@@ -824,7 +824,7 @@ impl OverworldBiomePicker {
         if self.is_near(continental_level) && (erosion_level == 0 || erosion_level == 1) {
             return if frozen { FROZEN_RIVER } else { RIVER };
         }
-        if self.is_coast_to_far(continental_level) && erosion_level >= 2 && erosion_level <= 5 {
+        if self.is_coast_to_far(continental_level) && (2..=5).contains(&erosion_level) {
             return if frozen { FROZEN_RIVER } else { RIVER };
         }
         if self.is_coast(continental_level) && erosion_level == 6 {
@@ -962,19 +962,19 @@ impl OverworldBiomePicker {
         continental_level == CONTINENT_FAR_INLAND
     }
     fn is_coast_to_near(&self, continental_level: i32) -> bool {
-        continental_level >= CONTINENT_COAST && continental_level <= CONTINENT_NEAR_INLAND
+        (CONTINENT_COAST..=CONTINENT_NEAR_INLAND).contains(&continental_level)
     }
     fn is_coast_to_far(&self, continental_level: i32) -> bool {
-        continental_level >= CONTINENT_COAST && continental_level <= CONTINENT_FAR_INLAND
+        (CONTINENT_COAST..=CONTINENT_FAR_INLAND).contains(&continental_level)
     }
     fn is_near_to_mid(&self, continental_level: i32) -> bool {
-        continental_level >= CONTINENT_NEAR_INLAND && continental_level <= CONTINENT_MID_INLAND
+        (CONTINENT_NEAR_INLAND..=CONTINENT_MID_INLAND).contains(&continental_level)
     }
     fn is_near_to_far(&self, continental_level: i32) -> bool {
-        continental_level >= CONTINENT_NEAR_INLAND && continental_level <= CONTINENT_FAR_INLAND
+        (CONTINENT_NEAR_INLAND..=CONTINENT_FAR_INLAND).contains(&continental_level)
     }
     fn is_mid_to_far(&self, continental_level: i32) -> bool {
-        continental_level >= CONTINENT_MID_INLAND && continental_level <= CONTINENT_FAR_INLAND
+        (CONTINENT_MID_INLAND..=CONTINENT_FAR_INLAND).contains(&continental_level)
     }
 
     // --- Base biome table ---
@@ -983,7 +983,7 @@ impl OverworldBiomePicker {
     fn get_beach_biome(&self, temperature_level: i32) -> i32 {
         match temperature_level {
             0 => COLD_BEACH,
-            1 | 2 | 3 => BEACH,
+            1..=3 => BEACH,
             _ => DESERT,
         }
     }
@@ -1181,7 +1181,7 @@ impl OverworldBiomePicker {
                 _ => EXTREME_HILLS_PLUS_TREES,
             },
             2 => match humidity_level {
-                0 | 1 | 2 => EXTREME_HILLS,
+                0..=2 => EXTREME_HILLS,
                 _ => EXTREME_HILLS_PLUS_TREES,
             },
             3 => match humidity_level {

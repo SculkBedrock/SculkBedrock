@@ -60,8 +60,10 @@ pub struct RespawnRequest {
     pub entity: EntityId,
 }
 
-/// Respawn refill targets: full food and saturation.
-pub const RESPAWN_SATURATION: f32 = 20.0;
+// 重生调参集中在 `crate::config::vitals`；原路径通过 `pub use` 保留。
+// Respawn tuning lives in `crate::config::vitals`; the old path is preserved
+// through `pub use`.
+pub use crate::config::vitals::RESPAWN_SATURATION;
 
 /// Whether this player's world opts into instant respawn
 /// (`doImmediateRespawn`; vanilla default false: missing worlds fail
@@ -208,6 +210,10 @@ pub fn execute_respawn(
             data.last_synced_air = air.max_value as i16;
         }
     }
+    if let Some(cooldown) = world.get_component::<crate::damage::HurtCooldown>(entity) {
+        cooldown.reset();
+    }
+    crate::damage::clear_fire_and_freeze(world, entity, runtime_id, publisher);
     world.remove_component::<Dead>(entity);
 
     let feet = Position::new(x as f32, y as f32, z as f32);
@@ -564,7 +570,7 @@ mod tests {
         let mut publisher = IntentPublisher::new(&mut outbox);
 
         // 1) Death in Nether with NO anchor resolves to sibling Overworld spawn and queues TransferRequest.
-        assert!(execute_respawn(&world, &entity, 9, &mut publisher));
+        assert!(execute_respawn(world, &entity, 9, &mut publisher));
         assert!(world.get_component::<Dead>(&entity).is_none());
         let events = world
             .get_resource::<Events<crate::transfer::TransferRequest>>()
@@ -593,7 +599,7 @@ mod tests {
                 z: -12,
             },
         );
-        let resolved = resolve_respawn_target(&world, &entity, &nether_id).unwrap();
+        let resolved = resolve_respawn_target(world, &entity, &nether_id).unwrap();
         assert_eq!(resolved, (end_id, (120, 66, -12)));
     }
 }

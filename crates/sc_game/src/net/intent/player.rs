@@ -136,6 +136,26 @@ pub struct SyncAirSupply {
     pub is_breathing: bool,
 }
 
+/// 同步实体着火状态（`EntityFlags::ONFIRE`）给玩家本人（若为玩家）及同世界可见者。
+///
+/// Sync entity fire state (`EntityFlags::ONFIRE`) to self (if a player) and visible same-world viewers.
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "fact", entity = "entity_id")]
+pub struct SyncOnFire {
+    pub entity_id: u64,
+    pub on_fire: bool,
+}
+
+/// 同步实体冰冻强度（`EntityKeys::FREEZING_EFFECT_STRENGTH`，`0.0..=1.0`）。
+///
+/// Sync entity freezing strength (`EntityKeys::FREEZING_EFFECT_STRENGTH`, `0.0..=1.0`).
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "state", entity = "entity_id")]
+pub struct SyncFreezing {
+    pub entity_id: u64,
+    pub strength: f32,
+}
+
 /// 通知网络层发起客户端维度切换（发送 `ChangeDimension` 并挂起区块流直到 ACK）。
 ///
 /// Instructs the network domain to issue Bedrock `ChangeDimension` (including

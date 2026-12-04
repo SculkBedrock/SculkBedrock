@@ -170,7 +170,7 @@ fn index_bound_refuses_new_entities_and_keeps_old() {
     assert!(ensure_block_entity(&world, world_id.clone(), (9_999, 64, 0), kind).is_none());
     // Old entities are unaffected (repeat ensure still idempotent).
     assert_eq!(
-        ensure_block_entity(&world, world_id.clone(), (0, 64, 0), kind),
+        ensure_block_entity(&world, world_id, (0, 64, 0), kind),
         Some(live)
     );
 }
@@ -191,7 +191,7 @@ fn destroy_removes_identity_and_rebuild_creates_new_entity() {
     assert!(destroy_block_entity(&world, &world_id, (0, 64, 0)).is_none());
     // Rebuilding mints a fresh entity (ids are never reused).
     let second =
-        ensure_block_entity(&world, world_id.clone(), (0, 64, 0), kind).expect("应重建");
+        ensure_block_entity(&world, world_id, (0, 64, 0), kind).expect("应重建");
     assert_ne!(first, second);
 }
 

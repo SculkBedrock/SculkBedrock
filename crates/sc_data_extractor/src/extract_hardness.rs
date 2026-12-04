@@ -273,7 +273,7 @@ fn class_decl(text: &str) -> Option<(String, Option<String>)> {
         let rest = text[i..].trim_start();
         let superclass = rest.strip_prefix("extends").and_then(|r| {
             // `extends` must be followed by whitespace (excludes extendsFoo-like tokens).
-            if r.starts_with(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if r.starts_with([' ', '\t', '\n', '\r']) {
                 let r = r.trim_start();
                 let mut j = 0usize;
                 while j < r.len() && is_ident_char(r.as_bytes()[j]) {
@@ -322,11 +322,10 @@ pub fn extract_hardness_from_entries(
                     continue;
                 }
                 dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == "java") {
-                if seen_paths.insert(path.clone()) {
+            } else if path.extension().is_some_and(|e| e == "java")
+                && seen_paths.insert(path.clone()) {
                     java_files.push(path);
                 }
-            }
         }
     }
     java_files.sort();

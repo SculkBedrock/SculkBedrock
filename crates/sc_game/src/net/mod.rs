@@ -43,8 +43,9 @@ pub use intent::{
     MovePlayer, NetworkIntent, OpenContainerWindow, OpenCraftingStation, OpenPlayerInventory,
     ParticleCue, PlayBlockAnimation, PlayParticle, PlaySound, PlayerMoveMode, RemoveEntity,
     RespawnPlayer, ResyncInventory, SetEntityMotion, SoundCue, SpawnItemEntity, SpawnLivingEntity,
-    SyncAirSupply, SyncChestWindow, SyncFurnaceProgress, SyncFurnaceWindow, SyncGamemode,
-    SyncHealth, SyncHeldItem, SyncHunger, SyncPlayerSwimming, SyncSpawnAndTime, SyncUsingItem,
+    SyncAirSupply, SyncChestWindow, SyncFreezing, SyncFurnaceProgress, SyncFurnaceWindow,
+    SyncGamemode, SyncHealth, SyncHeldItem, SyncHunger, SyncOnFire, SyncPlayerSwimming,
+    SyncSpawnAndTime, SyncUsingItem,
     TakeItemEntity, UpdateBlock, UpdateInventorySlot, UpdateItemStackSize,
 };
 pub use outbox::{

@@ -208,6 +208,9 @@ fn fnv1a_64_str(s: &str) -> u64 {
     h
 }
 
+/// 直接映射标志缓存槽数（2 的幂）。
+const FLAG_DM_SLOTS: usize = 512;
+
 struct ThreadLocalBlockCache {
     palette_gen: u64,
     tags_id: u64,
@@ -216,6 +219,10 @@ struct ThreadLocalBlockCache {
     with_props: AHashMap<(String, BTreeMap<String, String>), BlockRuntimeId>,
     flags: AHashMap<u32, u16>,
     tag_hits: AHashMap<(u64, u32), bool>,
+    /// 直接映射标志缓存：`flag_keys[i] == rid + 1` 表示槽位有效（0 为空）。
+    /// 高度图扫描/特征谓词对同一批方块反复取标志，哈希查表会成为逐方块热点。
+    flag_keys: Box<[u32; FLAG_DM_SLOTS]>,
+    flag_vals: Box<[u16; FLAG_DM_SLOTS]>,
 }
 
 impl ThreadLocalBlockCache {
@@ -228,7 +235,15 @@ impl ThreadLocalBlockCache {
             with_props: AHashMap::with_capacity(256),
             flags: AHashMap::with_capacity(256),
             tag_hits: AHashMap::with_capacity(512),
+            flag_keys: Box::new([0u32; FLAG_DM_SLOTS]),
+            flag_vals: Box::new([0u16; FLAG_DM_SLOTS]),
         }
+    }
+
+    #[inline(always)]
+    fn flag_slot(rid: u32) -> usize {
+        // 乘法散列高位取槽，避免低地址方块聚簇。
+        (rid.wrapping_mul(2_654_435_761) >> 23) as usize & (FLAG_DM_SLOTS - 1)
     }
 
     #[inline]
@@ -240,6 +255,7 @@ impl ThreadLocalBlockCache {
             self.with_props.clear();
             self.flags.clear();
             self.tag_hits.clear();
+            self.flag_keys.fill(0);
             self.palette_gen = cur;
         }
     }
@@ -250,6 +266,7 @@ impl ThreadLocalBlockCache {
         if self.tags_id != tid {
             self.flags.clear();
             self.tag_hits.clear();
+            self.flag_keys.fill(0);
             self.tags_id = tid;
         }
     }
@@ -271,9 +288,19 @@ impl ThreadLocalBlockCache {
 
     #[inline]
     fn flags_of(&mut self, rid: u32, tags: &BlockTags) -> u16 {
+        let slot = Self::flag_slot(rid);
+        if self.flag_keys[slot] == rid.wrapping_add(1) {
+            return self.flag_vals[slot];
+        }
         self.sync_generation();
         self.sync_tags(tags);
+        let slot = Self::flag_slot(rid);
+        if self.flag_keys[slot] == rid.wrapping_add(1) {
+            return self.flag_vals[slot];
+        }
         if let Some(&f) = self.flags.get(&rid) {
+            self.flag_keys[slot] = rid.wrapping_add(1);
+            self.flag_vals[slot] = f;
             return f;
         }
         let computed = if let Some(entry) = self.get_or_insert_entry(rid) {
@@ -317,6 +344,9 @@ impl ThreadLocalBlockCache {
             self.flags.clear();
         }
         self.flags.insert(rid, computed);
+        let slot = Self::flag_slot(rid);
+        self.flag_keys[slot] = rid.wrapping_add(1);
+        self.flag_vals[slot] = computed;
         computed
     }
 }
@@ -436,6 +466,71 @@ fn nbt_to_string(v: &sc_nbt::NbtValue) -> String {
     }
 }
 
+/// 单属性覆盖变体备忘录条目（键为「基础状态 + 属性名 + 属性值」）。
+struct StateVariantEntry {
+    base: BlockRuntimeId,
+    key: Box<str>,
+    value: Box<str>,
+    /// `None` 表示该方块状态没有这个属性（调用方应原样返回 `base`）。
+    out: Option<BlockRuntimeId>,
+}
+
+const TL_VARIANT_LIMIT: usize = 64;
+
+thread_local! {
+    static TL_STATE_VARIANTS: std::cell::RefCell<Vec<StateVariantEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 在 `base` 状态上覆盖单个属性并解析为运行时 id；命中线程本地备忘录时零分配。
+///
+/// 返回 `None` 表示该方块状态不含 `key` 属性（语义与 `props.contains_key(key)` 失败一致）。
+///
+/// 树干轴向（`axis` / `pillar_axis`）与树叶含水（`waterlogged`）会在同一次特征求解中
+/// 被成千上万次重复请求；直接走 [`state_map`] + [`resolve_state`] 每次都要重建
+/// `BTreeMap`、克隆字符串并用 SipHash 查表，是装饰阶段的主要分配来源。
+///
+/// 备忘录按「最近使用优先」反序扫描并限制在 64 条：实际工作集是「方块种类 × 属性值」的
+/// 小集合，反序命中通常只需 1~4 次 `u32` 比较。
+pub fn state_with_property(
+    base: BlockRuntimeId,
+    key: &str,
+    value: &str,
+) -> Option<BlockRuntimeId> {
+    TL_STATE_VARIANTS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(hit) = cache
+            .iter()
+            .rev()
+            .find(|e| e.base == base && &*e.key == key && &*e.value == value)
+        {
+            return hit.out;
+        }
+        let out = {
+            let Some(entry) = block_name(base) else {
+                return None;
+            };
+            let mut props = state_map(&entry);
+            if !props.contains_key(key) {
+                None
+            } else {
+                props.insert(key.to_string(), value.to_string());
+                Some(resolve_state(&entry.name, &props))
+            }
+        };
+        if cache.len() >= TL_VARIANT_LIMIT {
+            cache.clear();
+        }
+        cache.push(StateVariantEntry {
+            base,
+            key: key.into(),
+            value: value.into(),
+            out,
+        });
+        out
+    })
+}
+
 /// 解析方块状态 provider 为运行时 id（带线程本地有界缓存，消除全局 `RwLock` 争用与调色板线性扫描）。
 pub fn resolve_state(id: &str, properties: &BTreeMap<String, String>) -> BlockRuntimeId {
     if properties.is_empty() {
@@ -479,11 +574,53 @@ pub fn resolve_state(id: &str, properties: &BTreeMap<String, String>) -> BlockRu
 // 方块状态 provider
 // ---------------------------------------------------------------------------
 
+/// 惰性解析并缓存的方块状态运行时 id。
+///
+/// `StateProvider::Simple` / `Named` 会被特征在每个写入方块上重复求值，
+/// 每次都走「线程本地缓存 + 字符串哈希」是装饰阶段的主要固定开销。
+/// 这里把结果直接挂在 provider 上：命中只需一次原子读，并与方块字典
+/// 调色板代际绑定，字典重建后自动失效。
+#[derive(Debug, Default)]
+pub struct CachedStateId {
+    generation: std::sync::atomic::AtomicU64,
+    rid: std::sync::atomic::AtomicU32,
+}
+
+impl Clone for CachedStateId {
+    fn clone(&self) -> Self {
+        use std::sync::atomic::Ordering;
+        Self {
+            generation: std::sync::atomic::AtomicU64::new(self.generation.load(Ordering::Relaxed)),
+            rid: std::sync::atomic::AtomicU32::new(self.rid.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl CachedStateId {
+    #[inline]
+    pub fn get_or_resolve(
+        &self,
+        id: &str,
+        properties: &BTreeMap<String, String>,
+    ) -> BlockRuntimeId {
+        use std::sync::atomic::Ordering;
+        let cur = sc_world::block_dictionary::BlockStateDictionary::global().palette_generation();
+        if self.generation.load(Ordering::Relaxed) == cur {
+            return BlockRuntimeId(self.rid.load(Ordering::Relaxed));
+        }
+        let rid = resolve_state(id, properties);
+        self.rid.store(rid.0, Ordering::Relaxed);
+        self.generation.store(cur, Ordering::Relaxed);
+        rid
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum StateProvider {
     Simple {
         id: String,
         properties: BTreeMap<String, String>,
+        resolved: CachedStateId,
     },
     Weighted(Vec<(u32, StateProvider)>),
     Rule {
@@ -613,13 +750,18 @@ impl StateProvider {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        Self::Simple { id, properties }
+                        Self::Simple {
+                            id,
+                            properties,
+                            resolved: CachedStateId::default(),
+                        }
                     }
                 }
             }
             _ => Self::Simple {
                 id: "minecraft:air".to_string(),
                 properties: BTreeMap::new(),
+                resolved: CachedStateId::default(),
             },
         }
     }
@@ -666,7 +808,7 @@ impl StateProvider {
         tags: &BlockTags,
     ) -> BlockRuntimeId {
         match self {
-            Self::Simple { id, properties } => resolve_state(id, properties),
+            Self::Simple { id, properties, resolved } => resolved.get_or_resolve(id, properties),
             Self::Weighted(entries) => {
                 let total: u32 = entries.iter().map(|(w, _)| *w).sum();
                 if total == 0 {
@@ -807,7 +949,13 @@ pub fn install_named_providers(sources: &BTreeMap<String, Vec<u8>>) {
 
 /// 按名查找已安装的 provider。
 pub fn named_provider(name: &str) -> Option<&'static StateProvider> {
-    NAMED_PROVIDERS.get()?.get(&canonical(name))
+    let map = NAMED_PROVIDERS.get()?;
+    // 带命名空间的名字占绝对多数：直接以 `&str` 借用查表，避免每次 `canonical()` 分配。
+    if name.contains(':') {
+        map.get(name)
+    } else {
+        map.get(&canonical(name))
+    }
 }
 
 // ---------------------------------------------------------------------------

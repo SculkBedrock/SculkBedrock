@@ -610,7 +610,7 @@ where
         }
         let now = current_epoch();
         let mut to_resend = Vec::with_capacity(limit.min(self.queue.len()));
-        for (_, (time, item)) in self.queue.iter_mut() {
+        for (time, item) in self.queue.values_mut() {
             if to_resend.len() >= limit {
                 break;
             }
@@ -968,7 +968,7 @@ where
         let mut i = self.window.0;
 
         while self.queue.contains_key(&i) {
-            trace!("[!>] Removing: {}", &i);
+            trace!("[!>] Removing: {}", i);
             if let Some(item) = self.queue.remove(&i) {
                 self.queued_bytes = self.queued_bytes.saturating_sub(item.queued_bytes());
                 items.push((self.window.0, item));
@@ -980,7 +980,7 @@ where
 
         self.window.0 = i;
 
-        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.sort_by_key(|a| a.0);
         items
             .iter()
             .map(|(_, item)| item.clone())

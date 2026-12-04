@@ -250,3 +250,9 @@ impl MinecraftVersions {
         self.vec.last().cloned()
     }
 }
+
+impl Default for MinecraftVersions {
+    fn default() -> Self {
+        Self::new()
+    }
+}

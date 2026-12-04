@@ -156,7 +156,7 @@ impl TargetChunkTracker {
         ticket: SubmissionTicket,
         memory_counter: Option<Arc<AtomicUsize>>,
     ) -> Result<(FinalCandidatePayload, ReadyCertificate), GenerationContractError> {
-        let base = self.base.as_ref().ok_or_else(|| {
+        let base = self.base.as_ref().ok_or({
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x: self.target_x,

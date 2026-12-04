@@ -37,35 +37,19 @@ use parking_lot::RwLock;
 use crate::damage::apply::Dead;
 use crate::net::{HurtEntity, IntentPublisher, NetworkOutbox, SyncHealth, SyncHunger};
 
-/// Hunger cap (also the respawn refill target).
-pub const HUNGER_MAX: f32 = 20.0;
-/// Saturation cap.
-pub const SATURATION_MAX: f32 = 20.0;
-/// Exhaustion safety ceiling (Bedrock single-moment cap is 20; the
-/// cascade below normally keeps the remainder under 4).
-pub const EXHAUSTION_MAX: f32 = 20.0;
-/// Exhaustion threshold: crossing it drains 1 saturation (else 1 hunger).
-pub const EXHAUSTION_THRESHOLD: f32 = 4.0;
-/// Minimum per-tick displacement that counts (micro-jitter ignored).
-pub const MOVE_THRESHOLD: f32 = 0.05;
-/// Exhaustion per block moved while sprinting (walking itself is free).
-pub const SPRINT_EXHAUSTION_PER_BLOCK: f32 = 0.1;
-/// Takeoff cost on the 3rd consecutive airborne tick (0.2 while sprinting).
-pub const JUMP_EXHAUSTION: f32 = 0.05;
-pub const SPRINT_JUMP_EXHAUSTION: f32 = 0.2;
-/// Mining cost per landed break (survival only).
-pub const MINE_EXHAUSTION_PER_BLOCK: f32 = 0.005;
-/// Starvation/regen cadence, in ticks (Bedrock / PowerNukkitX: 80 ticks = 4s).
-pub const HUNGER_PHASE_INTERVAL: u8 = 80;
-/// Peaceful mend cadence, in ticks.
-pub const PEACEFUL_MEND_INTERVAL: u8 = 20;
-/// Food level that enables regeneration.
-pub const REGEN_FOOD_MIN: f32 = 18.0;
-/// Exhaustion cost of one regeneration tick (cascades naturally).
-pub const REGEN_EXHAUSTION_COST: f32 = 6.0;
-/// Starvation HP floors by difficulty (Hard has none: floor 0 kills).
-pub const STARVE_FLOOR_EASY: f32 = 10.0;
-pub const STARVE_FLOOR_NORMAL: f32 = 1.0;
+// 饥饿调参集中在 `crate::config::vitals`；原路径通过 `pub use` 保留。
+// Hunger tuning lives in `crate::config::vitals`; the old paths are preserved
+// through `pub use`.
+pub use crate::config::vitals::{
+    EXHAUSTION_MAX, EXHAUSTION_THRESHOLD, HUNGER_MAX, HUNGER_PHASE_INTERVAL, JUMP_EXHAUSTION,
+    MINE_EXHAUSTION_PER_BLOCK, MOVE_THRESHOLD, PEACEFUL_MEND_INTERVAL, REGEN_EXHAUSTION_COST,
+    REGEN_FOOD_MIN, SATURATION_MAX, SPRINT_EXHAUSTION_PER_BLOCK, SPRINT_JUMP_EXHAUSTION,
+    STARVE_FLOOR_EASY, STARVE_FLOOR_NORMAL,
+};
+use crate::config::vitals::{
+    HUNGER_POINT_STEP, JUMP_TAKEOFF_AIR_TICKS, PEACEFUL_REFILL_INTERVAL, SATURATION_PER_NUTRITION,
+    SPRINT_FOOD_MIN, SWIM_EXHAUSTION_PER_BLOCK,
+};
 
 /// 仅服务端使用的饥饿阶段与里程状态，不参与同步。
 ///
@@ -180,7 +164,7 @@ pub fn feed_player(world: &World, entity: &EntityId, nutrition: i32, saturation_
     hunger.current_value = (hunger.current_value + food).min(hunger.max_value);
     let cap = hunger.current_value.min(saturation.max_value);
     saturation.current_value =
-        (saturation.current_value + food * saturation_ratio * 2.0).min(cap);
+        (saturation.current_value + food * saturation_ratio * SATURATION_PER_NUTRITION).min(cap);
     (hunger.current_value, saturation.current_value) != before
 }
 
@@ -265,9 +249,9 @@ fn cascade_exhaustion(
     while *exhaustion >= EXHAUSTION_THRESHOLD {
         *exhaustion -= EXHAUSTION_THRESHOLD;
         if *saturation > 0.0 {
-            *saturation = (*saturation - 1.0).max(0.0);
+            *saturation = (*saturation - HUNGER_POINT_STEP).max(0.0);
         } else if *hunger > 0.0 {
-            *hunger = (*hunger - 1.0).max(0.0);
+            *hunger = (*hunger - HUNGER_POINT_STEP).max(0.0);
         }
     }
 }
@@ -345,10 +329,10 @@ fn action_drain(
         let dz = position.2 - odometry.last_z;
         let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         if distance >= MOVE_THRESHOLD {
-            let sprinting = flags.sprinting && hunger > 6.0;
+            let sprinting = flags.sprinting && hunger > SPRINT_FOOD_MIN;
             let swimming = flags.swimming;
             let mut jump = 0.0;
-            if odometry.air_ticks == 3 {
+            if odometry.air_ticks == JUMP_TAKEOFF_AIR_TICKS {
                 jump = if sprinting {
                     SPRINT_JUMP_EXHAUSTION
                 } else {
@@ -356,7 +340,7 @@ fn action_drain(
                 };
             }
             drain += if swimming {
-                0.01 * distance
+                SWIM_EXHAUSTION_PER_BLOCK * distance
             } else if sprinting {
                 SPRINT_EXHAUSTION_PER_BLOCK * distance + jump
             } else {
@@ -432,7 +416,7 @@ pub fn tick_hunger(
     if matches!(difficulty, Difficulty::Peaceful) {
         let mut hunger_changed = false;
         let mut health_changed = false;
-        if hunger.current_value < hunger.max_value && tick % 10 == 0 {
+        if hunger.current_value < hunger.max_value && tick % PEACEFUL_REFILL_INTERVAL as u16 == 0 {
             hunger.current_value = (hunger.current_value + 1.0).min(hunger.max_value);
             hunger_changed = true;
         }
@@ -520,8 +504,7 @@ pub fn tick_hunger(
         exhaustion.current_value = exhaustion.current_value.clamp(0.0, exhaustion_max);
     }
     if fatal {
-        world.remove_component::<Dead>(entity);
-        world.add_component(entity, Dead(true));
+        crate::ecs_ext::replace_component(world, entity, Dead(true));
     }
     let health_changed = health.current_value != before.0 || fatal;
     let hunger_changed = (
@@ -555,7 +538,16 @@ pub fn tick_hunger(
 /// Bounded by player count; skips cheaply on missing components/worlds.
 pub fn hunger_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
     let mut publisher = IntentPublisher::new(&mut outbox);
-    for entity in world.entities_with_component::<sc_entity::MinecraftEntityId>() {
+    hunger_tick_in_region(&world, None, &mut publisher);
+}
+
+/// 供 `BoundedRegionScheduler` 与兼容模式复用的区域过滤版饥饿 tick。
+pub fn hunger_tick_in_region(
+    world: &World,
+    region: Option<crate::region::RegionId>,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    for entity in crate::region::entities_in_region::<sc_entity::MinecraftEntityId>(world, region) {
         let Some(actor) = world.get_component::<sc_entity::MinecraftEntityId>(&entity) else {
             continue;
         };
@@ -567,7 +559,7 @@ pub fn hunger_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
         {
             continue;
         }
-        tick_hunger(&world, &entity, actor.0, &mut publisher);
+        tick_hunger(world, &entity, actor.0, publisher);
     }
 }
 

@@ -516,7 +516,7 @@ mod tests {
             .expect("version pack");
         let mut manager = MinecraftRuntimeManager::new(selected.take_runtime_id());
         let mut packs = selected.take_behavior_packs();
-        packs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        packs.sort_by_key(|(left, _)| *left);
         for (_, pack) in packs {
             manager.push_item_map(pack.items);
         }

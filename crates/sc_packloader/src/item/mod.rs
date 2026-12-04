@@ -203,7 +203,7 @@ impl ItemComponents {
         match self {
             ItemComponents::Map(map) => {
                 let ticks = component_use_duration_ticks(map);
-                (ticks > 0).then(|| ticks as u32)
+                (ticks > 0).then_some(ticks as u32)
             }
         }
     }
@@ -407,6 +407,26 @@ impl ItemComponentTable {
     /// Whether the table has no slots at all.
     pub fn is_empty(&self) -> bool {
         self.entries.read().is_empty()
+    }
+
+    /// 检查物品是否声明了 `minecraft:fire_resistant`（布尔 `true` 或 `{ "value": true }`），
+    /// 用于掉落物在岩浆/火焰中的防火免疫判定。
+    pub fn is_fire_resistant(&self, runtime_id: u16) -> bool {
+        let entries = self.entries.read();
+        let Some(Some(ItemComponents::Map(map))) = entries.get(runtime_id as usize) else {
+            return false;
+        };
+        let Some(val) = map.get("minecraft:fire_resistant") else {
+            return false;
+        };
+        match val {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Object(obj) => obj
+                .get("value")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// 定义了组件的物品数量（跳过空洞下标）。
@@ -1521,7 +1541,7 @@ mod tests {
             .expect("version pack");
         let mut manager = MinecraftRuntimeManager::new(selected.take_runtime_id());
         let mut packs = selected.take_behavior_packs();
-        packs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        packs.sort_by_key(|(left, _)| *left);
         for (_, pack) in packs {
             manager.push_item_map(pack.items);
         }

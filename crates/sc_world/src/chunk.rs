@@ -196,7 +196,7 @@ pub fn values_per_word(bits: u8) -> usize {
 #[inline]
 pub fn packed_word_count(bits: u8) -> usize {
     let vpw = values_per_word(bits);
-    (SUBCHUNK_VOLUME + vpw - 1) / vpw
+    SUBCHUNK_VOLUME.div_ceil(vpw)
 }
 
 /// 读取一个位打包条目（LSB 优先，与磁盘/网络字布局一致）。
@@ -237,7 +237,7 @@ fn pack_indices_to_words(bits: u8, indices: &[u16]) -> Box<[u32]> {
     let vpw = values_per_word(bits);
     let mask = (1u32 << bits) - 1;
     let slice = &indices[..indices.len().min(SUBCHUNK_VOLUME)];
-    let mut words = Vec::with_capacity((slice.len() + vpw - 1) / vpw);
+    let mut words = Vec::with_capacity(slice.len().div_ceil(vpw));
     for chunk in slice.chunks(vpw) {
         let mut word = 0u32;
         let mut shift = 0u32;
@@ -404,9 +404,9 @@ impl PalettedBlockStorage {
             }
             Self::Paletted { palette, words } => {
                 let old_bits = palette_bits(palette.len());
-                let previous = match read_packed_word(words, old_bits, index) {
-                    Some(palette_index) => palette.get(palette_index as usize).copied()?,
-                    None => return None,
+                let previous = {
+                    let palette_index = read_packed_word(words, old_bits, index)?;
+                    palette.get(palette_index as usize).copied()?
                 };
                 // A subchunk holds at most 4096 distinct states; linear lookup over real-world palette
                 // sizes (ones to dozens) beats hashing.
@@ -613,9 +613,9 @@ impl PalettedBiomeStorage {
             }
             Self::Paletted { palette, words } => {
                 let old_bits = palette_bits(palette.len());
-                let previous = match read_packed_word(words, old_bits, index) {
-                    Some(palette_index) => palette.get(palette_index as usize).copied()?,
-                    None => return None,
+                let previous = {
+                    let palette_index = read_packed_word(words, old_bits, index)?;
+                    palette.get(palette_index as usize).copied()?
                 };
                 let palette_index = match palette.iter().position(|entry| *entry == value) {
                     Some(position) => position,

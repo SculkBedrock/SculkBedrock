@@ -109,7 +109,7 @@ pub(super) fn break_block(
         }
         if let Some(position) = state.and_then(|state| state.position) {
             emit_break_progress(
-                &world,
+                world,
                 outbox,
                 &request.entity,
                 crate::net::BlockBreakProgressCue::Stop,
@@ -122,7 +122,7 @@ pub(super) fn break_block(
     }
 
     // Distance check.
-    if !in_reach(&world, &request.entity, &request.position) {
+    if !in_reach(world, &request.entity, &request.position) {
         warn!(
             "[interaction] BreakBlockRequest 超出交互距离，单块回滚: pos={}",
             request.position
@@ -246,5 +246,31 @@ pub(super) fn break_block(
     if admitted.is_none() {
         // Queue full: the break never landed but the client may show air; single-block rollback.
         revert_single_block(world, outbox, &request.entity, request.position);
+        return;
+    }
+
+    // 破坏带 `sc:plant.column_state` 的柱状植物后，按组件配置恢复锚点同类方块状态（如海带新顶随机年龄、大垂滴叶恢复叶头）。
+    if let (Some(manager), Some(reg), Some(jreg)) = (
+        world.get_resource::<MinecraftWorldManager>(),
+        world.get_resource::<BlockStateRegistry>(),
+        world.get_resource::<BlockJsonRegistry>(),
+    ) {
+        if let Some(snap) = jreg.get() {
+            let tick = world
+                .get_resource::<sc_block::update::BlockTickClock>()
+                .map(|c| c.tick)
+                .unwrap_or(0);
+            if let Some(anchor_write) = crate::block::update::plant::plan_plant_anchor_on_break(
+                &world_id,
+                &reg,
+                &snap,
+                request.position,
+                target.state,
+                |apos| block_snapshot(&manager, &world_id, &apos).map(|exp| (exp.state, exp)),
+                tick,
+            ) {
+                let _ = queue.try_push_with_expectation(anchor_write.change, anchor_write.expectation);
+            }
+        }
     }
 }

@@ -15,7 +15,7 @@
 /// Returns true if the value is a power of two.
 #[inline]
 pub fn is_power_of_2(value: i64) -> bool {
-    (value & value.wrapping_neg()) == value
+    value.isolate_lowest_one() == value
 }
 
 /// Returns 2^`bits`.
@@ -311,7 +311,7 @@ impl Lcg {
     /// Shared constructor logic; power-of-two detection and trailing-zero
     /// counting are hand-written for `const fn`.
     const fn with_modulus_raw(multiplier: i64, addend: i64, modulus: i64) -> Self {
-        let is_power_of_2 = (modulus & modulus.wrapping_neg()) == modulus;
+        let is_power_of_2 = modulus.isolate_lowest_one() == modulus;
         let trailing_zeros = if is_power_of_2 {
             // Trailing-zero count: modulus 0 means 64; otherwise count the
             // low zero bits
@@ -626,7 +626,7 @@ mod tests {
         // Non-power-of-two modulus takes the unsigned-remainder path
         // (n <= 2^32 branch)
         let rtl = Lcg::RTL_UNIFORM; // modulus = 2^31 - 1
-        assert_eq!(rtl.mod_(100), 100 % 2147483647);
+        assert_eq!(rtl.mod_(100), 100);
         assert_eq!(rtl.mod_(-1), ((-1i64) as u64 % 2147483647u64) as i64);
     }
 

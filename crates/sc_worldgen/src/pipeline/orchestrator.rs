@@ -21,6 +21,7 @@ use crate::config::DimensionKind;
 use crate::layer1_base::BaseLayerGenerator;
 use crate::layer2_structure::{ChunkBeardifier, StructureLayerSolver, StructureOccupancyMask};
 use crate::layer3_decoration::{DecorationLayerSolver, DecorationOriginResult, DecorationScope};
+use crate::pipeline::timing::{StageScope, StageTimings};
 
 const CACHE_SHARDS: usize = 16;
 const MAX_CACHED_BASE_PER_SHARD: usize = 64;
@@ -199,6 +200,7 @@ pub struct ThreeLayerLocalOrchestrator {
     decoration_scope: DecorationScope,
     base_cache: [Mutex<BoundedShardCache<Arc<BaseSnapshot>>>; CACHE_SHARDS],
     origin_cache: [Mutex<BoundedShardCache<Arc<DecorationOriginResult>>>; CACHE_SHARDS],
+    timings: Arc<StageTimings>,
 }
 
 impl ThreeLayerLocalOrchestrator {
@@ -230,7 +232,19 @@ impl ThreeLayerLocalOrchestrator {
             origin_cache: std::array::from_fn(|_| {
                 Mutex::new(BoundedShardCache::new(MAX_CACHED_ORIGIN_PER_SHARD))
             }),
+            timings: Arc::new(StageTimings::new()),
         }
+    }
+
+    /// 共享的阶段计时探针（默认关闭；基准/诊断显式 `enable()`）。
+    pub fn stage_timings(&self) -> &Arc<StageTimings> {
+        &self.timings
+    }
+
+    /// 注入外部共享的阶段计时探针（供 `BuiltinWorldGenerator` 统一暴露）。
+    pub fn with_stage_timings(mut self, timings: Arc<StageTimings>) -> Self {
+        self.timings = timings;
+        self
     }
 
     /// 指定装饰聚合范围（生产默认邻域聚合；单区块对拍用 `CenterOnly`）。
@@ -262,8 +276,9 @@ impl ThreeLayerLocalOrchestrator {
             let beard =
                 ChunkBeardifier::for_chunk_filtered(&self.layer2.planner, cx, cz, |kind, ax, gy, az| {
                     self.layer1
-                        .biome_name_at(ax, gy, az)
-                        .map_or(true, |name| self.layer2.is_biome_name_eligible(kind, name))
+                        .biome_dense_at(ax, gy, az)
+                        .and_then(|dense| self.layer1.biome_name_of(dense))
+                        .is_none_or(|name| self.layer2.is_biome_name_eligible(kind, name))
                 });
             let (chunk, height_map) = self.layer1.generate_base_chunk_with_beardifier(cx, cz, &beard);
             Ok(Arc::new(BaseSnapshot::new(
@@ -300,6 +315,7 @@ impl ThreeLayerLocalOrchestrator {
     pub fn generate_target_bundle(&self, cx: i32, cz: i32) -> Result<ThreeLayerTargetBundle, WorldStorageError> {
         let mut needed_snapshots: BTreeMap<(i32, i32), Arc<BaseSnapshot>> = BTreeMap::new();
         // 1. 基础 5x5 Halo 供 Layer 3 3x3 origin cell 的各 3x3 读取视图复用
+        let base_scope = StageScope::new(&self.timings, |t| &t.orch_base);
         for dx in -2..=2 {
             for dz in -2..=2 {
                 let x = cx + dx;
@@ -341,6 +357,7 @@ impl ThreeLayerLocalOrchestrator {
             .get(&(cx, cz))
             .cloned()
             .unwrap_or_else(|| self.get_or_build_base(cx, cz));
+        drop(base_scope);
 
         let view = GenerationView::with_snapshots(
             self.dim_id,
@@ -358,6 +375,7 @@ impl ThreeLayerLocalOrchestrator {
         let mut occupancy_by_chunk: BTreeMap<(i32, i32), StructureOccupancyMask> = BTreeMap::new();
 
         // 3. Layer 2: 执行相关 Structure Origin，收集目标碎片及建筑保护掩码
+        let layer2_scope = StageScope::new(&self.timings, |t| &t.orch_layer2);
         for (ox, oz) in structure_origins {
             let res = self
                 .layer2
@@ -377,8 +395,10 @@ impl ThreeLayerLocalOrchestrator {
                 }
             }
         }
+        drop(layer2_scope);
 
         // 4. Layer 3: 按确定性 Origin 顺序在 `±1` 范围求解装饰（尊重 StructureOccupancyMask；无掩码 Origin 或原版数据驱动路径复用分片缓存）
+        let layer3_scope = StageScope::new(&self.timings, |t| &t.orch_layer3);
         let mut local_masks: Vec<&StructureOccupancyMask> = Vec::new();
         let has_occupancy = self.layer3.catalog.vanilla.is_none() && !occupancy_by_chunk.is_empty();
         // 装饰聚合范围：邻域聚合保证「乱序幂等 + 跨块完整」，单区块对拍时只解中心起源。
@@ -420,8 +440,10 @@ impl ThreeLayerLocalOrchestrator {
                 }
             }
         }
+        drop(layer3_scope);
 
         // 5. TargetChunkTracker 确定性汇合拼装（与碎片顺序无关）
+        let assemble_scope = StageScope::new(&self.timings, |t| &t.orch_assemble);
         let mut tracker = TargetChunkTracker::new(
             self.dim_id,
             cx,
@@ -443,6 +465,7 @@ impl ThreeLayerLocalOrchestrator {
 
         let chunk = payload.column.read().clone();
         let target_occupancy = occupancy_by_chunk.remove(&(cx, cz)).unwrap_or_default();
+        drop(assemble_scope);
 
         Ok(ThreeLayerTargetBundle {
             chunk,

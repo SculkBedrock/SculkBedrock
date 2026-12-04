@@ -2,6 +2,10 @@
 //!
 //! Per-property facing handler modules.
 
+mod rule;
+
+pub(crate) use rule::facing_rule;
+
 pub mod banner;
 pub mod cardinal;
 pub mod directional;

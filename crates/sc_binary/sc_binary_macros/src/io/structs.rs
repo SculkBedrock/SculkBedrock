@@ -67,7 +67,7 @@ pub(crate) fn derive_struct(
                     .attrs
                     .iter()
                     .filter_map(|att| {
-                        match super::util::attrs::parse_attribute(&att, error_stream) {
+                        match super::util::attrs::parse_attribute(att, error_stream) {
                             Ok(attr) => match attr {
                                 IoAttr::Unknown => None,
                                 IoAttr::Doc(_) => None,
@@ -155,7 +155,7 @@ pub(crate) fn derive_struct(
                     .attrs
                     .iter()
                     .filter_map(|att| {
-                        match super::util::attrs::parse_attribute(&att, error_stream) {
+                        match super::util::attrs::parse_attribute(att, error_stream) {
                             Ok(attr) => match attr {
                                 IoAttr::Unknown => None,
                                 _ => Some(attr),

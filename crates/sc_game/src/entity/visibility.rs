@@ -41,20 +41,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::net::{IntentPublisher, IntentReliability, NetworkOutbox};
 
-/// 每 tick 最多重算多少个“跨区块”的实体。
-///
-/// Upper bound on chunk-crossing entities recomputed per tick.
-const MAX_RESYNCED_ENTITIES_PER_TICK: usize = 256;
-
-/// 每 tick 最多处理多少个视野变化的玩家。
-///
-/// Upper bound on players with a changed delivered view, processed per tick.
-const MAX_RESYNCED_PLAYERS_PER_TICK: usize = 64;
-
-/// 索引里每个世界最多跟踪多少个实体（规则 11）。
-///
-/// Upper bound on entities the spatial index tracks per world (rule 11).
-const MAX_INDEXED_ENTITIES_PER_WORLD: usize = 2048;
+// 可见性预算集中在 `crate::config::entity`。
+// Visibility budgets live in `crate::config::entity`.
+use crate::config::entity::{
+    MAX_INDEXED_ENTITIES_PER_WORLD, MAX_RESYNCED_ENTITIES_PER_TICK, MAX_RESYNCED_PLAYERS_PER_TICK,
+};
 
 /// 实体所在区块键：可见集索引的游标组件。
 ///

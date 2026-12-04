@@ -72,7 +72,7 @@ pub fn build_app() -> App {
     .add_plugins(SCWorldPlugin)
     .add_plugins(crate::console_bridge::ConsoleBridgePlugin)
     .add_plugins(SCGamePlugin);
-    app.clone()
+    app
 }
 
 /// 独立运行：组装完整服务端 app 并进入主循环（阻塞当前线程）。

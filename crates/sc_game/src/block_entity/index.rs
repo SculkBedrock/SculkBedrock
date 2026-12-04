@@ -22,10 +22,11 @@ pub struct BlockEntityIndex {
 }
 
 impl BlockEntityIndex {
-    /// 每个世界允许跟踪的最大方块实体数。
+    /// 每个世界允许跟踪的最大方块实体数（集中在 `config::entity`）。
     ///
-    /// Maximum tracked block entities allowed per world.
-    pub const MAX_PER_WORLD: usize = 1024;
+    /// Maximum tracked block entities allowed per world (centralized in
+    /// `config::entity`).
+    pub const MAX_PER_WORLD: usize = crate::config::entity::MAX_BLOCK_ENTITIES_PER_WORLD;
 
     /// 查找 `(world, pos)` 处的实体。
     ///

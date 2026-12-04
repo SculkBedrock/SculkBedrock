@@ -48,14 +48,12 @@ use crate::net::{
 use crate::profile::{PlayerProfileSnapshot, PlayerProfileStore, ProfileStoreError};
 use crate::world::{EntityLocation, GameWorldId, GameWorldMap, PlayerGameWorld};
 
-/// 全局同时允许的最大在途跨维度传输数（硬上限，防资源耗尽）。
-pub const MAX_CONCURRENT_TRANSFERS: usize = 256;
-/// Stage 1 异步目标预加载超时（tick；默认 20s）。
-pub const MAX_PREPARE_TICKS: u32 = 400;
-/// Stage 3 等待客户端 `DIMENSION_CHANGE_ACK` 超时（tick；默认 10s）。
-pub const MAX_ACK_WAIT_TICKS: u32 = 200;
-/// Stage 4 等待目标中心区块入已送达集的上限（tick；默认 2s）。
-pub const MAX_STREAM_BARRIER_TICKS: u32 = 40;
+// 传输事务调参集中在 `crate::config::transfer`；原路径通过 `pub use` 保留。
+// Transfer tuning lives in `crate::config::transfer`; the old paths are
+// preserved through `pub use`.
+pub use crate::config::transfer::{
+    MAX_ACK_WAIT_TICKS, MAX_CONCURRENT_TRANSFERS, MAX_PREPARE_TICKS, MAX_STREAM_BARRIER_TICKS,
+};
 
 /// 网络层解码客户端 `PlayerAction(DIMENSION_CHANGE_ACK)` 并结束同维跳板后发出。
 #[derive(Event, Clone, Debug)]
@@ -672,6 +670,13 @@ fn advance_transfer(
                 mode: PlayerMoveMode::Teleport,
                 on_ground: true,
             });
+            attach_region_at_position(
+                world,
+                &tx.entity,
+                &tx.target_space_id,
+                tx.target_position.x,
+                tx.target_position.z,
+            );
             AdvanceOutcome::Completed
         }
     }
@@ -714,7 +719,9 @@ fn enter_source_fenced(
         state.teleport_ticks = 0;
     }
 
-    // 3) Detach source visibility and suspend old ChunkView stream.
+    // 3) Detach source visibility, fence active region ownership, and suspend old ChunkView stream.
+    crate::region::fence_entity_region(world, &tx.entity);
+    world.remove_component::<crate::region::Migrating<crate::region::RegionId>>(&tx.entity);
     fence_entity_visibility(world, &tx.entity, publisher);
     if let Some(view) = world.get_component::<ChunkView>(&tx.entity) {
         view.set_paused(true);
@@ -887,6 +894,13 @@ fn abort_transfer(
             view.set_paused(false);
         }
     }
+    if let (Some(wid), Some(tf)) = (
+        world.get_component::<MinecraftWorldId>(&tx.entity),
+        world.get_component::<Transform>(&tx.entity),
+    ) {
+        let pos = tf.inner.read().position;
+        attach_region_at_position(world, &tx.entity, wid.as_ref(), pos.x, pos.z);
+    }
     if publisher.admits(IntentReliability::ReliableFact) {
         publisher.publish(AbortDimensionTransition {
             entity_id: tx.runtime_id,
@@ -900,6 +914,21 @@ fn abort_transfer(
         target_space_id: tx.target_space_id,
         outcome: TransferOutcome::Aborted(reason),
     });
+}
+
+fn attach_region_at_position(
+    world: &World,
+    entity: &EntityId,
+    space_id: &MinecraftWorldId,
+    x: f32,
+    z: f32,
+) {
+    if let Some(map) = world.get_resource::<GameWorldMap>() {
+        if let Some(gw_id) = map.find_by_world(space_id) {
+            let region = crate::region::region_of_world_pos(gw_id, x, z);
+            crate::region::ensure_entity_region(world, entity, region);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1123,7 +1152,7 @@ mod tests {
             let world = app.world();
             let mgr = world.get_resource::<MinecraftWorldManager>().unwrap();
             spawn_transfer_player(
-                &world,
+                world,
                 &mgr,
                 &ow_id,
                 GameWorldId(0),
@@ -1316,7 +1345,7 @@ mod tests {
             let world = app.world();
             let mgr = world.get_resource::<MinecraftWorldManager>().unwrap();
             spawn_transfer_player(
-                &world,
+                world,
                 &mgr,
                 &surv_ow,
                 GameWorldId(0),
@@ -1370,7 +1399,7 @@ mod tests {
         // and swaps inventory/gamemode atomically on ACK while persisting source profile.
         app.world().send_event(TransferRequest {
             entity,
-            target_space_id: crea_ow.clone(),
+            target_space_id: crea_ow,
             target_position: Position::new(16.0, 70.0, 16.0),
             yaw: None,
             pitch: None,
@@ -1517,7 +1546,7 @@ mod tests {
             let world = app.world();
             let mgr = world.get_resource::<MinecraftWorldManager>().unwrap();
             spawn_transfer_player(
-                &world,
+                world,
                 &mgr,
                 &world_a,
                 GameWorldId(0),

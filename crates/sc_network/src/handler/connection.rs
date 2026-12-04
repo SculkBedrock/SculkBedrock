@@ -202,7 +202,6 @@ fn drop_connection(
 pub(crate) async fn receive_packet(world: World, entity: EntityId) {
     let Some(connection) = world
         .get_component::<PlayerConnection>(&entity)
-        .map(|connection| connection.clone())
     else {
         log::warn!("{}", t_log!("console.connection.stopped", entity = entity));
         return;

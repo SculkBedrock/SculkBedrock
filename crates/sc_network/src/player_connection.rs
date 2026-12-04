@@ -1062,7 +1062,7 @@ impl PlayerConnection {
             return Ok(outcome);
         }
         // 2. Async observation (eventbus, next tick; zero cost without subscribers).
-        let _ = self.world.send_sc_event(
+        self.world.send_sc_event(
             self.entity,
             crate::packet_hooks::PacketSendEvent {
                 entity: self.entity,
@@ -1324,7 +1324,7 @@ impl PlayerConnection {
     pub fn register_chunk_request(&self, pack_id: Uuid, chunk_index: u32) -> bool {
         let mut map = self.resource_chunks_requested.write();
         map.entry(pack_id)
-            .or_insert_with(HashSet::new)
+            .or_default()
             .insert(chunk_index)
     }
 
@@ -1438,6 +1438,12 @@ impl PlayerConnectionData {
         data.display_name = self.username.clone();
         data.protocol_version = protocol_version;
         data
+    }
+}
+
+impl Default for PlayerConnectionData {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

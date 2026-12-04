@@ -186,7 +186,7 @@ pub(crate) fn serverbound_loading_screen(
             {
                 if let Some(entity_id) = world.get_component::<sc_entity::MinecraftEntityId>(&event.entity) {
                     let runtime_entity_id = entity_id.0;
-                    let conn = connection.clone();
+                    let conn = connection;
                     SCECSAsync::runtime().spawn(async move {
                         let _ = conn
                             .send_packet(

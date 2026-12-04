@@ -8,3 +8,9 @@ impl WorldPolicies {
         Self {}
     }
 }
+
+impl Default for WorldPolicies {
+    fn default() -> Self {
+        Self::new()
+    }
+}

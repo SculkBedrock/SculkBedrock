@@ -41,10 +41,15 @@ use crate::net::{IntentPublisher, NetworkOutbox, SyncFurnaceProgress, SyncFurnac
 /// workstation decl slots (outbound) and the protocol vocabulary table
 /// (inbound `translate_inventory_action`, permissive union over all
 /// furnace stations).
-pub const INPUT_SLOT: u8 = 0;
-pub const FUEL_SLOT: u8 = 1;
-pub const RESULT_SLOT: u8 = 2;
-pub const SLOT_COUNT: usize = 3;
+///
+/// 槽位布局集中在 `config::inventory`；别名保持既有导出名不变。
+/// Slot layout is centralized in `config::inventory`; aliases keep the
+/// existing export names.
+pub use crate::config::inventory::{
+    FURNACE_FUEL_SLOT as FUEL_SLOT, FURNACE_INPUT_SLOT as INPUT_SLOT,
+    FURNACE_RESULT_SLOT as RESULT_SLOT, FURNACE_SLOT_COUNT as SLOT_COUNT,
+};
+use crate::config::time::ticks_from_seconds_round;
 
 /// Whether the station opens a furnace-style window.
 pub fn is_furnace_station(station: StationKind) -> bool {
@@ -79,7 +84,7 @@ pub fn fuel_ticks(components: &sc_packloader::item::ItemComponentTable, stack: &
     }
     components
         .get::<Fuel>(stack.runtime_id)
-        .map(|fuel| (fuel.duration * 20.0).round().max(0.0) as u32)
+        .map(|fuel| ticks_from_seconds_round(fuel.duration))
         .unwrap_or(0)
 }
 
@@ -370,15 +375,48 @@ struct FurnaceViewer {
 ///   path owns removal plus drops).
 pub fn process_tick(
     world: World,
-    items: Res<ItemRegistry>,
-    components: Res<ItemComponentTable>,
-    recipes: Res<SharedRecipeRegistry>,
-    tags: Res<SharedItemTags>,
-    blocks: Res<BlockStateRegistry>,
-    json: Res<BlockJsonRegistry>,
+    _items: Res<ItemRegistry>,
+    _components: Res<ItemComponentTable>,
+    _recipes: Res<SharedRecipeRegistry>,
+    _tags: Res<SharedItemTags>,
+    _blocks: Res<BlockStateRegistry>,
+    _json: Res<BlockJsonRegistry>,
     mut queue: ResMut<BlockChangeQueue>,
     mut outbox: ResMut<NetworkOutbox>,
 ) {
+    drop((_items, _components, _recipes, _tags, _blocks, _json));
+    let mut faults = world.get_resource_mut::<crate::net::PendingConnectionFaults>();
+    let mut publisher = IntentPublisher::new(&mut outbox)
+        .with_world(&world)
+        .maybe_with_faults(faults.as_deref_mut());
+    process_tick_in_region(&world, None, &mut queue, &mut publisher);
+}
+
+/// 供 `BoundedRegionScheduler` 与兼容模式复用的区域过滤版熔炉 tick。
+pub fn process_tick_in_region(
+    world: &World,
+    region: Option<crate::region::RegionId>,
+    queue: &mut BlockChangeQueue,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    let (
+        Some(items),
+        Some(components),
+        Some(recipes),
+        Some(tags),
+        Some(blocks),
+        Some(json),
+    ) = (
+        world.get_resource::<ItemRegistry>(),
+        world.get_resource::<ItemComponentTable>(),
+        world.get_resource::<SharedRecipeRegistry>(),
+        world.get_resource::<SharedItemTags>(),
+        world.get_resource::<BlockStateRegistry>(),
+        world.get_resource::<BlockJsonRegistry>(),
+    )
+    else {
+        return;
+    };
     let snapshot = recipes.snapshot();
     let resolver = tags.resolver();
     let Some(block_snapshot) = json.get() else {
@@ -407,15 +445,11 @@ pub fn process_tick(
             }
         }
     }
-    let mut faults = world.get_resource_mut::<crate::net::PendingConnectionFaults>();
-    let mut publisher = IntentPublisher::new(&mut outbox)
-        .with_world(&world)
-        .maybe_with_faults(faults.as_deref_mut());
     // Deterministic order: sort entity refs by (world, pos) so multi-entity
     // ticks replay identically (region scheduling lands here later, see Q5).
     // The entity id rides along so the hot loop reads components directly.
     let mut tracked: Vec<(MinecraftWorldId, (i32, i32, i32), EntityId)> = Vec::new();
-    for entity in world.entities_with_component::<BlockProcessState>() {
+    for entity in crate::region::entities_in_region::<BlockProcessState>(world, region) {
         let Some(reference) = world.get_component::<BlockEntityRef>(&entity) else {
             continue;
         };
@@ -432,7 +466,7 @@ pub fn process_tick(
         // Ghost check + decl params in one chunk read (same helper as the
         // store path, so ghost semantics are identical by construction).
         let Some((hash, _decl_station, _cook_ticks)) =
-            furnace_decls(&world, &blocks, &block_snapshot, &world_id, pos)
+            furnace_decls(world, &blocks, &block_snapshot, &world_id, pos)
         else {
             continue;
         };
@@ -522,7 +556,7 @@ pub fn process_tick(
         if outcome.lit_changed {
             if let Some(target) = lit_swap_hash(&blocks, &block_snapshot, hash, burning) {
                 let _ = queue.push(BlockChange {
-                    world_id: world_id.clone(),
+                    world_id,
                     position: BlockPosition::new(pos.0, pos.1, pos.2),
                     layer: 0,
                     state: sc_world::chunk::BlockRuntimeId(target),
@@ -1002,7 +1036,7 @@ mod tests {
             crate::inventory::ContainerOpen::at_workstation(
                 3,
                 StationKind::Furnace,
-                world_id.clone(),
+                world_id,
                 (0, 64, 0),
             ),
             sc_entity::MinecraftEntityId(7),
@@ -1099,7 +1133,7 @@ mod tests {
             crate::inventory::ContainerOpen::at_workstation(
                 3,
                 StationKind::Furnace,
-                world_id.clone(),
+                world_id,
                 (0, 64, 0),
             ),
             sc_entity::MinecraftEntityId(7),
@@ -1198,7 +1232,7 @@ mod tests {
             crate::inventory::ContainerOpen::at_workstation(
                 3,
                 StationKind::Furnace,
-                world_id.clone(),
+                world_id,
                 (0, 64, 0),
             ),
             sc_entity::MinecraftEntityId(7),
@@ -1291,7 +1325,7 @@ mod tests {
         one_way.furnaces = vec![Some(furnace("furnace", false, Some("minecraft:lit_furnace"))), None];
         assert!(validate_workstations(&one_way).is_err());
         // Same lit bit fails.
-        let mut same_bit = one_way.clone();
+        let mut same_bit = one_way;
         same_bit.furnaces = vec![
             Some(furnace("furnace", false, Some("minecraft:lit_furnace"))),
             Some(furnace("furnace", false, Some("minecraft:furnace"))),
@@ -1460,7 +1494,7 @@ mod tests {
         world.insert_resource(crate::net::NetworkOutbox::with_limits(64, 64, usize::MAX));
         let entity = world.spawn((
             crate::block_entity::BlockEntityRef {
-                world: world_id.clone(),
+                world: world_id,
                 pos: (0, 64, 0),
                 kind: crate::block_entity::BlockEntityKind::Furnace(StationKind::Furnace),
             },

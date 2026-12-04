@@ -15,11 +15,19 @@
 //! 共享的框架类型在此重新导出，供游戏域使用。
 //! Shared framework types re-export here for game-domain use.
 
+pub mod runtime;
 pub mod transaction;
 
+pub use runtime::{
+    ensure_entity_region, ensure_region_active, entities_in_region, entity_in_region,
+    fence_entity_region, region_game_tick, region_of_chunk, region_of_mc_world_block,
+    region_of_world_pos, region_reconcile_tick, RegionActivity, RegionBlockQueues,
+    RegionBlockUpdates, RegionRuntimeConfig, RegionUpdateShard, DEFAULT_IDLE_REGION_REAP_TICKS,
+    GAME_TICK_INTERVAL, MAX_REGION_BLOCK_MAILBOX,
+};
 pub use sc_ecs::region::{
-    BoundedRegionScheduler, EntityRegion, Region, RegionBus, RegionDriver, RegionEvent, RegionHub,
-    RegionStatus,
+    BoundedRegionScheduler, EntityRegion, Migrating, Region, RegionBus, RegionDriver, RegionEvent,
+    RegionHub, RegionStatus,
 };
 pub use transaction::{OperationId, ParticipantVote, TransactionCoordinator, TransactionState};
 
@@ -223,14 +231,14 @@ pub fn region_tick(world: &World, region: RegionId) {
         .unwrap_or(false);
 
     // Process entities migrated into this region.
-    if let Some(mut hub) = world.get_resource_mut::<RegionHub<RegionId>>() {
-        hub.recover_expired_migrations(world, Duration::from_secs(5));
-        hub.process_inbound(world, &region);
+    if let Some(hub) = world.get_resource::<RegionHub<RegionId>>() {
+        hub.recover_expired_migrations_concurrent(world, Duration::from_secs(5));
+        hub.process_inbound_slot(world, &region);
     }
 
     // Receive this region's events.
-    if let Some(mut bus) = world.get_resource_mut::<RegionPingBus>() {
-        let events = bus.take_for(&region);
+    if let Some(bus) = world.get_resource::<RegionPingBus>() {
+        let events = bus.take_for_concurrent(&region);
         if !events.is_empty() {
             log::debug!(
                 "region ({},{}) received {} region events",
@@ -243,25 +251,20 @@ pub fn region_tick(world: &World, region: RegionId) {
 
     // Advance this region's tick.
     let (tick, should_migrate, should_ping) = {
-        let Some(mut hub) = world.get_resource_mut::<RegionHub<RegionId>>() else {
+        let Some(hub) = world.get_resource::<RegionHub<RegionId>>() else {
             return;
         };
-        let Some(region_state) = hub.get_mut(&region) else {
+        let Some(tick) = hub.advance_tick(&region) else {
             return;
         };
-        region_state.tick += 1;
-        (
-            region_state.tick,
-            demo && region_state.tick % 200 == 0,
-            demo && region_state.tick % 100 == 0,
-        )
+        (tick, demo && tick % 200 == 0, demo && tick % 100 == 0)
     };
 
     // Demo: ping neighbor regions every 100 ticks.
     if should_ping {
-        if let Some(mut bus) = world.get_resource_mut::<RegionPingBus>() {
+        if let Some(bus) = world.get_resource::<RegionPingBus>() {
             let neighbor = RegionId::new(region.world, (region.x + 1) % 2, region.z);
-            bus.send(region, neighbor, RegionPing { from_tick: tick });
+            bus.send_concurrent(region, neighbor, RegionPing { from_tick: tick });
         }
     }
 
@@ -278,10 +281,10 @@ pub fn region_tick(world: &World, region: RegionId) {
             });
         if let Some(entity) = entity {
             let neighbor = RegionId::new(region.world, (region.x + 1) % 2, region.z);
-            let Some(mut hub) = world.get_resource_mut::<RegionHub<RegionId>>() else {
+            let Some(hub) = world.get_resource::<RegionHub<RegionId>>() else {
                 return;
             };
-            if !hub.begin_migration(world, entity, region, neighbor) {
+            if !hub.begin_migration_concurrent(world, entity, region, neighbor) {
                 log::debug!("migration failed: entity missing or without EntityRegion");
             }
         }
@@ -297,7 +300,7 @@ pub fn region_tick(world: &World, region: RegionId) {
     // Periodic marker proving independent region progress.
     if tick % 100 == 0 {
         if let Some(hub) = world.get_resource::<RegionHub<RegionId>>() {
-            let Some(region_state) = hub.get(&region) else {
+            let Some(current_tick) = hub.get_tick(&region) else {
                 return;
             };
             let entity_count = world
@@ -314,7 +317,7 @@ pub fn region_tick(world: &World, region: RegionId) {
                 "region ({},{}) tick={} entity count={}",
                 region.x,
                 region.z,
-                region_state.tick,
+                current_tick,
                 entity_count
             );
         }

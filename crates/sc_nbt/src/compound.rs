@@ -90,6 +90,27 @@ impl CompoundNbt {
     }
 }
 
+impl Serialize for CompoundNbt {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.map.len()))?;
+        for (key, value) in self.iter() {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl PartialEq for CompoundNbt {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && (Arc::ptr_eq(&self.map, &other.map) || *self.map == *other.map)
+    }
+}
+
+impl Eq for CompoundNbt {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,24 +166,3 @@ mod tests {
         assert!(Arc::ptr_eq(&original.map, &clone.map));
     }
 }
-
-impl Serialize for CompoundNbt {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(self.map.len()))?;
-        for (key, value) in self.iter() {
-            map.serialize_entry(key, value)?;
-        }
-        map.end()
-    }
-}
-
-impl PartialEq for CompoundNbt {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && (Arc::ptr_eq(&self.map, &other.map) || *self.map == *other.map)
-    }
-}
-
-impl Eq for CompoundNbt {}

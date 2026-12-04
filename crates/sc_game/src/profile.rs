@@ -33,9 +33,14 @@ use uuid::Uuid;
 
 use crate::respawn::{RespawnAnchor, RespawnPoint};
 
-pub const DEFAULT_PROFILE_CACHE_CAPACITY: usize = 512;
-pub const DEFAULT_PROFILE_WRITE_QUEUE_CAPACITY: usize = 128;
-pub const DEFAULT_PROFILE_READ_QUEUE_CAPACITY: usize = 64;
+// 档案容量调参集中在 `crate::config::profile`；原路径通过 `pub use` 保留。
+// Profile capacity tuning lives in `crate::config::profile`; the old paths are
+// preserved through `pub use`.
+pub use crate::config::profile::{
+    PROFILE_CACHE_CAPACITY as DEFAULT_PROFILE_CACHE_CAPACITY,
+    PROFILE_READ_QUEUE_CAPACITY as DEFAULT_PROFILE_READ_QUEUE_CAPACITY,
+    PROFILE_WRITE_QUEUE_CAPACITY as DEFAULT_PROFILE_WRITE_QUEUE_CAPACITY,
+};
 const PROFILE_SCHEMA_VERSION: u32 = 1;
 
 /// 物品栏单格持久化表示（同时记录 runtime_id 与可选 identifier + 无损 NBT 字节）。

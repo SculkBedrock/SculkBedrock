@@ -558,7 +558,7 @@ mod tests {
 
         // fork seeds from nextLong()
         let mut c = Xoroshiro128::new(777);
-        let mut d = c.clone();
+        let mut d = c;
         let fork_seed = d.next_long();
         let mut f = Xoroshiro128::new(fork_seed);
         let mut e = c.fork();

@@ -100,6 +100,7 @@ pub mod flags {
     pub const UNBREAKABLE: u64 = 1 << 10;
     pub const NO_COLLISION: u64 = 1 << 11;
     pub const PORTAL: u64 = 1 << 12;
+    pub const HAZARD: u64 = 1 << 13;
 }
 
 /// 以 [`BlockStateId`] 为下标的稠密能力位掩码表。

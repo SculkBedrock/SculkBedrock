@@ -111,7 +111,7 @@ impl NormalGenerator {
             )))
             .next(Box::new(BiomeMapStage::new()))
             .next(Box::new(NormalSurfaceDataStage::new(table.clone())))
-            .next(Box::new(NormalSurfaceOverwriteStage::new(table.clone())))
+            .next(Box::new(NormalSurfaceOverwriteStage::new(table)))
             .next(Box::new(GeneratedStage::new()))
             .next(Box::new(NormalChunkFeatureStage::with_decoration_features(
                 ore_table,

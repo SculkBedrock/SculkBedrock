@@ -82,3 +82,9 @@ impl MinecraftEntitiesManager {
         self.entities.is_empty()
     }
 }
+
+impl Default for MinecraftEntitiesManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}

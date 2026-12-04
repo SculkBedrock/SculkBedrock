@@ -340,7 +340,7 @@ pub struct CraftInbox {
 }
 
 impl CraftInbox {
-    pub const MAX_REQUESTS: usize = 64;
+    pub const MAX_REQUESTS: usize = crate::config::inventory::MAX_CRAFT_REQUESTS_PER_TICK;
     pub fn try_push(
         &self,
         world_id: sc_world::manager::MinecraftWorldId,
@@ -464,7 +464,7 @@ fn publish_response(
     if let Some(actor) = world.get_component::<sc_entity::MinecraftEntityId>(&request.entity) {
         let mut faults = world.get_resource_mut::<crate::net::PendingConnectionFaults>();
         crate::net::IntentPublisher::new(outbox)
-            .with_world(&world)
+            .with_world(world)
             .maybe_with_faults(faults.as_deref_mut())
             .publish(CraftResponse {
                 slots: crate::inventory::craft_inventory::updates(world, request.entity),
@@ -476,7 +476,7 @@ fn publish_response(
             world.get_resource_mut::<crate::net::PendingInventoryResync>();
         if !success {
             crate::net::IntentPublisher::new(outbox)
-                .with_world(&world)
+                .with_world(world)
                 .maybe_with_pending_resync(pending.as_deref_mut())
                 .publish(ResyncInventory { entity_id: actor.0 });
         }
@@ -491,7 +491,7 @@ fn publish_response(
                     .map(|process| process.furnace_slots())
                 {
                     crate::net::IntentPublisher::new(outbox)
-                        .with_world(&world)
+                        .with_world(world)
                         .publish(crate::net::SyncFurnaceWindow {
                             entity_id: actor.0,
                             window_id: open.window_id,
@@ -514,7 +514,7 @@ fn publish_response(
                     paired,
                 );
                 crate::net::IntentPublisher::new(outbox)
-                    .with_world(&world)
+                    .with_world(world)
                     .publish(crate::net::SyncChestWindow {
                         entity_id: actor.0,
                         window_id: open.window_id,
@@ -538,7 +538,7 @@ fn publish_response(
                                 world.get_component::<sc_entity::MinecraftEntityId>(&other_entity)
                             {
                                 crate::net::IntentPublisher::new(outbox)
-                                    .with_world(&world)
+                                    .with_world(world)
                                     .publish(crate::net::SyncChestWindow {
                                         entity_id: other_actor.0,
                                         window_id: other_open.window_id,
@@ -733,7 +733,7 @@ fn execute_request(
             station_revision: revision.station(),
             client_claims_in_reach: true,
         },
-        recipe_id: recipe.identifier.clone(),
+        recipe_id: recipe.identifier,
         registry_fingerprint: snapshot.fingerprint(),
         inventory_revision: revision.inventory(),
         container_revision: revision.container(),

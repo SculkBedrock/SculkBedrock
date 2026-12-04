@@ -301,7 +301,7 @@ impl StartGame {
         for experiment in &experiments {
             experiment.write(buf)?;
         }
-        buf.write_bool(experiments.len() != 0) // Were experiments previously toggled
+        buf.write_bool(!experiments.is_empty()) // Were experiments previously toggled
     }
 }
 
@@ -503,6 +503,52 @@ impl Reader<StartGame> for StartGame {
     }
 }
 
+impl Default for StartGame {
+    /// 默认实现：`block_network_ids_hashed` 默认为 `true`（v2168 起广播
+    /// 并使用 FNV1a 方块状态哈希，而非 version-pack 运行时 id）。
+    ///
+    /// Default implementation: `block_network_ids_hashed` defaults to
+    /// `true` (v2168+ advertises and serializes hashed block-state IDs
+    /// (FNV1a hashes), not version-pack runtime IDs).
+    fn default() -> Self {
+        Self {
+            entity_id: 0,
+            yaw: 0.0,
+            pitch: 0.0,
+            world_editor: false,
+            gamerules: Default::default(),
+            server_properties: None,
+            client_data: Default::default(),
+            world_data: Default::default(),
+            item_palette: Arc::new(Vec::new()),
+            disabling_personas: false,
+            disabling_custom_skins: false,
+            emote_chat_muted: false,
+            is_hardcore: false,
+            is_trial: false,
+            chat_restriction_level: 0,
+            disable_player_interactions: false,
+            level_id: "".to_string(),
+            premium_world_template_id: "".to_string(),
+            server_authoritative_movement: None,
+            is_movement_server_authoritative: false,
+            current_tick: 0,
+            enchantment_seed: 0,
+            multiplayer_correlation_id: "".to_string(),
+            enable_item_stack_net_manager: true,
+            player_property_data: CompoundNbt::new(None),
+            client_side_generation_enabled: false,
+            // v2168 advertises and serializes hashed
+            // block-state IDs (FNV1a hashes), not version-pack runtime IDs.
+            block_network_ids_hashed: true,
+            is_sounds_server_authoritative: false,
+            server_editor_connection_policy: 0,
+            allow_anonymous_block_drops_in_editor_worlds: false,
+            logging_chat: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::StartGame;
@@ -551,7 +597,7 @@ mod tests {
             debug_blocked_packets: Vec::new(),
         };
         let packet = StartGame {
-            server_properties: Some(properties.clone()),
+            server_properties: Some(properties),
             ..Default::default()
         };
         let mut writer = ByteWriter::new();
@@ -586,51 +632,5 @@ mod tests {
                 1,
             ]
         );
-    }
-}
-
-impl Default for StartGame {
-    /// 默认实现：`block_network_ids_hashed` 默认为 `true`（v2168 起广播
-    /// 并使用 FNV1a 方块状态哈希，而非 version-pack 运行时 id）。
-    ///
-    /// Default implementation: `block_network_ids_hashed` defaults to
-    /// `true` (v2168+ advertises and serializes hashed block-state IDs
-    /// (FNV1a hashes), not version-pack runtime IDs).
-    fn default() -> Self {
-        Self {
-            entity_id: 0,
-            yaw: 0.0,
-            pitch: 0.0,
-            world_editor: false,
-            gamerules: Default::default(),
-            server_properties: None,
-            client_data: Default::default(),
-            world_data: Default::default(),
-            item_palette: Arc::new(Vec::new()),
-            disabling_personas: false,
-            disabling_custom_skins: false,
-            emote_chat_muted: false,
-            is_hardcore: false,
-            is_trial: false,
-            chat_restriction_level: 0,
-            disable_player_interactions: false,
-            level_id: "".to_string(),
-            premium_world_template_id: "".to_string(),
-            server_authoritative_movement: None,
-            is_movement_server_authoritative: false,
-            current_tick: 0,
-            enchantment_seed: 0,
-            multiplayer_correlation_id: "".to_string(),
-            enable_item_stack_net_manager: true,
-            player_property_data: CompoundNbt::new(None),
-            client_side_generation_enabled: false,
-            // v2168 advertises and serializes hashed
-            // block-state IDs (FNV1a hashes), not version-pack runtime IDs.
-            block_network_ids_hashed: true,
-            is_sounds_server_authoritative: false,
-            server_editor_connection_policy: 0,
-            allow_anonymous_block_drops_in_editor_worlds: false,
-            logging_chat: false,
-        }
     }
 }

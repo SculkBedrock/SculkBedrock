@@ -1,7 +1,7 @@
 //! PumpkinMC / Mojang 对齐的三维含水层与粗略地表高度估计系统
 //! (`WorldAquiferSampler` / `SeaLevelAquiferSampler` / `SurfaceHeightEstimateSampler`)。
 
-use std::collections::HashMap;
+use ahash::AHashMap;
 
 use sc_world::chunk::BlockRuntimeId;
 
@@ -83,12 +83,27 @@ impl StandardChunkFluidLevelSampler {
 }
 
 /// 4×4 Quart 对齐的粗略地表高度估计缓存（对齐 Pumpkin `SurfaceHeightEstimateSampler`）。
+///
+/// 键按 4 对齐，落在以区块为中心的固定窗口内：含水层每次流体位判定要查 13 个
+/// `(x, z)` 角点、每个体素最多 4 个最近站点，哈希查找会成为逐体素热点。
+/// 因此使用稠密窗口数组（O(1) 索引、零哈希），窗口外的罕见查询退回哈希表。
 #[derive(Clone, Debug)]
 pub struct SurfaceHeightEstimateSampler {
     surface_node: Option<NodeId>,
     minimum_y: i32,
-    cache: HashMap<(i32, i32), i32>,
+    /// 稠密窗口原点（世界坐标，4 对齐）与边长（以 4 为格）。
+    window_min_x: i32,
+    window_min_z: i32,
+    window_cells: usize,
+    /// `window_cells²` 个槽位，`UNSET_HEIGHT` 表示未求值。
+    window: Vec<i32>,
+    /// 窗口外回退（极少触发）。
+    overflow: AHashMap<(i32, i32), i32>,
 }
+
+const UNSET_HEIGHT: i32 = i32::MIN;
+/// 窗口覆盖 `区块原点 ±64` 方块，足以容纳含水层 13 个 `<< 4` 偏移与地表估计扫描。
+const HEIGHT_WINDOW_CELLS: usize = 32;
 
 impl SurfaceHeightEstimateSampler {
     pub fn new(plan: &DensityPlan, minimum_y: i32) -> Self {
@@ -99,7 +114,31 @@ impl SurfaceHeightEstimateSampler {
         Self {
             surface_node,
             minimum_y,
-            cache: HashMap::with_capacity(128),
+            window_min_x: 0,
+            window_min_z: 0,
+            window_cells: HEIGHT_WINDOW_CELLS,
+            window: vec![UNSET_HEIGHT; HEIGHT_WINDOW_CELLS * HEIGHT_WINDOW_CELLS],
+            overflow: AHashMap::new(),
+        }
+    }
+
+    /// 绑定本区块坐标，重置稠密窗口（每区块一次，`4 KiB` 填充）。
+    pub fn reset_for_chunk(&mut self, chunk_x: i32, chunk_z: i32) {
+        self.window_min_x = (chunk_x << 4) - 64;
+        self.window_min_z = (chunk_z << 4) - 64;
+        self.window.fill(UNSET_HEIGHT);
+        self.overflow.clear();
+    }
+
+    #[inline(always)]
+    fn window_index(&self, aligned_x: i32, aligned_z: i32) -> Option<usize> {
+        let cx = (aligned_x - self.window_min_x) >> 2;
+        let cz = (aligned_z - self.window_min_z) >> 2;
+        let n = self.window_cells as i32;
+        if cx >= 0 && cx < n && cz >= 0 && cz < n {
+            Some(cx as usize * self.window_cells + cz as usize)
+        } else {
+            None
         }
     }
 
@@ -112,7 +151,13 @@ impl SurfaceHeightEstimateSampler {
     ) -> i32 {
         let aligned_x = (block_x >> 2) << 2;
         let aligned_z = (block_z >> 2) << 2;
-        if let Some(&est) = self.cache.get(&(aligned_x, aligned_z)) {
+        let slot = self.window_index(aligned_x, aligned_z);
+        if let Some(idx) = slot {
+            let cached = self.window[idx];
+            if cached != UNSET_HEIGHT {
+                return cached;
+            }
+        } else if let Some(&est) = self.overflow.get(&(aligned_x, aligned_z)) {
             return est;
         }
         let est = match self.surface_node {
@@ -121,7 +166,12 @@ impl SurfaceHeightEstimateSampler {
                 .floor() as i32,
             None => self.minimum_y,
         };
-        self.cache.insert((aligned_x, aligned_z), est);
+        match slot {
+            Some(idx) => self.window[idx] = est,
+            None => {
+                self.overflow.insert((aligned_x, aligned_z), est);
+            }
+        }
         est
     }
 }
@@ -149,6 +199,24 @@ pub struct NoiseAquiferSampler {
     surface_level_sample_max_x: i32,
     surface_level_sample_max_z: i32,
     skip_sampling_above_y: Option<i32>,
+    /// 逐列 12 站点缓存：站点坐标、`positions` 下标、`dx²+dz²`。
+    ///
+    /// 垂直列扫描时 `(scaled_x, scaled_y, scaled_z)` 每 12 格才变一次，
+    /// 而 `dx²+dz²` 在列内完全恒定；原实现每个体素都重算 12 次。
+    col_key: Option<AquiferColumnKey>,
+    col_sites: [[i32; 3]; 12],
+    col_indices: [usize; 12],
+    col_dxz2: [i32; 12],
+}
+
+/// 12 站点缓存的有效性键（列坐标 + 站点格坐标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AquiferColumnKey {
+    wx: i32,
+    wz: i32,
+    scaled_x: i32,
+    scaled_y: i32,
+    scaled_z: i32,
 }
 
 impl NoiseAquiferSampler {
@@ -199,6 +267,10 @@ impl NoiseAquiferSampler {
                 surface_level_sample_max_x: 0,
                 surface_level_sample_max_z: 0,
                 skip_sampling_above_y: None,
+                col_key: None,
+                col_sites: [[0; 3]; 12],
+                col_indices: [0; 12],
+                col_dxz2: [0; 12],
             };
         }
 
@@ -259,12 +331,19 @@ impl NoiseAquiferSampler {
             surface_level_sample_max_x,
             surface_level_sample_max_z,
             skip_sampling_above_y: None,
+            col_key: None,
+            col_sites: [[0; 3]; 12],
+            col_indices: [0; 12],
+            col_dxz2: [0; 12],
         }
     }
 
     /// 按需惰性求值区块及周边地表高度上限，决定可跳过 12-点采样的最高 Y。
+    ///
+    /// 返回 `y` 之后，任何 `wy > y` 的低密度体素都只可能是「海平面以下的水」或空气：
+    /// 调用方可以据此跳过 [`Self::compute_substance`]，结果与逐体素判定完全一致。
     #[inline]
-    fn skip_sampling_above_y<B: BeardifierSampler>(
+    pub fn skip_sampling_above_y<B: BeardifierSampler>(
         &mut self,
         sampler: &mut ChunkNoiseSampler<'_, B>,
         height_estimator: &mut SurfaceHeightEstimateSampler,
@@ -292,6 +371,12 @@ impl NoiseAquiferSampler {
         y
     }
 
+    /// 含水层是否启用（未启用时 [`Self::skip_sampling_above_y`] 的阈值无意义）。
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     #[inline]
     fn checked_index(&self, gx: i32, gy: i32, gz: i32) -> Option<usize> {
         let lx = usize::try_from(gx - self.start_x).ok()?;
@@ -304,8 +389,12 @@ impl NoiseAquiferSampler {
         (idx < self.positions.len()).then_some(idx)
     }
 
+    /// 返回 12 个站点在 `positions` / `levels` 中的**精确下标**（与坐标同序）。
+    ///
+    /// 下标即 `positions` 的数组位置，可直接用于 `levels[idx]`，
+    /// 免去 `get_water_level` 每次重新 `div_euclid` + `checked_index` 反查。
     #[inline]
-    fn random_positions_for_pos(&self, gx: i32, gy: i32, gz: i32) -> Option<[[i32; 3]; 12]> {
+    fn random_position_indices(&self, gx: i32, gy: i32, gz: i32) -> Option<[usize; 12]> {
         let sy = self.size_y;
         let syz = self.size_y * self.size_z;
         let i00 = self.checked_index(gx, gy - 1, gz)?;
@@ -315,20 +404,19 @@ impl NoiseAquiferSampler {
         if i11 + 2 >= self.positions.len() {
             return None;
         }
-        let p = &self.positions;
         Some([
-            p[i11 + 2],
-            p[i10 + 2],
-            p[i01 + 2],
-            p[i00 + 2],
-            p[i11 + 1],
-            p[i10 + 1],
-            p[i01 + 1],
-            p[i00 + 1],
-            p[i11],
-            p[i10],
-            p[i01],
-            p[i00],
+            i11 + 2,
+            i10 + 2,
+            i01 + 2,
+            i00 + 2,
+            i11 + 1,
+            i10 + 1,
+            i01 + 1,
+            i00 + 1,
+            i11,
+            i10,
+            i01,
+            i00,
         ])
     }
 
@@ -337,6 +425,29 @@ impl NoiseAquiferSampler {
         1.0 - ((dist_sq_b - dist_sq_a).abs() as f32) / 25.0
     }
 
+    /// 已持有站点在 `positions` 中的下标时直接复用（跳过坐标反查）。
+    fn get_water_level_at<B: BeardifierSampler>(
+        &mut self,
+        idx: usize,
+        sampler: &mut ChunkNoiseSampler<'_, B>,
+        height_estimator: &mut SurfaceHeightEstimateSampler,
+    ) -> FluidLevel {
+        if let Some(cached) = self.levels[idx] {
+            return cached;
+        }
+        let site_pos = self.positions[idx];
+        let sampled = self.compute_fluid_level(
+            site_pos[0],
+            site_pos[1],
+            site_pos[2],
+            sampler,
+            height_estimator,
+        );
+        self.levels[idx] = Some(sampled);
+        sampled
+    }
+
+    #[allow(dead_code)]
     fn get_water_level<B: BeardifierSampler>(
         &mut self,
         site_pos: [i32; 3],
@@ -587,35 +698,50 @@ impl NoiseAquiferSampler {
         let scaled_x = (wx - 5).div_euclid(GRID_X);
         let scaled_y = (wy + 1).div_euclid(GRID_Y);
         let scaled_z = (wz - 5).div_euclid(GRID_Z);
-        let Some(random_positions) = self.random_positions_for_pos(scaled_x, scaled_y, scaled_z)
-        else {
-            return Some(fluid_level.block_at(wy, self.blocks.air));
+        // 12 站点与 `dx²+dz²` 在同一列、同一站点格内恒定：命中列缓存时逐体素只剩 12 次
+        // `dy²` 与比较（原先每体素重做 12 次 div + 数组拷贝 + `dx²+dz²`）。
+        let key = AquiferColumnKey {
+            wx,
+            wz,
+            scaled_x,
+            scaled_y,
+            scaled_z,
         };
+        if self.col_key != Some(key) {
+            let Some(indices) = self.random_position_indices(scaled_x, scaled_y, scaled_z) else {
+                return Some(fluid_level.block_at(wy, self.blocks.air));
+            };
+            self.col_key = Some(key);
+            for (slot, &idx) in indices.iter().enumerate() {
+                let p = self.positions[idx];
+                self.col_sites[slot] = p;
+                self.col_indices[slot] = idx;
+                let dx = p[0] - wx;
+                let dz = p[2] - wz;
+                self.col_dxz2[slot] = dx * dx + dz * dz;
+            }
+        }
 
-        let mut nearest = [([0i32; 3], i32::MAX); 4];
-        for p in random_positions {
-            let dx = p[0] - wx;
+        // 仅需前 3 近站点（第 4 近在原实现中从未被读取），保持严格 `>` 比较语义。
+        let mut nearest = [([0i32; 3], i32::MAX, 0usize); 3];
+        for slot in 0..12 {
+            let p = self.col_sites[slot];
             let dy = p[1] - wy;
-            let dz = p[2] - wz;
-            let h = dx * dx + dy * dy + dz * dz;
-            if nearest[3].1 > h {
-                nearest[3] = (p, h);
-                if nearest[2].1 > h {
-                    nearest[3] = nearest[2];
-                    nearest[2] = (p, h);
-                }
+            let h = self.col_dxz2[slot] + dy * dy;
+            if nearest[2].1 > h {
+                nearest[2] = (p, h, self.col_indices[slot]);
                 if nearest[1].1 > h {
                     nearest[2] = nearest[1];
-                    nearest[1] = (p, h);
+                    nearest[1] = (p, h, self.col_indices[slot]);
                 }
                 if nearest[0].1 > h {
                     nearest[1] = nearest[0];
-                    nearest[0] = (p, h);
+                    nearest[0] = (p, h, self.col_indices[slot]);
                 }
             }
         }
 
-        let fluid_level2 = self.get_water_level(nearest[0].0, sampler, height_estimator);
+        let fluid_level2 = self.get_water_level_at(nearest[0].2, sampler, height_estimator);
         let block_state = fluid_level2.block_at(wy, self.blocks.air);
         let sim12 = Self::max_distance(nearest[0].1, nearest[1].1);
         if sim12 <= 0.0 {
@@ -632,7 +758,7 @@ impl NoiseAquiferSampler {
         }
 
         let mut barrier_sample = None;
-        let fluid_level3 = self.get_water_level(nearest[1].0, sampler, height_estimator);
+        let fluid_level3 = self.get_water_level_at(nearest[1].2, sampler, height_estimator);
         let barrier12 = sim12
             * self.calculate_density(
                 &mut barrier_sample,
@@ -647,7 +773,7 @@ impl NoiseAquiferSampler {
             return None;
         }
 
-        let fluid_level4 = self.get_water_level(nearest[2].0, sampler, height_estimator);
+        let fluid_level4 = self.get_water_level_at(nearest[2].2, sampler, height_estimator);
         let sim13 = Self::max_distance(nearest[0].1, nearest[2].1);
         if sim13 > 0.0 {
             let barrier13 = sim12

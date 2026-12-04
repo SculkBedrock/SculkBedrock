@@ -598,6 +598,9 @@ impl RegionGenerationCoordinator {
         // Phase 1: 两遍非阻塞工作窃取制备 BaseSnapshot 邻域闭包（无 Region 锁）：
         // Pass 1 优先命中缓存并立刻认领未被其他 worker 占用的邻居计算，遇到正在飞行中的邻居先跳过；
         // Pass 2 再等待剩余飞行中邻居，显著消除多核邻域重叠时的队列阻塞。
+        //
+        // 闭包边界 = 目标 ±2：装饰按 3×3 origin 聚合，每个 origin 的 `FeatureAccess` 需要自身 ±1
+        // （即目标 ±2）；结构足迹半径 > 2 的起源再按 `origin ± r` 追加。
         let mut needed_coords: Vec<(i32, i32)> = Vec::with_capacity(25 + struct_origins.len() * 9);
         for dx in -2..=2 {
             for dz in -2..=2 {
@@ -748,7 +751,7 @@ impl RegionGenerationCoordinator {
         }
 
         let mut deco_submissions = Vec::with_capacity(18);
-        for (origin, out_opt) in expected_deco.into_iter().zip(deco_results.into_iter()) {
+        for (origin, out_opt) in expected_deco.into_iter().zip(deco_results) {
             let out = out_opt.expect("decoration origin solved");
             let local_frags = out.fragments_by_target.get(&(cx, cz)).cloned().unwrap_or_default();
             let declared = local_frags.len() as u32;
@@ -1049,7 +1052,7 @@ mod tests {
         let storage = Arc::new(InMemoryWorldStorage::default());
         let driver = Arc::new(MockThreeLayerDriver { fp: 0xDEAD_BEEF });
         let gen = Arc::new(MockDriverGenerator { driver });
-        let provider = WorldChunkProvider::new(storage.clone())
+        let provider = WorldChunkProvider::new(storage)
             .with_generator(gen)
             .with_generator_fingerprint(0xDEAD_BEEF);
 

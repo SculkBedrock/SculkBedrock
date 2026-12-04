@@ -1299,7 +1299,7 @@ mod tests {
         let column = dirty_column(&provider, key);
         assert_eq!(provider.dirty_bytes(), 0);
         assert_eq!(
-            executor.try_submit(MinecraftWorldId::random(), &provider, key, column.clone()),
+            executor.try_submit(MinecraftWorldId::random(), &provider, key, column),
             WritebackSubmit::Queued
         );
         let charged = provider.dirty_bytes();

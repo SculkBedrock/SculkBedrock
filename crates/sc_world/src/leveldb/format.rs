@@ -259,7 +259,7 @@ fn packed_indices_in_range(words: &[u32], bits: u8, palette_len: usize) -> bool 
         return false;
     }
     (0..SUBCHUNK_VOLUME).all(|index| {
-        read_packed_word(words, bits, index).map_or(false, |value| (value as usize) < palette_len)
+        read_packed_word(words, bits, index).is_some_and(|value| (value as usize) < palette_len)
     })
 }
 
@@ -681,7 +681,7 @@ fn persistent_bits(palette_len: usize) -> Option<u8> {
         bits += 1;
     }
     match bits {
-        1 | 2 | 3 | 4 | 5 | 6 => Some(bits),
+        1..=6 => Some(bits),
         7 | 8 => Some(8),
         9..=16 => Some(16),
         _ => None,

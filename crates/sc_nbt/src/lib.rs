@@ -271,6 +271,28 @@ impl SCNBTServer for Server {
     }
 }
 
+impl PartialEq for NbtValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Byte(a), Self::Byte(b)) => a == b,
+            (Self::Short(a), Self::Short(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Long(a), Self::Long(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Double(a), Self::Double(b)) => a.to_bits() == b.to_bits(),
+            (Self::ByteArray(a), Self::ByteArray(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::List(a), Self::List(b)) => a == b,
+            (Self::Compound(a), Self::Compound(b)) => a == b,
+            (Self::IntArray(a), Self::IntArray(b)) => a == b,
+            (Self::LongArray(a), Self::LongArray(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for NbtValue {}
+
 #[cfg(test)]
 mod clone_size_tests {
     use super::*;
@@ -306,25 +328,3 @@ mod clone_size_tests {
         assert_eq!(value.estimated_clone_heap_bytes(), usize::MAX);
     }
 }
-
-impl PartialEq for NbtValue {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Byte(a), Self::Byte(b)) => a == b,
-            (Self::Short(a), Self::Short(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) => a == b,
-            (Self::Long(a), Self::Long(b)) => a == b,
-            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-            (Self::Double(a), Self::Double(b)) => a.to_bits() == b.to_bits(),
-            (Self::ByteArray(a), Self::ByteArray(b)) => a == b,
-            (Self::String(a), Self::String(b)) => a == b,
-            (Self::List(a), Self::List(b)) => a == b,
-            (Self::Compound(a), Self::Compound(b)) => a == b,
-            (Self::IntArray(a), Self::IntArray(b)) => a == b,
-            (Self::LongArray(a), Self::LongArray(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for NbtValue {}

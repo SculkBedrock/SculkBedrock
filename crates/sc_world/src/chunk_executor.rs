@@ -818,8 +818,8 @@ fn worker_loop(
     loop {
         let target_limit = inner.target_worker_limit();
         let current = inner.current_workers.load(Ordering::Acquire);
-        if current > target_limit && current > inner.min_workers {
-            if inner.current_workers.compare_exchange(
+        if current > target_limit && current > inner.min_workers
+            && inner.current_workers.compare_exchange(
                 current,
                 current - 1,
                 Ordering::AcqRel,
@@ -827,7 +827,6 @@ fn worker_loop(
             ).is_ok() {
                 return;
             }
-        }
 
         let job = if is_core && inner.min_workers > 0 {
             match inner.rx.recv() {

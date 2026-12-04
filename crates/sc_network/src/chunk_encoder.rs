@@ -696,7 +696,7 @@ mod tests {
         let (result, _) = watch::channel(None);
         let job = EncodeJob {
             key,
-            column: column.clone(),
+            column: column,
             entry: Arc::new(EncodeEntry {
                 waiters: AtomicUsize::new(1),
                 result,

@@ -70,14 +70,10 @@ impl SCSocketAddr<'_> {
             SCSocketAddr::Str(addr) => addr.parse::<SocketAddr>().ok(),
             SCSocketAddr::String(addr) => {
                 if let Ok(addr) = addr.parse::<SocketAddr>() {
-                    Some(addr.clone())
+                    Some(addr)
                 } else {
                     if let Ok(mut addr) = addr.to_socket_addrs() {
-                        if let Some(v) = addr.next() {
-                            Some(v)
-                        } else {
-                            None
-                        }
+                        addr.next().map(|v| v)
                     } else {
                         None
                     }
@@ -445,7 +441,7 @@ impl Listener {
                             server_id: guid,
                         };
 
-                        trace!("[{}] Sent ({}) which is invalid RakNet protocol. Version is incompatible with server.", pk.protocol, to_address_token(*&origin));
+                        trace!("[{}] Sent ({}) which is invalid RakNet protocol. Version is incompatible with server.", pk.protocol, to_address_token(origin));
 
                         send_packet_to_socket(&socket, resp.into(), origin);
                         return LoopResult::Continue;
@@ -453,7 +449,7 @@ impl Listener {
 
                     trace!(
                         "[{}] Client requested Mtu Size: {}",
-                        to_address_token(*&origin),
+                        to_address_token(origin),
                         pk.mtu_size
                     );
 
@@ -462,7 +458,7 @@ impl Listener {
                     if pk.mtu_size != requested_mtu {
                         trace!(
                             "[{}] Client requested Mtu Size: {} which was clamped to {}",
-                            to_address_token(*&origin),
+                            to_address_token(origin),
                             requested_mtu,
                             pk.mtu_size
                         );
@@ -606,7 +602,7 @@ impl Listener {
                     LoopResult::Continue
                 }
                 _ => {
-                    trace!("[{}] Received invalid packet!", to_address_token(*&origin));
+                    trace!("[{}] Received invalid packet!", to_address_token(origin));
                     LoopResult::Continue
                 }
             }

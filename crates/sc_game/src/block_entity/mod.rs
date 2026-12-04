@@ -139,7 +139,18 @@ pub fn ensure_block_entity(
             ))
         }
     };
-    index.insert(world_id, pos, entity);
+    index.insert(world_id.clone(), pos, entity);
+    drop(index);
+    if let Some(map) = world.get_resource::<crate::world::GameWorldMap>() {
+        if let Some(game_world_id) = map.find_by_world(&world_id) {
+            let region = crate::region::region_of_world_pos(
+                game_world_id,
+                pos.0 as f32 + 0.5,
+                pos.2 as f32 + 0.5,
+            );
+            crate::region::ensure_entity_region(world, &entity, region);
+        }
+    }
     Some(entity)
 }
 

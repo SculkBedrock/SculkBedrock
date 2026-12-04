@@ -74,7 +74,7 @@ impl Writer for RawBatchPacket {
             }
             let packet_id = u16::from_be_bytes([packet_bytes[0], packet_bytes[1]]) as u32;
             let mut byte_writer = ByteWriter::new();
-            byte_writer.write_var_u32(packet_id | (0 << 10) | (0 << 12))?;
+            byte_writer.write_var_u32(packet_id)?;
             byte_writer.write(&packet_bytes[2..])?;
             buf.write_slice(byte_writer.as_slice())?;
         }

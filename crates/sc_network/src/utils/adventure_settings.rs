@@ -110,7 +110,6 @@ impl SCNetworkAdventureSettings for AdventureSettings {
         let (world, player) = self.world();
         let Some(connection) = world
             .get_component::<PlayerConnection>(&player)
-            .map(|connection| connection.clone())
         else {
             log::warn!(
                 "{}",
@@ -124,7 +123,6 @@ impl SCNetworkAdventureSettings for AdventureSettings {
         };
         let Some(client) = world
             .get_component::<MinecraftClient>(&player)
-            .map(|client| client.clone())
         else {
             log::warn!(
                 "{}",

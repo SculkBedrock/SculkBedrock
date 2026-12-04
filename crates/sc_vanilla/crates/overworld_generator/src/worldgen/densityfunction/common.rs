@@ -1164,19 +1164,12 @@ impl FlatCacheCell {
 /// 平面缓存的按区块单元表及复用的采样上下文。
 ///
 /// Per-chunk flat-cache cell table and the reusable sampling context.
+#[derive(Default)]
 struct FlatCacheState {
     context: MutableFunctionContext,
     cells: HashMap<i64, FlatCacheCell>,
 }
 
-impl Default for FlatCacheState {
-    fn default() -> Self {
-        Self {
-            context: MutableFunctionContext::new(),
-            cells: HashMap::new(),
-        }
-    }
-}
 
 /// 按区块缓存密度值、采样时将 Y 固定为 0 的缓存标记。
 ///

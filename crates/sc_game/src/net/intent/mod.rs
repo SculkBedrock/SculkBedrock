@@ -60,8 +60,8 @@ pub use item::{
 };
 pub use player::{
     MoveEntityAbsolute, MovePlayer, PlayerMoveMode, RemoveEntity, RespawnPlayer, SetEntityMotion,
-    SyncAirSupply, SyncGamemode, SyncPlayerSwimming, SyncSpawnAndTime, BeginDimensionTransition,
-    AbortDimensionTransition, FinishDimensionTransition,
+    SyncAirSupply, SyncFreezing, SyncGamemode, SyncOnFire, SyncPlayerSwimming, SyncSpawnAndTime,
+    BeginDimensionTransition, AbortDimensionTransition, FinishDimensionTransition,
 };
 
 
@@ -223,6 +223,14 @@ pub enum NetworkIntent {
     ///
     /// Sync player air supply and breathing state to the player and same-world viewers.
     SyncAirSupply(SyncAirSupply),
+    /// 同步实体着火标志（玩家及生物）。
+    ///
+    /// Sync entity on-fire flag (players and living mobs).
+    SyncOnFire(SyncOnFire),
+    /// 同步实体细雪冰冻强度（`0.0..=1.0`）。
+    ///
+    /// Sync entity powder-snow freezing strength (`0.0..=1.0`).
+    SyncFreezing(SyncFreezing),
     BeginDimensionTransition(BeginDimensionTransition),
     AbortDimensionTransition(AbortDimensionTransition),
     FinishDimensionTransition(FinishDimensionTransition),

@@ -131,7 +131,7 @@ pub fn build_igloo(out: &mut PieceCollector, ax: i32, ay: i32, az: i32) {
         for dz in -3..=3i32 {
             for dy in 0..=4i32 {
                 let r_sq = dx * dx + dz * dz + dy * dy;
-                if r_sq <= 12 && r_sq >= 7 {
+                if (7..=12).contains(&r_sq) {
                     out.set(ax + dx, ay + dy, az + dz, snow);
                 } else if r_sq < 7 && dy > 0 {
                     out.set(ax + dx, ay + dy, az + dz, air());

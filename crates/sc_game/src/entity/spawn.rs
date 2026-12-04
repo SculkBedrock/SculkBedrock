@@ -44,37 +44,14 @@ use crate::net::{IntentPublisher, IntentReliability, SpawnLivingEntity};
 /// Counting is an O(n) scan on a rare, human-triggered path (see
 /// [`living_entity_count`]) instead of a cached counter that would drift while the
 /// removal path does not exist yet.
-pub const MAX_SPAWNED_ENTITIES_PER_WORLD: usize = 1024;
-
-/// 未声明 `minecraft:health` 时使用的显示血量。
-///
-/// Display health used when `minecraft:health` is not declared.
-const DEFAULT_SPAWN_HEALTH: i32 = 20;
-
-/// 未声明 `minecraft:scale` 时使用的模型缩放。
-///
-/// Model scale used when `minecraft:scale` is not declared.
-const DEFAULT_SPAWN_SCALE: f32 = 1.0;
-
-/// 未声明 `minecraft:collision_box` 时使用的宽度（玩家宽度）。
-///
-/// Width used when `minecraft:collision_box` is not declared (player width).
-const DEFAULT_COLLISION_WIDTH: f32 = 0.6;
-
-/// 未声明 `minecraft:collision_box` 时使用的高度（玩家高度）。
-///
-/// Height used when `minecraft:collision_box` is not declared (player height).
-const DEFAULT_COLLISION_HEIGHT: f32 = 1.8;
-
-/// 眼睛相对身高的比例（与 `AddEntity` 元数据/相机无关，仅供 `PhysicsBody.base_offset`）。
-///
-/// Eye height relative to body height (for `PhysicsBody.base_offset` only).
-const EYE_HEIGHT_RATIO: f32 = 0.9;
-
-/// 默认重力加速度（格/tick²，与 [`PhysicsBody::default`] 一致）。
-///
-/// Default gravity (blocks/tick², matching [`PhysicsBody::default`]).
-const GRAVITY_PER_TICK: f32 = 0.08;
+// 生成默认值集中在 `crate::config::entity`；原路径通过 `pub use` 保留。
+// Spawn defaults live in `crate::config::entity`; the old path is preserved
+// through `pub use`.
+pub use crate::config::entity::MAX_SPAWNED_ENTITIES_PER_WORLD;
+use crate::config::entity::{
+    DEFAULT_COLLISION_HEIGHT, DEFAULT_COLLISION_WIDTH, DEFAULT_SPAWN_HEALTH, DEFAULT_SPAWN_SCALE,
+    EYE_HEIGHT_RATIO, GRAVITY_PER_TICK,
+};
 
 /// 生成来源：只影响门禁与调用方反馈，不进入网络载荷。
 ///
@@ -284,6 +261,16 @@ pub fn spawn_entity(
         // `try_spawn_entity` resolves first, so nothing was created.
         return Err(SpawnError::UnknownEntity(identifier));
     };
+    if let Some(map) = world.get_resource::<crate::world::GameWorldMap>() {
+        if let Some(game_world_id) = map.find_by_world(&request.world_id) {
+            let region = crate::region::region_of_world_pos(
+                game_world_id,
+                request.position.x,
+                request.position.z,
+            );
+            crate::region::ensure_entity_region(world, &entity, region);
+        }
+    }
     // Pack components are attached by the spawn call above: derive the physics body
     // and the authoritative health from them so behaviour stays data-driven.
     let physics = spawn_physics_body(world, &entity);
@@ -1285,7 +1272,7 @@ mod tests {
     fn backfilled_intro_reports_current_health() {
         use sc_packloader::definitions::attribute::EntityAttributes;
         let (world, mut outbox, world_id) = app_world(true);
-        let player = add_viewer(&world, &world_id, 700);
+        let _player = add_viewer(&world, &world_id, 700);
         let mob = spawn_with(&world, &mut outbox, &world_id, 0.5, 0.5);
         outbox.drain();
         let attributes = world

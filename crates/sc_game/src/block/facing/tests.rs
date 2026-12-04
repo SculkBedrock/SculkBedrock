@@ -304,7 +304,7 @@ fn orient_stairs_weirdo_and_upside() {
             &registry,
             "minecraft:oak_stairs",
             &[
-                ("upside_down_bit", bool_false.clone()),
+                ("upside_down_bit", bool_false),
                 ("weirdo_direction", BlockPropertyValue::Int(3)),
             ]
         )

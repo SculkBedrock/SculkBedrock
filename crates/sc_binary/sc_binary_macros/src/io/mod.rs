@@ -27,7 +27,7 @@ pub(crate) fn binary_encoder(input: TokenStream) -> TokenStream {
     };
 
     if err.is_empty() {
-        stream.into()
+        stream
     } else {
         err.into()
     }

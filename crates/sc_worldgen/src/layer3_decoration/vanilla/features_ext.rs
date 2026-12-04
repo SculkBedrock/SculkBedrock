@@ -310,11 +310,10 @@ pub fn huge_fungus(
             let corner = is_huge && dx.abs() == stem_radius && dz.abs() == stem_radius;
             for dy in 0..total_height {
                 let p = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
-                if is_replaceable(access, p, true) {
-                    if cfg.planted || !corner || rng.next_f32() < 0.1 {
+                if is_replaceable(access, p, true)
+                    && (cfg.planted || !corner || rng.next_f32() < 0.1) {
                         access.set(p.0, p.1, p.2, stem);
                     }
-                }
             }
         }
     }
@@ -1087,7 +1086,7 @@ pub fn root_system(
         for i in 1..=cfg.required_vertical_space_for_tree {
             let n = name_at(access, (wp.0, wp.1 + i, wp.2));
             let ok = matches!(n.as_str(), "minecraft:air" | "minecraft:cave_air")
-                || (i + 1 <= cfg.allowed_vertical_water_for_tree && n == "minecraft:water");
+                || (i < cfg.allowed_vertical_water_for_tree && n == "minecraft:water");
             if !ok {
                 space_ok = false;
                 break;
@@ -1203,7 +1202,7 @@ pub fn end_spike(
 
 fn default_end_spikes_seed0() -> [EndSpikeSpec; 10] {
     let mut rng = crate::random::LegacyRandom::new(0);
-    let key = (rng.next_i64() & 65535) as i64;
+    let key = rng.next_i64() & 65535;
     let mut key_rng = crate::random::LegacyRandom::new(key);
     let mut sizes = [0i32, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     for i in (1..10usize).rev() {
@@ -1405,15 +1404,14 @@ pub fn speleothem_cluster(
             for dy in -h..=h {
                 let p = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
                 let n = name_at(access, p);
-                if tags.contains("minecraft:dripstone_replaceable_blocks", &n) {
-                    if access.is_air(p.0, p.1 + 1, p.2) || access.is_air(p.0, p.1 - 1, p.2) {
+                if tags.contains("minecraft:dripstone_replaceable_blocks", &n)
+                    && (access.is_air(p.0, p.1 + 1, p.2) || access.is_air(p.0, p.1 - 1, p.2)) {
                         access.set(p.0, p.1, p.2, dripstone);
                         if access.is_air(p.0, p.1 - 1, p.2) && rng.next_f32() < 0.35 {
                             access.set(p.0, p.1 - 1, p.2, pointed);
                         }
                         any = true;
                     }
-                }
             }
         }
     }

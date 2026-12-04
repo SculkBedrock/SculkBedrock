@@ -138,7 +138,8 @@ pub(crate) fn try_ignite_nether_portal_with_spec(
             layer: 0,
             state: portal_state,
             cause: BlockChangeCause::Player(request.entity),
-            flags: update_flags::DEFAULT | update_flags::NO_GRAPHIC,
+            // 点火音由 `sound_cue` 单独发布：只抑制默认放置音，绝不抑制客户端重绘。
+            flags: update_flags::DEFAULT | update_flags::SILENT_PLACE,
         };
         let Some(req_id) = queue.try_push_with_expectation(change, exp) else {
             if first_req_id.is_none() {
@@ -246,7 +247,10 @@ pub fn try_use_portal_tool(
         layer: 0,
         state: filled_id,
         cause: BlockChangeCause::Player(request.entity),
-        flags: update_flags::DEFAULT | update_flags::NO_GRAPHIC,
+        // 末地之眼音效由 `SoundCue::EndPortalEyePlace` 单独发布，这里只需抑制默认
+        // `BlockPlace` 音。**不能**带 `NO_GRAPHIC`：那会让客户端跳过方块重绘，
+        // 框架虽已在服务端变成 `end_portal_eye_bit=true`，客户端却仍渲染成空框架。
+        flags: update_flags::DEFAULT | update_flags::SILENT_PLACE,
     };
 
     let Some(request_id) = queue.try_push_with_expectation(change, exp) else {

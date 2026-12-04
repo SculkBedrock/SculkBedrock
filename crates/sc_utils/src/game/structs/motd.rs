@@ -51,6 +51,6 @@ impl Motd {
             self.gamemode.as_str().to_string(),
             "1".to_string(),
         ];
-        props.join(";").into()
+        props.join(";")
     }
 }

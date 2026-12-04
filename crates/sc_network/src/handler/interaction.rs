@@ -552,7 +552,7 @@ mod tests {
             item_stack_request: None,
             pitch: 0.0,
             yaw: 0.0,
-            position: zero.clone(),
+            position: zero,
             move_vector_x: 0.0,
             move_vector_z: 0.0,
             head_yaw: 0.0,

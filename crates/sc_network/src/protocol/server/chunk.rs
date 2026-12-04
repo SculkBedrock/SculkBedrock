@@ -320,7 +320,7 @@ fn encode_subchunks(chunk: &Chunk, count: usize) -> Result<Vec<u8>, Error> {
         // Layer count is fixed at two.
         buf.write_u8(2)?;
         buf.write_i8(subchunk.index.y)?;
-        encode_storage(subchunk.layers.get(0), air, &mut buf)?;
+        encode_storage(subchunk.layers.first(), air, &mut buf)?;
         encode_storage(subchunk.layers.get(1), air, &mut buf)?;
     }
 
@@ -379,7 +379,7 @@ fn encode_packed_indices(indices: &[u16], bits: u8, buf: &mut ByteWriter) -> Res
             ))
         }
     };
-    let word_count = (SUBCHUNK_VOLUME + values_per_word - 1) / values_per_word;
+    let word_count = SUBCHUNK_VOLUME.div_ceil(values_per_word);
     let mask = (1u32 << bits) - 1;
     for word_index in 0..word_count {
         let mut word = 0u32;

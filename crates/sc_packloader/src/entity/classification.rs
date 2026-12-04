@@ -258,7 +258,7 @@ mod tests {
             return;
         }
         let mut entities: HashMap<String, crate::entity::MinecraftEntitySpawner> = HashMap::new();
-        let mut stack = vec![root.to_path_buf()];
+        let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;

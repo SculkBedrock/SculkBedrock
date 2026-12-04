@@ -547,7 +547,7 @@ pub(super) fn parse_states(
                     BlockJsonError::new(
                         pack,
                         file,
-                        &format!("{field}.{name}"),
+                        format!("{field}.{name}"),
                         "属性值应为 JSON 数组",
                     )
                 })?;
@@ -585,7 +585,7 @@ pub(super) fn parse_states(
             return Err(BlockJsonError::new(
                 pack,
                 file,
-                &format!("{field}.{name}"),
+                format!("{field}.{name}"),
                 "values 为空",
             ));
         }
@@ -595,7 +595,7 @@ pub(super) fn parse_states(
                 BlockJsonError::new(
                     pack,
                     file,
-                    &format!("{field}.{name}"),
+                    format!("{field}.{name}"),
                     "属性值应为布尔（byte）、整数（int）或字符串（string）",
                 )
             })?;
@@ -606,7 +606,7 @@ pub(super) fn parse_states(
             return Err(BlockJsonError::new(
                 pack,
                 file,
-                &format!("{field}.{name}"),
+                format!("{field}.{name}"),
                 format!(
                     "同一属性的值类型必须一致：期望 {:?}，遇到 {:?}",
                     nbt_type,
@@ -723,12 +723,12 @@ pub fn parse_block_file(
     for (i, v) in ids.iter().enumerate() {
         let n = v
             .as_u64()
-            .ok_or_else(|| BlockJsonError::new(pack, path, &format!("{ids_field}[{i}]"), "应为非负整数"))?;
+            .ok_or_else(|| BlockJsonError::new(pack, path, format!("{ids_field}[{i}]"), "应为非负整数"))?;
         if n > u32::MAX as u64 {
             return Err(BlockJsonError::new(
                 pack,
                 path,
-                &format!("{ids_field}[{i}]"),
+                format!("{ids_field}[{i}]"),
                 format!("{n} 超出 u32"),
             ));
         }
@@ -754,7 +754,7 @@ pub fn parse_block_file(
                 .get("condition")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    BlockJsonError::new(pack, path, &format!("{field}.condition"), "必填（字符串）")
+                    BlockJsonError::new(pack, path, format!("{field}.condition"), "必填（字符串）")
                 })?;
             let condition = parse_permutation_condition(
                 pack,

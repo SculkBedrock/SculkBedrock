@@ -493,7 +493,7 @@ pub fn find_best_instant<'a>(
 /// 事务选择使用的确定性平局决胜辅助函数。
 ///
 /// Deterministic tie-break helper used by transaction selection.
-pub fn sort_candidates<'a>(mut candidates: Vec<&'a CompiledRecipe>) -> Vec<&'a CompiledRecipe> {
+pub fn sort_candidates(mut candidates: Vec<&CompiledRecipe>) -> Vec<&CompiledRecipe> {
     candidates.sort_by(|a, b| {
         a.priority
             .cmp(&b.priority)

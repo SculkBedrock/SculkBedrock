@@ -684,7 +684,7 @@ fn player_spawn(world: World, mut event_reader: SCEventReader<PlayerSpawn>) {
                             transform.position = Position::new(pos.x, pos.y, pos.z);
                             transform.broadcasted_position = transform.position;
                         }
-                        world.add_component(&entity, world_id.clone());
+                        world.add_component(&entity, world_id);
                         if let Some(gw_id) = gw_id {
                             world.add_component(&entity, sc_game::world::PlayerGameWorld(gw_id));
                         }
@@ -728,7 +728,7 @@ fn player_spawn(world: World, mut event_reader: SCEventReader<PlayerSpawn>) {
                     nbt.insert("UUIDMost", NbtValue::Long(uuid.0 as i64));
 
                     //auto save
-                    debug!("Player({}) >> NBT Save", &client_data.display_name);
+                    debug!("Player({}) >> NBT Save", client_data.display_name);
 
                     // AdventureSettings::new re-locks client.data, so release the
                     // write guard first to avoid same-task reentrant deadlock.
@@ -762,7 +762,7 @@ fn player_spawn(world: World, mut event_reader: SCEventReader<PlayerSpawn>) {
                         world.add_component(&entity, adventure_settings);
                         debug!(
                             "Player({}) >> AdventureSettings component created",
-                            &display_name
+                            display_name
                         );
                     }
 
@@ -947,7 +947,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             // Before-spawn send order.
 
             // 0. VoxelShapes (sent before StartGame; empty registry = 4 bytes).
-            debug!("Player({}) >> Voxel Shapes", &client_data.display_name);
+            debug!("Player({}) >> Voxel Shapes", client_data.display_name);
             login_seq_delay().await;
             let _ = connection.send_packet(VoxelShapes::empty(), true).await;
 
@@ -973,7 +973,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 is_sounds_server_authoritative: true, // Server-authoritative sounds
                 ..Default::default()
             };
-            debug!("Player({}) >> Start Game", &client_data.display_name);
+            debug!("Player({}) >> Start Game", client_data.display_name);
             login_seq_delay().await;
             let _ = connection.send_packet(packet, true).await;
 
@@ -996,7 +996,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 .unwrap_or_default();
             debug!(
                 "Player({}) >> Item Component bytes={}",
-                &client_data.display_name,
+                client_data.display_name,
                 item_component_bytes.len()
             );
             login_seq_delay().await;
@@ -1016,7 +1016,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 .unwrap_or_default();
             debug!(
                 "Player({}) >> Available Entity Identifiers bytes={}",
-                &client_data.display_name,
+                client_data.display_name,
                 entity_identifiers_bytes.len()
             );
             login_seq_delay().await;
@@ -1034,7 +1034,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             // renders incorrectly.
             debug!(
                 "Player({}) >> Biome Definition List",
-                &client_data.display_name
+                client_data.display_name
             );
             let biome_definition_bytes = world
                 .get_resource_mut::<LoginPacketCache>()
@@ -1053,12 +1053,12 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 .await;
 
             // Sync attributes before AvailableCommands (before-spawn order).
-            debug!("Player({}) >> Update Attributes", &client_data.display_name);
+            debug!("Player({}) >> Update Attributes", client_data.display_name);
             login_seq_delay().await;
             if let Err(error) = client.sync_attributes().await {
                 debug!(
                     "Player({}) >> UpdateAttributes aborted: {:?}",
-                    &client_data.display_name, error
+                    client_data.display_name, error
                 );
                 return;
             }
@@ -1067,7 +1067,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             // creative content and the first-spawn phase.
             debug!(
                 "Player({}) >> Available Commands",
-                &client_data.display_name
+                client_data.display_name
             );
             let commands = world
                 .get_resource::<sc_command::registry::CommandRegistry>()
@@ -1092,7 +1092,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 // 5. SetSpawnPosition
                 debug!(
                     "Player({}) >> Set Spawn Position",
-                    &client_data.display_name
+                    client_data.display_name
                 );
                 // Spawn at the player position (surface); the sanitized spawn
                 // sentinel (SpawnY=32767) would clamp to the world top and spawn
@@ -1118,7 +1118,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                     .await;
 
                 // 6. SetTime
-                debug!("Player({}) >> Set Time", &client_data.display_name);
+                debug!("Player({}) >> Set Time", client_data.display_name);
                 login_seq_delay().await;
                 let _ = connection
                     .send_packet(
@@ -1130,7 +1130,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                     .await;
 
                 // 7. SetDifficulty
-                debug!("Player({}) >> Set Difficulty", &client_data.display_name);
+                debug!("Player({}) >> Set Difficulty", client_data.display_name);
                 login_seq_delay().await;
                 let _ = connection
                     .send_packet(
@@ -1144,7 +1144,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 // 8. SetCommandsEnabled
                 debug!(
                     "Player({}) >> Set Commands Enabled",
-                    &client_data.display_name
+                    client_data.display_name
                 );
                 login_seq_delay().await;
                 let _ = connection
@@ -1159,7 +1159,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 // 9. AdventureSettings (UpdateAbilities + UpdateAdventureSettings).
                 debug!(
                     "Player({}) >> Adventure Settings (UpdateAbilities + UpdateAdventureSettings)",
-                    &client_data.display_name
+                    client_data.display_name
                 );
                 let Some(adventure_settings) = world.get_component::<AdventureSettings>(&entity)
                 else {
@@ -1180,7 +1180,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 // 10. GameRulesChanged
                 debug!(
                     "Player({}) >> Game Rules Changed",
-                    &client_data.display_name
+                    client_data.display_name
                 );
                 login_seq_delay().await;
                 let _ = connection
@@ -1193,7 +1193,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                     .await;
 
                 // 11. PlayerList (send the joining player as an ADD entry).
-                debug!("Player({}) >> Player List", &client_data.display_name);
+                debug!("Player({}) >> Player List", client_data.display_name);
                 let connection_data = connection.get_data();
                 login_seq_delay().await;
                 let _ = connection
@@ -1222,14 +1222,14 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             // the second full sync in first spawn).
             debug!(
                 "Player({}) >> Inventory sync (before creative)",
-                &client_data.display_name
+                client_data.display_name
             );
             login_seq_delay().await;
             let _ = crate::handler::first_spawn::send_full_player_inventory(&world, entity).await;
 
             // 13. CreativeContent (constant packet: shared bytes) listing block
             // items from the item registry (empty when the registry is empty).
-            debug!("Player({}) >> Creative Content", &client_data.display_name);
+            debug!("Player({}) >> Creative Content", client_data.display_name);
             let creative_bytes = world
                 .get_resource_mut::<LoginPacketCache>()
                 .map(|mut cache| {
@@ -1248,14 +1248,14 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             let _ = connection.send_raw_packet(creative_bytes, true).await;
             debug!(
                 "Player({}) >> Creative Content sent ({creative_bytes_len} bytes, cached)",
-                &client_data.display_name
+                client_data.display_name
             );
 
             // 16. SetEntityData (send entity metadata). Must carry default
             // metadata: DATA_AIR/MAX_AIR_SUPPLY=300 (full air),
             // DATA_FLAGS(0)=0; empty metadata leaves air_supply at 0 so the
             // client keeps showing the air bubbles.
-            debug!("Player({}) >> Set Entity Data", &client_data.display_name);
+            debug!("Player({}) >> Set Entity Data", client_data.display_name);
             // Metadata built via EntityMetadataExt (set_flag/set_* helpers).
             use crate::protocol::server::entity_metadata::{
                 EntityFlags as F, EntityKeys as K, EntityMetadataExt as _,
@@ -1284,7 +1284,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             let send_result = connection
                 .send_packet(
                     SetEntityData {
-                        entity_runtime_id: entity_id as u64,
+                        entity_runtime_id: entity_id,
                         metadata,
                         frame: 0,
                     },
@@ -1305,21 +1305,21 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             // Send modern client registries before the chunk request phase.
             // Empty registries use the same typed serializers and stay valid
             // for a vanilla world.
-            debug!("Player({}) >> Trim Data", &client_data.display_name);
+            debug!("Player({}) >> Trim Data", client_data.display_name);
             login_seq_delay().await;
             let _ = connection.send_packet(TrimData::default(), true).await;
 
-            debug!("Player({}) >> Player Fog", &client_data.display_name);
+            debug!("Player({}) >> Player Fog", client_data.display_name);
             login_seq_delay().await;
             let _ = connection.send_packet(PlayerFog::empty(), true).await;
 
-            debug!("Player({}) >> Camera Presets", &client_data.display_name);
+            debug!("Player({}) >> Camera Presets", client_data.display_name);
             login_seq_delay().await;
             let _ = connection.send_packet(CameraPresets::vanilla(), true).await;
 
             debug!(
                 "Player({}) >> Camera Aim Assist Presets",
-                &client_data.display_name
+                client_data.display_name
             );
             login_seq_delay().await;
             let _ = connection
@@ -1335,7 +1335,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
 
             debug!(
                 "Player({}) >> Login sequence complete",
-                &client_data.display_name
+                client_data.display_name
             );
         });
         if let Some(mut manager) = manager_world.get_resource_mut::<ConnectionThreadManager>() {

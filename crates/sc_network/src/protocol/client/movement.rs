@@ -414,7 +414,7 @@ fn read_optional_legacy_pair(buf: &mut ByteReader) -> Result<bool, Error> {
     if !buf.read_bool()? {
         return Ok(false);
     }
-    Ok(buf.read_bool()?)
+    buf.read_bool()
 }
 
 /// 读取玩家方块操作列表，条目数量超过上限时拒绝。

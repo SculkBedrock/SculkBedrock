@@ -125,7 +125,7 @@ fn load_and_commit_chest_slots() {
     assert_eq!(initial_double.len(), 54);
 
     // Commit changes into double chest
-    let mut modified = initial_double.clone();
+    let mut modified = initial_double;
     modified[0] = ItemStack::new(10, 64);
     modified[27] = ItemStack::new(20, 32);
 

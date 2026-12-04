@@ -101,6 +101,12 @@ impl PackerDecoder {
         if let Some(batch_plain) = data.get(1..) {
             dump::record_wire("in", None, "batch_plain", batch_plain, "uncompressed");
         }
-        Ok(T::read(&mut ByteReader::from(data)).map_err(PacketEncryptionError::packet_read)?)
+        T::read(&mut ByteReader::from(data)).map_err(PacketEncryptionError::packet_read)
+    }
+}
+
+impl Default for PackerDecoder {
+    fn default() -> Self {
+        Self::new()
     }
 }

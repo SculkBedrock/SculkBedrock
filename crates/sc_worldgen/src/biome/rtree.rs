@@ -7,14 +7,15 @@ const QUANTIZE_SCALE: f32 = 10_000.0;
 
 /// 定点量化坐标（与 Java `Climate.quantizeCoord` 对齐）。
 #[inline]
-pub fn quantize_coord(val: f32) -> i64 {
-    (val * QUANTIZE_SCALE) as i64
+pub fn quantize_coord(val: f32) -> i32 {
+    let q = val * QUANTIZE_SCALE;
+    q.clamp(i32::MIN as f32, i32::MAX as f32) as i32
 }
 
 /// 采样查询点（7 维仅使用前 6 个气候通道 `T, H, C, E, D, W`）。
 #[derive(Clone, Copy, Debug)]
 pub struct TargetPoint {
-    pub coords: [i64; 6],
+    pub coords: [i32; 6],
 }
 
 impl TargetPoint {
@@ -47,17 +48,32 @@ pub struct ResolvedBiome {
     pub bedrock_id: u32,
 }
 
+/// 量化超立方体（6 个气候通道 + 预烘焙 offset 维度）。
+///
+/// 坐标量级为 `气候值 × 10_000`（实际包内约 `±2×10⁴`），`i32` 足够容纳；
+/// 距离仍在 `i64` 中累加以避免 `d²` 溢出。相比 `[i64; 7]` 双数组（120 B），
+/// 该布局把每个树节点压到约一半，显著减少 6D 最近邻遍历的缓存行流量。
 #[derive(Clone, Copy, Debug)]
 pub struct QuantizedBox {
-    min: [i64; 7],
-    max: [i64; 7],
+    min: [i32; 6],
+    max: [i32; 6],
+    /// 第 7 维（offset）区间：参与建树排序与尺寸度量，但不参与逐点距离（已烘焙为 `offset_sq`）。
+    off_min: i32,
+    off_max: i32,
     /// Precomputed squared distance of dimension 6 (offset) to target 0.
-    offset_sq: i64,
+    offset_sq: i32,
+}
+
+/// 量化到 `i32`（真实包内远未触及边界；超出则饱和，不会静默回绕）。
+#[inline]
+fn quantize_i32(v: f64) -> i32 {
+    let q = (v * f64::from(QUANTIZE_SCALE)).round();
+    q.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 impl QuantizedBox {
     #[inline]
-    fn compute_offset_sq(min6: i64, max6: i64) -> i64 {
+    fn compute_offset_sq(min6: i32, max6: i32) -> i32 {
         let off_d = if 0 > max6 {
             -max6
         } else if 0 < min6 {
@@ -69,9 +85,9 @@ impl QuantizedBox {
     }
 
     pub fn from_cube(p: &ClimateHyperCube) -> Self {
-        let q = |iv: ParameterInterval| -> (i64, i64) {
-            let a = (f64::from(iv.min) * f64::from(QUANTIZE_SCALE)).round() as i64;
-            let b = (f64::from(iv.max) * f64::from(QUANTIZE_SCALE)).round() as i64;
+        let q = |iv: ParameterInterval| -> (i32, i32) {
+            let a = quantize_i32(f64::from(iv.min));
+            let b = quantize_i32(f64::from(iv.max));
             if a <= b { (a, b) } else { (b, a) }
         };
         let (t0, t1) = q(p.temperature);
@@ -80,10 +96,12 @@ impl QuantizedBox {
         let (e0, e1) = q(p.erosion);
         let (d0, d1) = q(p.depth);
         let (w0, w1) = q(p.weirdness);
-        let off = (f64::from(p.offset) * f64::from(QUANTIZE_SCALE)).round() as i64;
+        let off = quantize_i32(f64::from(p.offset));
         Self {
-            min: [t0, h0, c0, e0, d0, w0, off],
-            max: [t1, h1, c1, e1, d1, w1, off],
+            min: [t0, h0, c0, e0, d0, w0],
+            max: [t1, h1, c1, e1, d1, w1],
+            off_min: off,
+            off_max: off,
             offset_sq: Self::compute_offset_sq(off, off),
         }
     }
@@ -94,16 +112,20 @@ impl QuantizedBox {
 
     #[inline]
     fn hull(a: Self, b: Self) -> Self {
-        let mut min = [0i64; 7];
-        let mut max = [0i64; 7];
-        for i in 0..7 {
+        let mut min = [0i32; 6];
+        let mut max = [0i32; 6];
+        for i in 0..6 {
             min[i] = a.min[i].min(b.min[i]);
             max[i] = a.max[i].max(b.max[i]);
         }
+        let off_min = a.off_min.min(b.off_min);
+        let off_max = a.off_max.max(b.off_max);
         Self {
             min,
             max,
-            offset_sq: Self::compute_offset_sq(min[6], max[6]),
+            off_min,
+            off_max,
+            offset_sq: Self::compute_offset_sq(off_min, off_max),
         }
     }
 
@@ -111,24 +133,34 @@ impl QuantizedBox {
     /// precomputed `offset_sq` and unrolled branchless clamping.
     #[inline(always)]
     pub fn distance_sq(&self, target: &TargetPoint) -> i64 {
-        let mut sum = self.offset_sq;
+        let mut sum = i64::from(self.offset_sq);
         for i in 0..6 {
             let v = target.coords[i];
             let hi = v - self.max[i];
             let lo = self.min[i] - v;
             let d = if hi > 0 { hi } else if lo > 0 { lo } else { 0 };
-            sum = sum.wrapping_add(d.wrapping_mul(d));
+            sum = sum.wrapping_add(i64::from(d).wrapping_mul(i64::from(d)));
         }
         sum
+    }
+
+    /// 第 `dim` 维区间中点（`dim == 6` 为 offset 维度）。
+    #[inline]
+    fn mid_of(&self, dim: usize) -> i64 {
+        if dim == 6 {
+            (i64::from(self.off_min) + i64::from(self.off_max)) >> 1
+        } else {
+            (i64::from(self.min[dim]) + i64::from(self.max[dim])) >> 1
+        }
     }
 
     #[inline]
     fn size_metric(&self) -> i128 {
         let mut sum = 0i128;
-        for i in 0..7 {
+        for i in 0..6 {
             sum += i128::from((self.max[i] - self.min[i]).abs());
         }
-        sum
+        sum + i128::from((self.off_max - self.off_min).abs())
     }
 }
 
@@ -304,8 +336,8 @@ fn sort_nodes(nodes: &[RTreeNode], slice: &mut [usize], start_dim: usize, absolu
         let b = node_bounds(nodes, ib);
         for d in 0..7usize {
             let dim = (start_dim + d) % 7;
-            let ca = i64::midpoint(a.min[dim], a.max[dim]);
-            let cb = i64::midpoint(b.min[dim], b.max[dim]);
+            let ca = a.mid_of(dim);
+            let cb = b.mid_of(dim);
             let va = if absolute { ca.abs() } else { ca };
             let vb = if absolute { cb.abs() } else { cb };
             let ord = va.cmp(&vb);
@@ -351,7 +383,7 @@ fn build_recursive(nodes: &mut Vec<RTreeNode>, slice: &mut [usize]) -> usize {
             let b = node_bounds(nodes, idx);
             let mut total = 0i64;
             for dim in 0..7usize {
-                total += i64::midpoint(b.min[dim], b.max[dim]).abs();
+                total += b.mid_of(dim).abs();
             }
             total
         });
@@ -389,7 +421,7 @@ fn build_recursive(nodes: &mut Vec<RTreeNode>, slice: &mut [usize]) -> usize {
 
     best_buckets.sort_by_key(|bucket| {
         let space = build_bounds(nodes, bucket);
-        i64::midpoint(space.min[best_dim], space.max[best_dim]).abs()
+        space.mid_of(best_dim).abs()
     });
 
     let mut children = Vec::with_capacity(best_buckets.len());

@@ -7,6 +7,7 @@ use super::{
     block_snapshot, block_snapshot_layer, face_offset, in_reach, is_creative, runtime_id_of,
     BlockPlacementReservations, PlaceBlockRequest,
 };
+use crate::block::capabilities::BlockCapabilities;
 use crate::block::update::fluid::{can_flow_into_l0, liquid_props_of, liquid_runtime_for_depth};
 use crate::net::{
     IntentPublisher, NetworkOutbox, ParticleCue, PendingConnectionFaults,
@@ -147,29 +148,19 @@ pub(super) fn use_place_block(
         request.position.z + dz,
     );
 
-    let is_replaceable_non_liquid = |state: BlockRuntimeId| {
+    let caps = BlockCapabilities::new(&block_registry, &flags_table);
+    let can_replace = |state: BlockRuntimeId| {
         if state == air {
             return true;
         }
-        if let Some(dense) = block_registry.by_runtime_id(state) {
-            if !flags_table.is_empty() {
-                let liquid = flags_table.has(dense, flags::LIQUID);
-                if flags_table.has(dense, flags::IS_AIR) {
-                    return true;
-                }
-                if flags_table.has(dense, flags::REPLACEABLE) {
-                    return !liquid || spec.allow_replace_liquid;
-                }
-                return liquid && spec.allow_replace_liquid;
-            }
-        }
-        false
+        caps.can_replace_with_placement(state, spec.allow_replace_liquid)
+            .unwrap_or(false)
     };
 
     let target_pos = match spec.target {
         UsePlaceTargetMode::Auto => {
             if block_snapshot(&manager, &world_id, &request.position)
-                .is_some_and(|exp| is_replaceable_non_liquid(exp.state) && exp.state != air)
+                .is_some_and(|exp| can_replace(exp.state) && exp.state != air)
             {
                 request.position
             } else {
@@ -191,7 +182,7 @@ pub(super) fn use_place_block(
         publish_resync(world, &mut publisher, &request.entity);
         return true;
     };
-    if !is_replaceable_non_liquid(target_exp.state) {
+    if !can_replace(target_exp.state) {
         publish_resync(world, &mut publisher, &request.entity);
         return true;
     }
@@ -202,13 +193,7 @@ pub(super) fn use_place_block(
             if exp.state == air {
                 return false;
             }
-            if let Some(dense) = block_registry.by_runtime_id(exp.state) {
-                if !flags_table.is_empty() {
-                    return flags_table.has(dense, flags::SOLID)
-                        && !flags_table.has(dense, flags::LIQUID);
-                }
-            }
-            true
+            caps.is_solid_non_liquid(exp.state).unwrap_or(true)
         });
         if !below_solid {
             publish_resync(world, &mut publisher, &request.entity);
@@ -267,8 +252,10 @@ pub(super) fn use_place_block(
         None => (None, false),
     };
 
+    // 组件声明了专属音效时只抑制默认放置音（内部位 `SILENT_PLACE`），
+    // 客户端仍必须收到一次正常的图形更新，否则方块状态到位但模型不刷新。
     let flags_bits = if sound_cue.is_some() {
-        update_flags::DEFAULT | update_flags::NO_GRAPHIC
+        update_flags::DEFAULT | update_flags::SILENT_PLACE
     } else {
         update_flags::DEFAULT
     };
@@ -625,7 +612,7 @@ pub(crate) fn apply_slot_swap_or_consume(
     let changed_slots: Vec<usize>;
     match result_item_name {
         None => {
-            snapshots.push((slot, held.clone()));
+            snapshots.push((slot, held));
             let _reserved = inventory.reserve_one(slot)?;
             changed_slots = vec![slot];
         }

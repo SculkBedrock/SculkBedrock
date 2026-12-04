@@ -31,16 +31,16 @@ use sc_world::storage::ChunkKey;
 use crate::damage::apply::Dead;
 use crate::net::{HurtEntity, IntentPublisher, NetworkOutbox, SyncAirSupply, SyncHealth};
 
-/// 氧气默认上限（300 ticks = 15 秒 = 10 颗气泡）。
-pub const DEFAULT_MAX_AIR: f32 = 300.0;
-/// 氧气在空气或气泡柱中的每 tick 恢复速率。
-pub const AIR_RECOVERY_PER_TICK: f32 = 5.0;
-/// 氧气耗尽后的溺水伤害触发间隔（20 ticks = 1 秒）。
-pub const DROWNING_INTERVAL_TICKS: u8 = 20;
-/// 每次溺水伤害点数（2.0 = 1 颗心）。
-pub const DROWNING_DAMAGE: f32 = 2.0;
-/// 网络同步限流阈值（氧气变化累计达到此 ticks 时触发一次同步）。
-pub const AIR_SYNC_THRESHOLD_TICKS: i16 = 20;
+// 氧气调参集中在 `crate::config::vitals`；原路径通过 `pub use` 保留。
+// Oxygen tuning lives in `crate::config::vitals`; the old paths are preserved
+// through `pub use`.
+pub use crate::config::vitals::{
+    AIR_RECOVERY_PER_TICK, AIR_SYNC_THRESHOLD_TICKS, DEFAULT_MAX_AIR, DROWNING_DAMAGE,
+    DROWNING_INTERVAL_TICKS,
+};
+use crate::config::vitals::{
+    EYE_HEIGHT_STANDING_RATIO, EYE_HEIGHT_SWIMMING_RATIO, SWIMMING_HEIGHT_THRESHOLD,
+};
 
 /// 仅服务端使用的玩家氧气与溺水阶段计时器。
 ///
@@ -93,7 +93,11 @@ pub fn is_head_submerged_in_drowning_water(
     let bz = pos.z.floor() as i32;
     // Eye/head level: if player is swimming/crawling (height < 1.0), eye is ~0.4;
     // otherwise standing (height ~ 1.8), eye is ~1.62 (or 0.85 * height).
-    let eye_offset = if height < 1.0 { 0.4 * height } else { 0.85 * height };
+    let eye_offset = if height < SWIMMING_HEIGHT_THRESHOLD {
+        EYE_HEIGHT_SWIMMING_RATIO * height
+    } else {
+        EYE_HEIGHT_STANDING_RATIO * height
+    };
     let head_y = (pos.y + eye_offset).floor() as i32;
 
     let dimension = minecraft_world.storage_dimension_id();
@@ -225,8 +229,7 @@ pub fn tick_oxygen(
                     }
                 }
                 if fatal {
-                    world.remove_component::<Dead>(entity);
-                    world.add_component(entity, Dead(true));
+                    crate::ecs_ext::replace_component(world, entity, Dead(true));
                     publisher.publish(SyncHealth {
                         entity_id: runtime_id,
                     });
@@ -286,7 +289,16 @@ pub fn tick_oxygen(
 /// 每 tick 氧气与溺水系统驱动（在 `sc_ecs::schedule::Update` 中运行）。
 pub fn oxygen_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
     let mut publisher = IntentPublisher::new(&mut outbox);
-    for entity in world.entities_with_component::<sc_entity::MinecraftEntityId>() {
+    oxygen_tick_in_region(&world, None, &mut publisher);
+}
+
+/// 供 `BoundedRegionScheduler` 与兼容模式复用的区域过滤版氧气与溺水系统。
+pub fn oxygen_tick_in_region(
+    world: &World,
+    region: Option<crate::region::RegionId>,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    for entity in crate::region::entities_in_region::<sc_entity::MinecraftEntityId>(world, region) {
         let Some(actor) = world.get_component::<sc_entity::MinecraftEntityId>(&entity) else {
             continue;
         };
@@ -298,7 +310,7 @@ pub fn oxygen_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
         {
             continue;
         }
-        tick_oxygen(&world, &entity, actor.0, &mut publisher);
+        tick_oxygen(world, &entity, actor.0, publisher);
     }
 }
 

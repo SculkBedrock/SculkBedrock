@@ -742,7 +742,7 @@ mod tests {
         let ticket = SubmissionTicket::new(key, owner.epoch, 0, 0, 1);
         owner.mailbox.send(WorkerSubmission::BasePrepared {
             ticket,
-            snapshot: snapshot.clone(),
+            snapshot,
         }).unwrap();
 
         let events = owner.process_mailbox().unwrap();
@@ -818,7 +818,7 @@ mod tests {
                 chunk_x: 0,
                 chunk_z: 0,
                 assembly_digest: 0xbeef,
-                column: col.clone(),
+                column: col,
             },
             certificate: cert,
         }).unwrap();

@@ -200,12 +200,9 @@ pub fn compile_mining(
         }
     }
     // Efficiency (only efficiency; unknown keys already rejected in packloader; see efficiency_bonus for the formula).
-    let efficiency = match mining.enchantments.get("minecraft:efficiency") {
-        None => None,
-        Some(r) => Some(EfficiencyCompiled {
+    let efficiency = mining.enchantments.get("minecraft:efficiency").map(|r| EfficiencyCompiled {
             max_level: r.max_level,
-        }),
-    };
+        });
     if mining.enchantments.len() > 1 {
         return Err(bad(
             pack_id,
@@ -393,7 +390,7 @@ pub fn compile_drops_from_loot(
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| efield(i, "item 条目缺 name".to_string()))?;
             if item.len() > budgets.max_identifier_len {
-                return Err(efield(i, format!("name 过长")));
+                return Err(efield(i, "name 过长".to_string()));
             }
             if !item_exists(item) {
                 return Err(efield(i, format!("掉落物品 {item:?} 不在当前版本包物品注册表中")));

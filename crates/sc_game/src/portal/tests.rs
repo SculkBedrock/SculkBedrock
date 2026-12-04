@@ -21,8 +21,8 @@ use sc_block::registry::BlockStateRegistry;
 use sc_block::state::BlockComponentFlags;
 use sc_block::update::{BlockTickClock, BlockUpdateQueue, BlockUpdateStats};
 use sc_block::write::{
-    apply_block_changes, BlockChange, BlockChangeCause, BlockChangeQueue, BlockChangeResult,
-    BlockChanged, BlockChangedQueue, PendingBlockChangeLoads,
+    apply_block_changes, update_flags, BlockChange, BlockChangeCause, BlockChangeQueue,
+    BlockChangeResult, BlockChanged, BlockChangedQueue, PendingBlockChangeLoads,
 };
 use sc_ecs::entity::EntityId;
 use sc_ecs::event::reader::ManualEventReader;
@@ -389,7 +389,7 @@ fn mount_trio_worlds(
     ow_data.spawn_y = 65;
     ow_data.spawn_z = -8;
     let ow = MinecraftWorld::new(
-        ow_id.clone(),
+        ow_id,
         "world".to_string(),
         std::path::PathBuf::from("world"),
         ow_data,
@@ -401,7 +401,7 @@ fn mount_trio_worlds(
     n_data.world_type = Some(WorldType::TheNether);
     let n_dim = dim_nether(nether_policy_override.unwrap_or(8.0));
     let nether = MinecraftWorld::new(
-        nether_id.clone(),
+        nether_id,
         "world_nether".to_string(),
         std::path::PathBuf::from("world"),
         n_data,
@@ -412,7 +412,7 @@ fn mount_trio_worlds(
     let mut e_data = MinecraftWorldData::default();
     e_data.world_type = Some(WorldType::TheEnd);
     let end = MinecraftWorld::new(
-        end_id.clone(),
+        end_id,
         "world_the_end".to_string(),
         std::path::PathBuf::from("world"),
         e_data,
@@ -895,7 +895,7 @@ fn nether_portal_8_to_1_scaling_policy_override_and_worker_portal_creation() {
     let mgr = world.get_resource::<MinecraftWorldManager>().unwrap();
     let nether = mgr.get_world(&nether_id).unwrap();
     let mut refreshed_chunks = HashMap::new();
-    for (&cpos, _) in &chunks {
+    for &cpos in chunks.keys() {
         refreshed_chunks.insert(
             cpos,
             nether.chunk_provider.cached_chunk(nether.chunk_key(cpos)).unwrap(),
@@ -1015,7 +1015,7 @@ fn player_portal_charge_80_ticks_creative_1_tick_and_exit_clearance_prevents_loo
     world.send_event(TransferReceipt {
         operation_id: 99,
         entity: surv,
-        target_space_id: nether_id.clone(),
+        target_space_id: nether_id,
         outcome: TransferOutcome::Succeeded,
     });
     for _ in 0..100 {
@@ -1187,6 +1187,84 @@ fn end_portal_eye_insertion_rotation_validation_activation_and_break() {
     }
 }
 
+/// 回归：末地之眼写入必须向客户端下发一次**可见**的方块更新。
+///
+/// 早期实现为了抑制默认 `BlockPlace` 音，把 `NO_GRAPHIC` 当成"已有专属音效"的
+/// 内部标记一起写进 `BlockChange.flags`。该位同时会被发到客户端，客户端据此
+/// 跳过方块重绘：服务端框架已变成 `end_portal_eye_bit=true`、音效也正常播放，
+/// 但画面里的框架仍是没有眼睛的空框架（直到该区段因别的原因重建网格）。
+#[test]
+fn end_portal_eye_placement_broadcasts_visible_block_update() {
+    let (world, palette, _, ender_eye_id) = build_portal_test_world();
+    let (ow_id, _, _) = mount_trio_worlds(&world, None);
+    cache_chunk(&world, &ow_id, ChunkPosition::new(0, 0), Some(9), palette.obsidian);
+
+    let frame_pos = BlockPosition::new(8, 12, 8);
+    let empty = palette
+        .end_portal_frame_id(false, FrameFacing::North)
+        .expect("empty frame state");
+    let filled = palette
+        .end_portal_frame_id(true, FrameFacing::North)
+        .expect("eye-filled frame state");
+    write_cached_block(&world, &ow_id, frame_pos, empty);
+
+    let player = spawn_test_player(&world, &ow_id, Position::new(8.5, 13.0, 8.5), Gamemode::Survival);
+    let inv = world.get_component::<PlayerInventory>(&player).unwrap();
+    inv.set(0, ItemStack::new(ender_eye_id, 1));
+    assert!(inv.set_selected_slot(0));
+
+    let mut sys = PortalTestSystems::new();
+    world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: frame_pos,
+        face: 1,
+        hotbar_slot: 0,
+        item_id: ender_eye_id as i32,
+        click_y: 1.0,
+    });
+    sys.step_block_pipeline(&world);
+    sys.step_block_pipeline(&world);
+
+    assert_eq!(
+        read_cached_block(&world, &ow_id, frame_pos),
+        Some(filled),
+        "服务端必须写入带眼睛的框架状态"
+    );
+
+    let intents = world.get_resource_mut::<NetworkOutbox>().unwrap().drain();
+    let update = intents
+        .iter()
+        .find_map(|intent| match intent {
+            NetworkIntent::UpdateBlock(u)
+                if u.x == frame_pos.x && u.y == frame_pos.y && u.z == frame_pos.z =>
+            {
+                Some(u)
+            }
+            _ => None,
+        })
+        .expect("放入末地之眼后必须广播该框架的 UpdateBlock");
+
+    assert_eq!(
+        update.runtime_id, filled.0,
+        "客户端必须收到 end_portal_eye_bit=true 的运行时状态"
+    );
+    assert_ne!(
+        update.flags & update_flags::NETWORK,
+        0,
+        "缺少 NETWORK 位则不会真正下发"
+    );
+    assert_eq!(
+        update.flags & update_flags::NO_GRAPHIC,
+        0,
+        "玩法写入不得携带 NO_GRAPHIC：客户端会跳过重绘，框架看起来仍是空框架"
+    );
+    assert_eq!(
+        update.flags & update_flags::SILENT_PLACE,
+        0,
+        "内部标记不得泄漏到线上 flags"
+    );
+}
+
 #[test]
 fn end_portal_entry_builds_5x5_obsidian_platform_and_exit_resolves_respawn() {
     let (world, palette, _, _) = build_portal_test_world();
@@ -1259,7 +1337,7 @@ fn end_portal_entry_builds_5x5_obsidian_platform_and_exit_resolves_respawn() {
 
     // End -> Overworld return resolves player's RespawnAnchor!
     world.remove_component::<MinecraftWorldId>(&player);
-    world.add_component(&player, end_id.clone());
+    world.add_component(&player, end_id);
     {
         let state = world.get_component::<PortalPlayerState>(&player).unwrap();
         let mut g = state.inner.write();
@@ -1800,7 +1878,7 @@ fn item_drop_portal_transit_respects_policy_waiting_commit_cooldown_and_capacity
     let mut queued = false;
     for _ in 0..80 {
         sys.transit.run(&world);
-        if world.get_resource::<BlockChangeQueue>().unwrap().len() > 0 {
+        if !world.get_resource::<BlockChangeQueue>().unwrap().is_empty() {
             queued = true;
             break;
         }

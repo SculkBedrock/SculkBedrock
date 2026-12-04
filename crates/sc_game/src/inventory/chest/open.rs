@@ -262,8 +262,8 @@ pub fn chest_viewer_count(
         if let Some(open) = world.get_component::<ContainerOpen>(&entity) {
             if let Some((w_id, c_pos, c_paired)) = open.chest_info() {
                 if &w_id == world_id {
-                    let matches_primary = c_pos == pos || paired.map_or(false, |p| c_pos == p);
-                    let matches_paired = c_paired.map_or(false, |cp| cp == pos || paired.map_or(false, |p| cp == p));
+                    let matches_primary = c_pos == pos || (paired == Some(c_pos));
+                    let matches_paired = c_paired.is_some_and(|cp| cp == pos || (paired == Some(cp)));
                     if matches_primary || matches_paired {
                         count += 1;
                     }

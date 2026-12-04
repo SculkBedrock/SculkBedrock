@@ -194,9 +194,9 @@ mod tests {
             .expect("matching descriptor admitted");
 
         // 3. Installing mismatched descriptor refuses with unsupported error
-        let mut bad_desc = desc.clone();
+        let mut bad_desc = desc;
         bad_desc.seed = 999;
-        let err = match WorldChunkProvider::new(storage.clone())
+        let err = match WorldChunkProvider::new(storage)
             .with_generator_and_descriptor(generator, bad_desc, 0)
         {
             Ok(_) => panic!("mismatched descriptor must be refused"),
@@ -534,7 +534,7 @@ mod tests {
                 provider
                     .ensure_chunk(key, -64, 319)
                     .expect("ensure")
-                    .clone(),
+                    ,
             );
         }
 
@@ -756,7 +756,7 @@ mod tests {
                 .is_some());
             column.mark_dirty_locked(&chunk, -4);
         }
-        let flushing_provider = provider.clone();
+        let flushing_provider = provider;
         let flush = std::thread::spawn(move || flushing_provider.flush_dirty_report());
 
         let saved_snapshot = save_started_rx
@@ -1201,7 +1201,7 @@ mod tests {
             -64,
             319,
         ));
-        WorldChunkProvider::apply_writes_to_column(&column, &[high.clone()]);
+        WorldChunkProvider::apply_writes_to_column(&column, &[high]);
         let generation_after_high = column.generation();
 
         // A replay of the winning write is idempotent: no new dirty generation.

@@ -382,7 +382,7 @@ fn is_corner_flood_seed_cell(
         return false;
     }
     // Only every third cell row seeds.
-    if cell_y_index % 3 != 0 {
+    if !cell_y_index.is_multiple_of(3) {
         return false;
     }
     // Any chunk corner qualifies.
@@ -718,7 +718,7 @@ mod tests {
         stage.apply(&mut ctx1);
 
         // Second generation.
-        let holder2 = NormalObjectHolder::new(Xoroshiro128::new(777), blocks.clone());
+        let holder2 = NormalObjectHolder::new(Xoroshiro128::new(777), blocks);
         let chunk2 = sc_world::chunk::Chunk::empty_overworld(ChunkPosition::new(3, -2));
         let mut wc2 = WorldgenChunk::new(chunk2);
         let mut ctx2 = ChunkGenerateContext::new(&mut wc2, &holder2, 777, -64, 319);

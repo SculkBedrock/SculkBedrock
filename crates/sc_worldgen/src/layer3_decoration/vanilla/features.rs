@@ -12,7 +12,6 @@ use crate::layer3_decoration::vanilla::ir::{
     BlockColumnConfig, BlockPredicate, BlockTags, DiskConfig, FeatureKind, IntProvider, LakeConfig,
     MultifaceConfig, OreConfig, RandomNeighborSpreadConfig, SpringConfig, StateProvider,
     UnderwaterMagmaConfig, VegetationPatchConfig, block_name, can_survive, resolve_state,
-    with_block_name,
 };
 use crate::layer3_decoration::vanilla::{RunCtx, features_ext, placement, tree};
 use crate::random::ChunkRandom;
@@ -579,9 +578,7 @@ fn is_exposed_to_air(access: &FeatureAccess<'_>, pos: (i32, i32, i32)) -> bool {
         (0, 0, -1),
     ] {
         let b = access.get(pos.0 + dx, pos.1 + dy, pos.2 + dz);
-        if access.is_air_id(b)
-            && with_block_name(b, |name| name == "minecraft:air" || name == "minecraft:cave_air")
-        {
+        if access.is_plain_air_id(b) {
             return true;
         }
     }
@@ -1193,7 +1190,7 @@ fn place_growth_if_possible(
     for &face in placement_directions {
         let neighbor = offset(pos, face);
         let neighbor_name = name_at(access, neighbor);
-        if !can_be_placed_on.iter().any(|b| *b == neighbor_name) {
+        if !can_be_placed_on.contains(&neighbor_name) {
             continue;
         }
         if !is_valid_state_for_placement(access, pos, block, face) {
@@ -1728,7 +1725,7 @@ fn vines(access: &mut FeatureAccess<'_>, rng: &mut ChunkRandom, pos: (i32, i32, 
 }
 
 fn is_full_cube_for_vine(name: &str) -> bool {
-    if name.is_empty()
+    !(name.is_empty()
         || matches!(
             name,
             "minecraft:air"
@@ -1761,8 +1758,7 @@ fn is_full_cube_for_vine(name: &str) -> bool {
         )
         || name.ends_with("_sapling")
         || name.ends_with("_tulip")
-        || name.ends_with("_bush")
-        || matches!(
+        || name.ends_with("_bush") || matches!(
             name,
             "minecraft:dandelion"
                 | "minecraft:poppy"
@@ -1776,11 +1772,7 @@ fn is_full_cube_for_vine(name: &str) -> bool {
                 | "minecraft:lilac"
                 | "minecraft:rose_bush"
                 | "minecraft:peony"
-        )
-    {
-        return false;
-    }
-    true
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]

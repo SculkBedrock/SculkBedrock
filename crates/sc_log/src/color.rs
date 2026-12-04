@@ -170,7 +170,7 @@ pub fn minecraft_to_ansi(input: &str) -> Cow<'_, str> {
                 }
             }
             // Non-ASCII code byte: keep the mark verbatim, resume scanning from the code byte.
-            out.push_str("§");
+            out.push('§');
             cursor = code_pos;
             continue;
         }

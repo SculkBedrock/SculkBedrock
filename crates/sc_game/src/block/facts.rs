@@ -82,7 +82,7 @@ struct PendingBreakDrops {
 /// - `publisher`: intent 发布者
 fn publish_break_drops(
     pending: &mut PendingBreakDrops,
-    drops: &mut ItemDropStore,
+    drops: &ItemDropStore,
     registry: &ItemRegistry,
     publisher: &mut IntentPublisher<'_>,
 ) -> bool {
@@ -103,7 +103,7 @@ fn publish_break_drops(
             return false;
         }
         let (jx, jz) = deterministic_jitter(change, &part);
-        let admitted = drops.spawn_checked(
+        let admitted = drops.spawn_checked_concurrent(
             change.world_id.clone(),
             part,
             Position::new(
@@ -245,7 +245,7 @@ pub fn block_changed_to_outbox(
     world: World,
     mut changed_queue: ResMut<BlockChangedQueue>,
     item_registry: Res<ItemRegistry>,
-    mut drops: ResMut<ItemDropStore>,
+    drops: ResMut<ItemDropStore>,
     mut outbox: ResMut<NetworkOutbox>,
     block_registry: Res<BlockStateRegistry>,
     json_registry: Res<BlockJsonRegistry>,
@@ -258,15 +258,13 @@ pub fn block_changed_to_outbox(
         .maybe_with_pending_resync(pending_resync.as_deref_mut())
         .maybe_with_faults(faults.as_deref_mut());
     let mut blocked_worlds = HashSet::new();
-    for _ in 0..receipts.pending.len() {
-        let mut pending = receipts.pending.pop_front().expect("pending retry window");
-        if blocked_worlds.contains(&pending.change.world_id)
-            || !publish_break_drops(&mut pending, &mut drops, &item_registry, &mut publisher)
-        {
-            blocked_worlds.insert(pending.change.world_id.clone());
-            receipts.pending.push_back(pending);
-        }
-    }
+    retry_pending_break_drops(
+        &mut receipts,
+        &drops,
+        &item_registry,
+        &mut blocked_worlds,
+        &mut publisher,
+    );
     loop {
         if receipts.pending.len() >= BreakSettlementReceipts::MAX_PENDING_OPERATIONS {
             break;
@@ -274,177 +272,298 @@ pub fn block_changed_to_outbox(
         let Some(change) = changed_queue.pop_front() else {
             break;
         };
-        if change.flags & update_flags::NETWORK != 0 {
-            publisher.publish(UpdateBlock {
-                world_id: change.world_id.clone(),
-                dimension: change.dimension,
-                incarnation: change.incarnation,
-                generation: change.generation,
-                x: change.position.x,
-                y: change.position.y,
-                z: change.position.z,
-                runtime_id: change.current.0,
-                flags: change.flags,
-                layer: change.layer as u32,
-            });
-        }
-
-        // Branch A non-cascading neighbor & scheduled derivation (before early continues).
-        crate::block::update::schedule_updates_from_fact(&world, &change);
-        crate::portal::record_portal_block_change(&world, &change);
-
-        let air = sc_world::block_dictionary::air_runtime_id();
-        let prev_is_liquid = crate::block::update::fluid::liquid_props_of(
-            &block_registry,
-            json_registry.get().as_deref().unwrap_or(&Default::default()),
-            change.previous,
-        )
-        .is_some();
-        let curr_is_liquid = crate::block::update::fluid::liquid_props_of(
-            &block_registry,
-            json_registry.get().as_deref().unwrap_or(&Default::default()),
-            change.current,
-        )
-        .is_some();
-        let is_break = change.layer == 0
-            && change.previous.0 != air
-            && !prev_is_liquid
-            && change.previous != change.current
-            && (change.break_context.is_some()
-                || (change.current.0 == air
-                    && matches!(
-                        change.cause,
-                        BlockChangeCause::Player(_) | BlockChangeCause::Command
-                    )));
-        if !is_break {
-            // Placement success broadcasts the place sound event; break sounds stay
-            // client-predicted, and bucket liquid placement emits dedicated bucket cues.
-            if change.layer == 0
-                && change.current.0 != air
-                && !curr_is_liquid
-                && change.previous != change.current
-                && change.flags & update_flags::NO_GRAPHIC == 0
-                && matches!(change.cause, BlockChangeCause::Player(_))
-            {
-                publisher.publish(PlaySound {
-                    world_id: change.world_id.clone(),
-                    cue: SoundCue::BlockPlace,
-                    data: change.current.0 as i32,
-                    x: change.position.x as f32 + 0.5,
-                    y: change.position.y as f32 + 0.5,
-                    z: change.position.z as f32 + 0.5,
-                });
-            }
-            continue;
-        }
-
-        let x = change.position.x as f32 + 0.5;
-        let y = change.position.y as f32 + 0.5;
-        let z = change.position.z as f32 + 0.5;
-        if change.flags & update_flags::NO_GRAPHIC == 0 {
-            // Only the destroy-block particle broadcasts; break sounds stay
-            // client-predicted (server echo would double-play).
-            publisher.publish(PlayParticle {
-                world_id: change.world_id.clone(),
-                cue: ParticleCue::BlockBreak,
-                data: change.previous.0 as i32,
-                x,
-                y,
-                z,
-            });
-        }
-
-        // Creative-mode breaks drop nothing.
-        if change
-            .break_context
-            .as_ref()
-            .map(|context| context.creative)
-            .unwrap_or_else(|| is_creative_player(&world, &change.cause))
-        {
-            // Identity still goes (the block is gone); contents drop nothing.
-            crate::block_entity::destroy_block_entity(
-                &world,
-                &change.world_id,
-                (change.position.x, change.position.y, change.position.z),
-            );
-            continue;
-        }
-        // Idempotent: one OperationId settles (wear + drops) at most once.
-        if !receipts.claim(change.request_id) {
-            log::debug!(
-                "break already settled (operation {}), skipping re-settlement",
-                change.request_id
-            );
-            continue;
-        }
-        // Tool wear settles here (single convergence point for every break path);
-        // drops below share this operation's idempotency guard.
-        settle_tool_wear(
+        settle_single_block_changed(
             &world,
-            &change,
+            change,
             &item_registry,
+            &drops,
             &block_registry,
             &json_registry,
+            &mut receipts,
+            &mut blocked_worlds,
             &mut publisher,
         );
-        // Tracked process contents (furnace slots) join the break drops
-        // (identity is destroyed whether or not anything was inside).
-        let process_contents = crate::block_entity::take_break_contents(
-            &world,
+    }
+}
+
+/// 由 Region worker 并发调用的方块变更事实处理入口：
+/// 发布网络 `UpdateBlock`、派发邻接/计划刻（经分片 [`RegionBlockUpdates`]）、
+/// 记录传送门邻接通知并按需结算方块破坏掉落与耐久。
+pub fn process_block_changed_facts(
+    world: &World,
+    changes: Vec<sc_block::write::BlockChanged>,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    if changes.is_empty() {
+        return;
+    }
+    let item_registry = world.get_resource::<ItemRegistry>();
+    let drops = world.get_resource::<ItemDropStore>();
+    let block_registry = world.get_resource::<BlockStateRegistry>();
+    let json_registry = world.get_resource::<BlockJsonRegistry>();
+    let mut receipts = world.get_resource_mut::<BreakSettlementReceipts>();
+    let mut blocked_worlds = HashSet::new();
+
+    if let (Some(receipts_mut), Some(drops_ref), Some(item_reg)) = (
+        receipts.as_deref_mut(),
+        drops.as_deref(),
+        item_registry.as_deref(),
+    ) {
+        retry_pending_break_drops(
+            receipts_mut,
+            drops_ref,
+            item_reg,
+            &mut blocked_worlds,
+            publisher,
+        );
+    }
+
+    for change in changes {
+        if let (
+            Some(item_reg),
+            Some(drops_ref),
+            Some(block_reg),
+            Some(json_reg),
+            Some(receipts_mut),
+        ) = (
+            item_registry.as_deref(),
+            drops.as_deref(),
+            block_registry.as_deref(),
+            json_registry.as_deref(),
+            receipts.as_deref_mut(),
+        ) {
+            if receipts_mut.pending.len() >= BreakSettlementReceipts::MAX_PENDING_OPERATIONS {
+                emit_block_change_side_effects(world, &change, publisher);
+                continue;
+            }
+            settle_single_block_changed(
+                world,
+                change,
+                item_reg,
+                drops_ref,
+                block_reg,
+                json_reg,
+                receipts_mut,
+                &mut blocked_worlds,
+                publisher,
+            );
+        } else {
+            emit_block_change_side_effects(world, &change, publisher);
+        }
+    }
+}
+
+fn retry_pending_break_drops(
+    receipts: &mut BreakSettlementReceipts,
+    drops: &ItemDropStore,
+    item_registry: &ItemRegistry,
+    blocked_worlds: &mut HashSet<sc_world::manager::MinecraftWorldId>,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    for _ in 0..receipts.pending.len() {
+        let mut pending = receipts.pending.pop_front().expect("pending retry window");
+        if blocked_worlds.contains(&pending.change.world_id)
+            || !publish_break_drops(&mut pending, drops, item_registry, publisher)
+        {
+            blocked_worlds.insert(pending.change.world_id.clone());
+            receipts.pending.push_back(pending);
+        }
+    }
+}
+
+fn emit_block_change_side_effects(
+    world: &World,
+    change: &sc_block::write::BlockChanged,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    if change.flags & update_flags::NETWORK != 0 {
+        publisher.publish(UpdateBlock {
+            world_id: change.world_id.clone(),
+            dimension: change.dimension,
+            incarnation: change.incarnation,
+            generation: change.generation,
+            x: change.position.x,
+            y: change.position.y,
+            z: change.position.z,
+            runtime_id: change.current.0,
+            // 只下发线上位：`SILENT_PLACE` 等内部标记必须剔除，否则客户端会收到
+            // 它不认识的位（更糟的是把内部语义误当成 `NO_GRAPHIC` 而不重绘）。
+            flags: change.flags & update_flags::WIRE_MASK,
+            layer: change.layer as u32,
+        });
+    }
+
+    // Branch A non-cascading neighbor & scheduled derivation (before early continues).
+    crate::block::update::schedule_updates_from_fact(world, change);
+    crate::portal::record_portal_block_change(world, change);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_single_block_changed(
+    world: &World,
+    change: sc_block::write::BlockChanged,
+    item_registry: &ItemRegistry,
+    drops: &ItemDropStore,
+    block_registry: &BlockStateRegistry,
+    json_registry: &BlockJsonRegistry,
+    receipts: &mut BreakSettlementReceipts,
+    blocked_worlds: &mut HashSet<sc_world::manager::MinecraftWorldId>,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    emit_block_change_side_effects(world, &change, publisher);
+
+    let air = sc_world::block_dictionary::air_runtime_id();
+    let prev_is_liquid = crate::block::update::fluid::liquid_props_of(
+        block_registry,
+        json_registry.get().as_deref().unwrap_or(&Default::default()),
+        change.previous,
+    )
+    .is_some();
+    let curr_is_liquid = crate::block::update::fluid::liquid_props_of(
+        block_registry,
+        json_registry.get().as_deref().unwrap_or(&Default::default()),
+        change.current,
+    )
+    .is_some();
+    let is_break = change.layer == 0
+        && change.previous.0 != air
+        && !prev_is_liquid
+        && change.previous != change.current
+        && (change.break_context.is_some()
+            || (change.current.0 == air
+                && matches!(
+                    change.cause,
+                    BlockChangeCause::Player(_) | BlockChangeCause::Command
+                )));
+    if !is_break {
+        // Placement success broadcasts the place sound event; break sounds stay
+        // client-predicted, and bucket liquid placement emits dedicated bucket cues.
+        // `SILENT_PLACE` marks writes whose caller already published its own cue
+        // (eye insertion, bucket fill/empty, flint & steel) — it must stay an
+        // internal bit and never degrade the client-side redraw.
+        if change.layer == 0
+            && change.current.0 != air
+            && !curr_is_liquid
+            && change.previous != change.current
+            && change.flags & update_flags::SILENT_PLACE == 0
+            && matches!(change.cause, BlockChangeCause::Player(_))
+        {
+            publisher.publish(PlaySound {
+                world_id: change.world_id.clone(),
+                cue: SoundCue::BlockPlace,
+                data: change.current.0 as i32,
+                x: change.position.x as f32 + 0.5,
+                y: change.position.y as f32 + 0.5,
+                z: change.position.z as f32 + 0.5,
+            });
+        }
+        return;
+    }
+
+    let x = change.position.x as f32 + 0.5;
+    let y = change.position.y as f32 + 0.5;
+    let z = change.position.z as f32 + 0.5;
+    if change.flags & update_flags::NO_GRAPHIC == 0 {
+        // Only the destroy-block particle broadcasts; break sounds stay
+        // client-predicted (server echo would double-play).
+        publisher.publish(PlayParticle {
+            world_id: change.world_id.clone(),
+            cue: ParticleCue::BlockBreak,
+            data: change.previous.0 as i32,
+            x,
+            y,
+            z,
+        });
+    }
+
+    // Creative-mode breaks drop nothing.
+    if change
+        .break_context
+        .as_ref()
+        .map(|context| context.creative)
+        .unwrap_or_else(|| is_creative_player(world, &change.cause))
+    {
+        // Identity still goes (the block is gone); contents drop nothing.
+        crate::block_entity::destroy_block_entity(
+            world,
             &change.world_id,
             (change.position.x, change.position.y, change.position.z),
-        )
-        .unwrap_or_default();
-        // Fortune level: limited implementation (no enchant table).
-        // Harvest flag comes from the break request snapshot.
-        let hand = if let Some(context) = &change.break_context {
-            context.hand.clone()
-        } else {
-            match &change.cause {
-                BlockChangeCause::Player(entity) => {
-                    crate::block::hand_snapshot(&world, entity)
-                }
-                _ => sc_block::mining_drops::HandSnapshot {
-                    item: None,
-                    efficiency_level: 0,
-                    fortune_level: 0,
-                },
-            }
-        };
-        // Non-player causes have no hand concept: count as harvested.
-        let non_player = !matches!(change.cause, BlockChangeCause::Player(_));
-        let fortune_level = hand.fortune_level;
-        let harvested = non_player
-            || harvested_for_hand(&block_registry, &json_registry, change.previous.0, &hand);
-        let mut stacks = roll_break_drops(
-            &block_registry,
-            &json_registry,
-            &item_registry,
-            change.previous.0,
-            fortune_level,
-            harvested,
-            hand.item.as_deref(),
-            &change,
-        )
-        .unwrap_or_default();
-        // Container contents are not block drops (they roll no table), but they
-        // share the pending/backpressure path below.
-        stacks.extend(process_contents);
-        if !stacks.is_empty() {
-            let mut pending = PendingBreakDrops { change, stacks };
-            if blocked_worlds.contains(&pending.change.world_id)
-                || !publish_break_drops(&mut pending, &mut drops, &item_registry, &mut publisher)
-            {
-                log::warn!(
-                    "{}",
-                    t_log!(
-                        "console.game.drop_deferred",
-                        request = pending.change.request_id
-                    )
-                );
-                blocked_worlds.insert(pending.change.world_id.clone());
-                receipts.pending.push_back(pending);
-            }
+        );
+        return;
+    }
+    // Idempotent: one OperationId settles (wear + drops) at most once.
+    if !receipts.claim(change.request_id) {
+        log::debug!(
+            "break already settled (operation {}), skipping re-settlement",
+            change.request_id
+        );
+        return;
+    }
+    // Tool wear settles here (single convergence point for every break path);
+    // drops below share this operation's idempotency guard.
+    settle_tool_wear(
+        world,
+        &change,
+        item_registry,
+        block_registry,
+        json_registry,
+        publisher,
+    );
+    // Tracked process contents (furnace slots) join the break drops
+    // (identity is destroyed whether or not anything was inside).
+    let process_contents = crate::block_entity::take_break_contents(
+        world,
+        &change.world_id,
+        (change.position.x, change.position.y, change.position.z),
+    )
+    .unwrap_or_default();
+    // Fortune level: limited implementation (no enchant table).
+    // Harvest flag comes from the break request snapshot.
+    let hand = if let Some(context) = &change.break_context {
+        context.hand.clone()
+    } else {
+        match &change.cause {
+            BlockChangeCause::Player(entity) => crate::block::hand_snapshot(world, entity),
+            _ => sc_block::mining_drops::HandSnapshot {
+                item: None,
+                efficiency_level: 0,
+                fortune_level: 0,
+            },
+        }
+    };
+    // Non-player causes have no hand concept: count as harvested.
+    let non_player = !matches!(change.cause, BlockChangeCause::Player(_));
+    let fortune_level = hand.fortune_level;
+    let harvested = non_player
+        || harvested_for_hand(block_registry, json_registry, change.previous.0, &hand);
+    let mut stacks = roll_break_drops(
+        block_registry,
+        json_registry,
+        item_registry,
+        change.previous.0,
+        fortune_level,
+        harvested,
+        hand.item.as_deref(),
+        &change,
+    )
+    .unwrap_or_default();
+    // Container contents are not block drops (they roll no table), but they
+    // share the pending/backpressure path below.
+    stacks.extend(process_contents);
+    if !stacks.is_empty() {
+        let mut pending = PendingBreakDrops { change, stacks };
+        if blocked_worlds.contains(&pending.change.world_id)
+            || !publish_break_drops(&mut pending, drops, item_registry, publisher)
+        {
+            log::warn!(
+                "{}",
+                t_log!(
+                    "console.game.drop_deferred",
+                    request = pending.change.request_id
+                )
+            );
+            blocked_worlds.insert(pending.change.world_id.clone());
+            receipts.pending.push_back(pending);
         }
     }
 }

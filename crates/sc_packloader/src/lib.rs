@@ -192,7 +192,7 @@ fn load_version(world: World) {
     // Load behavior packs
     let start = Local::now().timestamp_millis();
     let mut packs = select_version.take_behavior_packs();
-    packs.sort_by(|(version_a, _), (version_b, _)| version_a.cmp(version_b)); // Sort ascending so higher versions overwrite lower ones
+    packs.sort_by_key(|(version_a, _)| *version_a); // Sort ascending so higher versions overwrite lower ones
 
     // Recipe sources: read `recipes/**/*.json` from nested behavior-pack zips (excluding `__brarchive/`),
     // keeping pack identity/path/fingerprint; kind is read from the JSON root key at compile time.

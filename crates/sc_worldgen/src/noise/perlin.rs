@@ -104,6 +104,64 @@ fn grad_dot_xz_f32(g: &[f32; 3], x: f32, z: f32) -> f32 {
     g[0] * x + g[2] * z
 }
 
+/// Y 轴预计算表的最大长度；超出则回退到逐点内联计算（`size_y` 实际为 49/50 等小值）。
+const Y_TABLE_MAX: usize = 128;
+
+/// 普通 `PerlinNoise` 的 Y 轴预计算项：`(floor_y, relative_y, alpha_y)`。
+#[derive(Clone, Copy)]
+struct YEntry {
+    floor_y: i32,
+    relative_y: f32,
+    alpha_y: f32,
+}
+
+impl YEntry {
+    #[inline(always)]
+    fn new(by: i32, y_scale: f64, yo: f64) -> Self {
+        let y = wrap_pumpkin(f64::from(by) * y_scale) + yo;
+        let floor_y = floor_to_i32(y);
+        let relative_y = (y - f64::from(floor_y)) as f32;
+        Self {
+            floor_y,
+            relative_y,
+            alpha_y: smoothstep_f32(relative_y),
+        }
+    }
+}
+
+/// `SmearedPerlinNoise` 的 Y 轴预计算项（额外含 `fudge` 后的相对 y）。
+#[derive(Clone, Copy)]
+struct SmearYEntry {
+    floor_y: i32,
+    relative_y: f64,
+    alpha_y: f32,
+    fudged_relative_y: f32,
+}
+
+impl SmearYEntry {
+    #[inline(always)]
+    fn new(by: i32, y_scale: f64, yo: f64, fudge_y_scale: f64) -> Self {
+        let original_y = f64::from(by) * y_scale;
+        let y = wrap_pumpkin(original_y) + yo;
+        let floor_y = floor_to_i32(y);
+        let relative_y = y - f64::from(floor_y);
+        let fudge_limit = if original_y >= 0.0 && original_y < relative_y {
+            original_y
+        } else {
+            relative_y
+        };
+        let fudge = f64::from(floor_to_i32(
+            fudge_limit / fudge_y_scale + SHIFT_UP_EPSILON_F32,
+        )) * fudge_y_scale;
+        Self {
+            floor_y,
+            relative_y,
+            alpha_y: smoothstep_f32(relative_y as f32),
+            fudged_relative_y: (relative_y - fudge) as f32,
+        }
+    }
+}
+
 /// 缓存 XZ 水平面固定角点，供 Y 循环批量体积采样复用（对齐 PumpkinMC `Corners`）。
 #[derive(Clone, Copy)]
 pub struct CornersF32 {
@@ -453,6 +511,18 @@ impl ImprovedNoise {
             }
             return;
         }
+        // Y 轴数学（`wrap_pumpkin` / `floor` / `smoothstep`）对每个 `(iz, ix)` 完全相同，
+        // 预计算一次即可：`5×5` 角点体积下可省 25 倍重复，且 `size_y` 小（49/50）。
+        let mut y_table = [YEntry {
+            floor_y: 0,
+            relative_y: 0.0,
+            alpha_y: 0.0,
+        }; Y_TABLE_MAX];
+        let table_len = if size_y <= Y_TABLE_MAX { size_y } else { 0 };
+        for (iy, slot) in y_table.iter_mut().take(table_len).enumerate() {
+            let by = min_y + iy as i32 * step_y;
+            *slot = YEntry::new(by, y_scale, self.yo);
+        }
         for iz in 0..size_z {
             let bz = min_z + iz as i32 * step_z;
             let z = wrap_pumpkin(f64::from(bz) * xz_scale) + self.zo;
@@ -469,16 +539,25 @@ impl ImprovedNoise {
                 let alpha_x = smoothstep_f32(relative_x);
                 let mut last_floor_y = i32::MIN;
                 for iy in 0..size_y {
-                    let by = min_y + iy as i32 * step_y;
-                    let y = wrap_pumpkin(f64::from(by) * y_scale) + self.yo;
-                    let floor_y = floor_to_i32(y);
-                    let relative_y = (y - f64::from(floor_y)) as f32;
-                    let alpha_y = smoothstep_f32(relative_y);
-                    if last_floor_y != floor_y {
-                        self.corners_f32(x0, x1, floor_y, floor_z, relative_x, relative_z, &mut corners);
-                        last_floor_y = floor_y;
+                    let entry = if table_len != 0 {
+                        y_table[iy]
+                    } else {
+                        YEntry::new(min_y + iy as i32 * step_y, y_scale, self.yo)
+                    };
+                    if last_floor_y != entry.floor_y {
+                        self.corners_f32(
+                            x0,
+                            x1,
+                            entry.floor_y,
+                            floor_z,
+                            relative_x,
+                            relative_z,
+                            &mut corners,
+                        );
+                        last_floor_y = entry.floor_y;
                     }
-                    buffer[index] += amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, relative_y);
+                    buffer[index] +=
+                        amplitude * corners.lerp(alpha_x, entry.alpha_y, alpha_z, entry.relative_y);
                     index += 1;
                 }
             }
@@ -506,6 +585,19 @@ impl ImprovedNoise {
     ) {
         let mut corners = CornersF32::zero();
         let mut index = 0usize;
+        // 与 `add_to_volume_f32` 同理：把 `wrap_pumpkin` / `floor` / `smoothstep` /
+        // `fudge` 的 `f64` 除法全部提到 `(iz, ix)` 循环之外。
+        let mut y_table = [SmearYEntry {
+            floor_y: 0,
+            relative_y: 0.0,
+            alpha_y: 0.0,
+            fudged_relative_y: 0.0,
+        }; Y_TABLE_MAX];
+        let table_len = if size_y <= Y_TABLE_MAX { size_y } else { 0 };
+        for (iy, slot) in y_table.iter_mut().take(table_len).enumerate() {
+            let by = min_y + iy as i32 * step_y;
+            *slot = SmearYEntry::new(by, y_scale, self.yo, fudge_y_scale);
+        }
         for iz in 0..size_z {
             let bz = min_z + iz as i32 * step_z;
             let z = wrap_pumpkin(f64::from(bz) * xz_scale) + self.zo;
@@ -522,27 +614,30 @@ impl ImprovedNoise {
                 let alpha_x = smoothstep_f32(relative_x);
                 let mut last_floor_y = i32::MIN;
                 for iy in 0..size_y {
-                    let by = min_y + iy as i32 * step_y;
-                    let original_y = f64::from(by) * y_scale;
-                    let y = wrap_pumpkin(original_y) + self.yo;
-                    let floor_y = floor_to_i32(y);
-                    let relative_y = y - f64::from(floor_y);
-                    let alpha_y = smoothstep_f32(relative_y as f32);
-                    if last_floor_y != floor_y {
-                        self.corners_f32(x0, x1, floor_y, floor_z, relative_x, relative_z, &mut corners);
-                        last_floor_y = floor_y;
-                    }
-                    let fudge_limit = if original_y >= 0.0 && original_y < relative_y {
-                        original_y
+                    let entry = if table_len != 0 {
+                        y_table[iy]
                     } else {
-                        relative_y
+                        SmearYEntry::new(
+                            min_y + iy as i32 * step_y,
+                            y_scale,
+                            self.yo,
+                            fudge_y_scale,
+                        )
                     };
-                    let fudge = f64::from(floor_to_i32(
-                        fudge_limit / fudge_y_scale + SHIFT_UP_EPSILON_F32,
-                    )) * fudge_y_scale;
-                    let fudged_relative_y = (relative_y - fudge) as f32;
-                    buffer[index] +=
-                        amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
+                    if last_floor_y != entry.floor_y {
+                        self.corners_f32(
+                            x0,
+                            x1,
+                            entry.floor_y,
+                            floor_z,
+                            relative_x,
+                            relative_z,
+                            &mut corners,
+                        );
+                        last_floor_y = entry.floor_y;
+                    }
+                    buffer[index] += amplitude
+                        * corners.lerp(alpha_x, entry.alpha_y, alpha_z, entry.fudged_relative_y);
                     index += 1;
                 }
             }

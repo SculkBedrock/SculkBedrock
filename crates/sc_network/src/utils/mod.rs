@@ -61,3 +61,9 @@ impl ConnectionThreadManager {
         });
     }
 }
+
+impl Default for ConnectionThreadManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}

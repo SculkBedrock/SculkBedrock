@@ -136,7 +136,7 @@ pub(super) fn start_break(
         "[interaction] StartBreakRequest: pos={} face={}",
         request.position, request.face
     );
-    if !in_reach(&world, &request.entity, &request.position) {
+    if !in_reach(world, &request.entity, &request.position) {
         warn!(
             "[interaction] StartBreakRequest 超出交互距离，忽略: pos={}",
             request.position
@@ -194,7 +194,7 @@ pub(super) fn start_break(
             // Old break already landed (Stop sent, state cleared); open the new target without another Stop.
         } else if let Some(position) = previous.position {
             emit_break_progress(
-                &world,
+                world,
                 outbox,
                 &request.entity,
                 crate::net::BlockBreakProgressCue::Stop,
@@ -252,7 +252,7 @@ pub(super) fn start_break(
             request.position
         );
         emit_break_progress(
-            &world,
+            world,
             outbox,
             &request.entity,
             crate::net::BlockBreakProgressCue::Stop,
@@ -269,7 +269,7 @@ pub(super) fn start_break(
             request.position
         );
         emit_break_progress(
-            &world,
+            world,
             outbox,
             &request.entity,
             crate::net::BlockBreakProgressCue::Stop,
@@ -305,7 +305,7 @@ pub(super) fn start_break(
         },
     );
     emit_break_progress(
-        &world,
+        world,
         outbox,
         &request.entity,
         crate::net::BlockBreakProgressCue::Start,
@@ -361,7 +361,17 @@ pub fn advance_block_break(
     mut queue: ResMut<BlockChangeQueue>,
     mut outbox: ResMut<NetworkOutbox>,
 ) {
-    for entity in world.entities_with_component::<BreakingState>() {
+    advance_block_break_in_region(&world, None, &mut queue, &mut outbox);
+}
+
+/// 供 `BoundedRegionScheduler` 与兼容模式复用的区域过滤版破坏推进系统。
+pub fn advance_block_break_in_region(
+    world: &World,
+    region: Option<crate::region::RegionId>,
+    queue: &mut BlockChangeQueue,
+    outbox: &mut NetworkOutbox,
+) {
+    for entity in crate::region::entities_in_region::<BreakingState>(world, region) {
         let Some(state) = world
             .get_component::<BreakingState>(&entity)
             .map(|state| state.as_ref().clone())
@@ -378,22 +388,22 @@ pub fn advance_block_break(
         let target = world
             .get_resource::<MinecraftWorldManager>()
             .and_then(|manager| block_snapshot(&manager, &world_id, &position));
-        let hand = hand_snapshot(&world, &entity);
+        let hand = hand_snapshot(world, &entity);
         let Some(target) = target else {
-            cancel_break(&world, &entity, &mut outbox);
+            cancel_break(world, &entity, outbox);
             continue;
         };
         if !same_mining_target(
             &state,
             position,
             &world_id,
-            mining_context_epoch(&world, &entity),
+            mining_context_epoch(world, &entity),
             target,
             &hand,
-        ) || !in_reach(&world, &entity, &position)
-            || is_creative(&world, &entity) != state.creative
+        ) || !in_reach(world, &entity, &position)
+            || is_creative(world, &entity) != state.creative
         {
-            cancel_break(&world, &entity, &mut outbox);
+            cancel_break(world, &entity, outbox);
             continue;
         }
         let elapsed = state.elapsed_at(Instant::now());
@@ -402,7 +412,7 @@ pub fn advance_block_break(
                 &entity,
                 BreakingState {
                     elapsed_ticks: elapsed,
-                    ..state.clone()
+                    ..state
                 },
             );
             // Vanilla clients predict crack progress from their own mining rules.
@@ -411,8 +421,8 @@ pub fn advance_block_break(
         }
         // On expiry: the server lands the break (branch A enqueue, PostUpdate apply, BlockChanged broadcast).
         emit_break_progress(
-            &world,
-            &mut outbox,
+            world,
+            outbox,
             &entity,
             crate::net::BlockBreakProgressCue::Stop,
             position,
@@ -441,18 +451,18 @@ pub fn advance_block_break(
         );
         if admitted.is_none() {
             // Queue full: the break never landed but the client may show air; single-block rollback (no column refresh).
-            revert_single_block(&world, &mut outbox, &entity, position);
+            revert_single_block(world, outbox, &entity, position);
         } else if !state.creative {
             // Landed survival break: mining is exhausting (feeds hunger).
             // Sync hunger immediately on change (the tick only covers
             // players it does not skip).
             if crate::hunger::add_exhaustion(
-                &world,
+                world,
                 &entity,
                 crate::hunger::MINE_EXHAUSTION_PER_BLOCK,
             ) {
                 if let Some(actor) = world.get_component::<MinecraftEntityId>(&entity) {
-                    IntentPublisher::new(&mut outbox).publish(SyncHunger {
+                    IntentPublisher::new(outbox).publish(SyncHunger {
                         entity_id: actor.0,
                     });
                 }

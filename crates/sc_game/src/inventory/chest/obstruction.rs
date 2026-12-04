@@ -19,6 +19,9 @@ use sc_world::block_dictionary::BlockStateDictionary;
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
 use sc_world::storage::ChunkKey;
 
+use crate::block::capabilities::with_block_capabilities;
+use crate::config::block_names::is_non_solid_fluid;
+
 /// 检测指定箱子正上方是否存在实心方块阻挡。
 ///
 /// Returns `true` when the block at `(x, y + 1, z)` is a solid opaque full cube
@@ -30,7 +33,7 @@ pub fn is_chest_obstructed(
 ) -> bool {
     // Above-block world coordinate.
     let above_y = pos.1.saturating_add(1);
-    if above_y > 320 || above_y < -64 {
+    if !(-64..=320).contains(&above_y) {
         return false;
     }
 
@@ -60,34 +63,17 @@ pub fn is_chest_obstructed(
     }
 
     // 0. Capability flags (authoritative data-driven full-opaque-solid check).
-    if let (Some(registry), Some(flags_table)) = (
-        world.get_resource::<BlockStateRegistry>(),
-        world.get_resource::<sc_block::state::BlockComponentFlags>(),
-    ) {
-        if !flags_table.is_empty() {
-            if let Some(dense) = registry.by_runtime_id(runtime_id) {
-                return flags_table.has(dense, sc_block::state::flags::SOLID)
-                    && !flags_table.has(dense, sc_block::state::flags::TRANSPARENT)
-                    && !flags_table.has(dense, sc_block::state::flags::IS_AIR)
-                    && !flags_table.has(dense, sc_block::state::flags::LIQUID)
-                    && !flags_table.has(dense, sc_block::state::flags::NO_COLLISION);
-            }
-        }
+    if let Some(result) =
+        with_block_capabilities(world, |caps| caps.is_opaque_solid(runtime_id)).flatten()
+    {
+        return result;
     }
 
     // 1. Quick identifier/name filter via the global block dictionary.
     let dict = BlockStateDictionary::global();
     if let Some(entry) = dict.get(runtime_id.0) {
         let name = entry.name.as_str();
-        if matches!(
-            name,
-            "minecraft:air"
-                | "minecraft:water"
-                | "minecraft:flowing_water"
-                | "minecraft:lava"
-                | "minecraft:flowing_lava"
-                | "minecraft:bubble_column"
-        ) {
+        if name == "minecraft:air" || is_non_solid_fluid(name) {
             return false;
         }
 

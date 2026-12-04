@@ -14,6 +14,9 @@ use sc_nbt::NbtValue;
 use sc_packloader::block::PropValue;
 use crate::mining_drops::{DropCompiled, MiningCompiled};
 use crate::workstation::{ChestDecl, CraftingTableDecl, FurnaceDecl};
+use super::hazard::HazardCompiled;
+use super::plant::{PlantCompiled, PlantDoubleRole};
+use super::portal::PortalCompiled;
 
 // ---------------------------------------------------------------------------
 // Immutable registry snapshot (the sole atomically published product).
@@ -181,6 +184,18 @@ pub struct BlockJsonSnapshot {
     ///
     /// Compiled `sc:portal` declaration (`None` means not a portal; same length as `states`).
     pub portals: Vec<Option<Arc<PortalCompiled>>>,
+    /// 编译后的 `sc:plant` 声明（`None` 表示非植物组件方块；与 `states` 等长）。
+    ///
+    /// Compiled `sc:plant` declaration (`None` means no plant component; same length as `states`).
+    pub plants: Vec<Option<Arc<PlantCompiled>>>,
+    /// 编译后的 `sc:hazard` 声明（`None` 表示无危害/灭火/冰冻组件；与 `states` 等长）。
+    ///
+    /// Compiled `sc:hazard` declaration (`None` means no hazard component; same length as `states`).
+    pub hazards: Vec<Option<Arc<HazardCompiled>>>,
+    /// 逐状态预解的 `sc:plant.double_part` 角色（与 `states` 等长）。
+    ///
+    /// Per-state pre-resolved `sc:plant.double_part` role (same length as `states`).
+    pub plant_double_roles: Vec<PlantDoubleRole>,
     /// 非固定组件的原样值（名到值；schema 由插件注册校验，冷路径）。
     ///
     /// Non-fixed component verbatim values (name to value; schema validated by plugin registration, cold path).
@@ -428,6 +443,9 @@ impl BlockJsonSnapshot {
         if has_portal {
             bits |= flags::PORTAL;
         }
+        if self.hazards.get(idx).is_some_and(Option::is_some) {
+            bits |= flags::HAZARD;
+        }
         let light_dampening = self.light_dampening_of(index);
 
         if is_air || is_unknown || is_liquid || is_no_collision || is_replaceable {
@@ -648,6 +666,31 @@ impl BlockJsonSnapshot {
     /// Shared-reference `sc:portal` declaration for zero-copy worker snapshots.
     pub fn portal_arc_of(&self, index: u32) -> Option<&Arc<PortalCompiled>> {
         self.portals.get(index as usize)?.as_ref()
+    }
+
+    /// 编译期 `sc:plant` 声明（`None` = 无植物组件）。
+    ///
+    /// Compiled `sc:plant` declaration (`None` = no plant component).
+    pub fn plant_of(&self, index: u32) -> Option<&PlantCompiled> {
+        self.plants.get(index as usize)?.as_deref()
+    }
+
+    /// 编译期 `sc:hazard` 声明（`None` = 无危害组件）。
+    ///
+    /// Compiled `sc:hazard` declaration (`None` = no hazard component).
+    pub fn hazard_of(&self, index: u32) -> Option<&HazardCompiled> {
+        self.hazards.get(index as usize)?.as_deref()
+    }
+
+    /// 预解的 `sc:plant.double_part` 状态角色（`Single` / `Lower` / `Upper`）。
+    ///
+    /// Pre-resolved `sc:plant.double_part` role (`Single` / `Lower` / `Upper`).
+    #[inline]
+    pub fn plant_double_role_of(&self, index: u32) -> PlantDoubleRole {
+        self.plant_double_roles
+            .get(index as usize)
+            .copied()
+            .unwrap_or(PlantDoubleRole::Single)
     }
 
     /// 该方块状态是否带交互容器或工作站。

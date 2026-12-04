@@ -23,9 +23,13 @@ use sc_world::chunk_executor::{ChunkLoadOutcome, ChunkSubmitError, WorldChunkExe
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
 use sc_world::storage::{ChunkColumn, ChunkKey, WorldChunkProvider};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+/// 跨全服与区域本地变更队列共享的全局单调请求 ID 生成器，避免并行区域与全局提交之间产生 ID 碰撞。
+static NEXT_BLOCK_CHANGE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// UpdateBlock 网络标志位。
 ///
@@ -39,6 +43,23 @@ pub mod update_flags {
     pub const NO_GRAPHIC: u32 = 0b0100;
     /// 优先发送 / Send with priority.
     pub const PRIORITY: u32 = 0b1000;
+    /// 内部标记：调用方已自行发布专属放置音效（倒水、末地之眼、打火石点火等），
+    /// 因此禁止再发布默认的 `BlockPlace` 音，避免双声。
+    ///
+    /// 这是**仅服务端内部**的标记，不是客户端提示：它会在
+    /// [`WIRE_MASK`] 中被剔除，绝不会写进 `UpdateBlock` 的线上 flags。
+    /// 早期代码复用了 [`NO_GRAPHIC`] 表达这个语义，导致客户端收到
+    /// "不要重绘" 的指示，方块状态虽已下发但客户端不会重建模型
+    /// （典型症状：末地之眼放入框架后音效正常但框架不显示眼睛）。
+    ///
+    /// Internal-only marker: the caller already publishes a dedicated placement
+    /// cue, so the default `BlockPlace` sound must be suppressed. It never
+    /// reaches the wire (stripped by [`WIRE_MASK`]).
+    pub const SILENT_PLACE: u32 = 0b1_0000;
+    /// 允许发送到客户端的标志位集合（内部位在此被剔除）。
+    ///
+    /// Flags that may be sent to clients; internal-only bits are stripped.
+    pub const WIRE_MASK: u32 = NEIGHBORS | NETWORK | NO_GRAPHIC | PRIORITY;
     /// 默认组合：邻居 + 网络 / Default combination: neighbors + network.
     pub const DEFAULT: u32 = NEIGHBORS | NETWORK;
 }
@@ -184,8 +205,8 @@ impl BlockChangeQueue {
         if self.pending.capacity() == 0 {
             self.pending.reserve(BLOCK_CHANGE_QUEUE_PREALLOC);
         }
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let request_id = NEXT_BLOCK_CHANGE_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        self.next_request_id = request_id.wrapping_add(1);
         self.pending.push(PendingBlockChange {
             request_id,
             change,
@@ -194,6 +215,14 @@ impl BlockChangeQueue {
             break_context: None,
         });
         request_id
+    }
+
+    /// 将已构建好的 [`PendingBlockChange`]（保留原请求 id 与前置期望）压入队列。
+    pub fn push_pending(&mut self, entry: PendingBlockChange) {
+        if self.pending.capacity() == 0 {
+            self.pending.reserve(BLOCK_CHANGE_QUEUE_PREALLOC);
+        }
+        self.pending.push(entry);
     }
 
     /// 尝试入队一次带前置期望的变更；事实队列饱和时返回 `None`。
@@ -573,41 +602,24 @@ fn send_change_result(world: &World, request_id: u64, applied: bool) {
     });
 }
 
-/// 把已加载列上的变更实际落列；事实队列满时返回原变更以便 defer。
-///
-/// Applies a change onto an already-loaded column; returns the original change for
-/// deferral when the fact queue is full.
-///
-/// 期望校验失败（incarnation/generation/状态不匹配）时不改写方块，
-/// 仅推送纠正事实并回报失败。
-///
-/// On expectation mismatch (incarnation/generation/state), the block is not
-/// rewritten; only a correction fact is pushed and failure is reported.
-///
-/// - `world`: ECS 世界
-/// - `pending`: 待应用变更
-/// - `column`: 已加载的区块列
-fn apply_loaded_change(
-    world: &World,
-    pending: PendingBlockChange,
-    column: Arc<ChunkColumn>,
-) -> Result<(), PendingBlockChange> {
-    apply_loaded_change_with_batch_base(world, pending, column, None)
+/// 区域本地并发写入已加载区块列的返回结果（无需全局单线程提交锁）。
+#[derive(Debug, Default)]
+pub struct RegionLoadedApplyOutcome {
+    /// 本批次已应用并校验生成的方块变更事实。
+    pub changed: Vec<BlockChanged>,
+    /// 本批次每个已完成请求的 `(request_id, applied)` 回执。
+    pub results: Vec<(u64, bool)>,
+    /// 未命中区块缓存、需回退走异步加载管线的条目。
+    pub unloaded: Vec<PendingBlockChange>,
 }
 
-fn apply_loaded_change_with_batch_base(
-    world: &World,
+/// 在不持任何全局 ECS/队列锁的前提下，对单个已加载 [`ChunkColumn`] 执行期望校验与写入，
+/// 返回产出的 [`BlockChanged`] 事实列表及 `applied` 布尔结果。
+fn apply_loaded_column_change(
     pending: PendingBlockChange,
-    column: Arc<ChunkColumn>,
+    column: &ChunkColumn,
     batch_base_generation: Option<u64>,
-) -> Result<(), PendingBlockChange> {
-    let Some(mut facts) = world.get_resource_mut::<BlockChangedQueue>() else {
-        return Err(pending);
-    };
-    let needed_facts = if pending.companion.is_some() { 2 } else { 1 };
-    if !facts.has_capacity_for(needed_facts) {
-        return Err(pending);
-    }
+) -> (Vec<BlockChanged>, bool) {
     let PendingBlockChange {
         request_id,
         change,
@@ -616,6 +628,7 @@ fn apply_loaded_change_with_batch_base(
         break_context,
     } = pending;
     let subchunk_y = change.position.y.div_euclid(SUBCHUNK_SIZE) as i8;
+    let mut facts_out = Vec::new();
     let outcome = {
         let mut chunk = column.write();
         if let Some(expected) = expectation {
@@ -651,7 +664,7 @@ fn apply_loaded_change_with_batch_base(
 
             if primary_mismatch || any_companion_mismatch {
                 if let Some(current) = current {
-                    facts.push(BlockChanged {
+                    facts_out.push(BlockChanged {
                         request_id,
                         world_id: change.world_id.clone(),
                         dimension: chunk.dimension,
@@ -667,7 +680,7 @@ fn apply_loaded_change_with_batch_base(
                     });
                 }
                 if let Some((comp, Some(comp_cur), true)) = companion_mismatch {
-                    facts.push(BlockChanged {
+                    facts_out.push(BlockChanged {
                         request_id,
                         world_id: change.world_id.clone(),
                         dimension: chunk.dimension,
@@ -682,8 +695,7 @@ fn apply_loaded_change_with_batch_base(
                         break_context: None,
                     });
                 }
-                send_change_result(world, request_id, false);
-                return Ok(());
+                return (facts_out, false);
             }
         }
         let previous = chunk.set_block_at(
@@ -724,12 +736,10 @@ fn apply_loaded_change_with_batch_base(
                 pos = change.position
             )
         );
-        send_change_result(world, request_id, false);
-        return Ok(());
+        return (facts_out, false);
     };
-    let mut emitted_any = false;
     if previous != change.state {
-        let changed = BlockChanged {
+        facts_out.push(BlockChanged {
             request_id,
             world_id: change.world_id.clone(),
             dimension,
@@ -742,14 +752,11 @@ fn apply_loaded_change_with_batch_base(
             cause: change.cause,
             flags: change.flags,
             break_context,
-        };
-        world.send_event(changed.clone());
-        facts.push(changed);
-        emitted_any = true;
+        });
     }
     if let (Some(comp), Some(comp_prev)) = (companion, companion_previous) {
         if comp_prev != comp.state {
-            let changed = BlockChanged {
+            facts_out.push(BlockChanged {
                 request_id,
                 world_id: change.world_id.clone(),
                 dimension,
@@ -762,14 +769,93 @@ fn apply_loaded_change_with_batch_base(
                 cause: change.cause,
                 flags: comp.flags,
                 break_context: None,
-            };
-            world.send_event(changed.clone());
-            facts.push(changed);
-            emitted_any = true;
+            });
         }
     }
-    let _ = emitted_any;
-    send_change_result(world, request_id, true);
+    (facts_out, true)
+}
+
+/// 由 Region worker 并发提交其自身持有的已加载区块写操作：
+/// 仅锁定目标 [`ChunkColumn`]，绝不持任何全局提交队列或事件锁；未命中的列回交 [`RegionLoadedApplyOutcome::unloaded`]。
+pub fn apply_loaded_changes_local(
+    manager: &MinecraftWorldManager,
+    entries: Vec<PendingBlockChange>,
+) -> RegionLoadedApplyOutcome {
+    let mut out = RegionLoadedApplyOutcome::default();
+    if entries.is_empty() {
+        return out;
+    }
+    let mut batch_base_generations: HashMap<u128, u64> = HashMap::new();
+    for entry in entries {
+        let request_id = entry.request_id;
+        let Some(mc_world) = manager.get_world(&entry.change.world_id) else {
+            out.results.push((request_id, false));
+            continue;
+        };
+        let (min_y, max_y) = mc_world.vertical_bounds();
+        if entry.change.position.y < min_y || entry.change.position.y > max_y {
+            out.results.push((request_id, false));
+            continue;
+        }
+        let key = ChunkKey::new(
+            mc_world.storage_dimension_id(),
+            entry.change.position.chunk_position(),
+        );
+        let Some(column) = mc_world.chunk_provider.cached_chunk(key) else {
+            out.unloaded.push(entry);
+            continue;
+        };
+        let base_gen = *batch_base_generations
+            .entry(column.incarnation())
+            .or_insert_with(|| column.generation());
+        let (facts, applied) = apply_loaded_column_change(entry, &column, Some(base_gen));
+        out.changed.extend(facts);
+        out.results.push((request_id, applied));
+    }
+    out
+}
+
+/// 把已加载列上的变更实际落列；事实队列满时返回原变更以便 defer。
+fn apply_loaded_change(
+    world: &World,
+    pending: PendingBlockChange,
+    column: Arc<ChunkColumn>,
+) -> Result<(), PendingBlockChange> {
+    apply_loaded_change_with_batch_base(world, pending, column, None)
+}
+
+fn apply_loaded_change_with_batch_base(
+    world: &World,
+    pending: PendingBlockChange,
+    column: Arc<ChunkColumn>,
+    batch_base_generation: Option<u64>,
+) -> Result<(), PendingBlockChange> {
+    let needed_facts = if pending.companion.is_some() { 2 } else { 1 };
+    {
+        let Some(facts) = world.get_resource::<BlockChangedQueue>() else {
+            return Err(pending);
+        };
+        if !facts.has_capacity_for(needed_facts) {
+            return Err(pending);
+        }
+    }
+    let request_id = pending.request_id;
+    let (generated, applied) = apply_loaded_column_change(pending, &column, batch_base_generation);
+    if !generated.is_empty() {
+        if let Some(mut facts) = world.get_resource_mut::<BlockChangedQueue>() {
+            for fact in &generated {
+                if facts.has_capacity() {
+                    facts.push(fact.clone());
+                }
+            }
+        }
+        for fact in generated {
+            if fact.previous != fact.current {
+                world.send_event(fact);
+            }
+        }
+    }
+    send_change_result(world, request_id, applied);
     Ok(())
 }
 
@@ -830,13 +916,13 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
 
             if let Some(mut receiver) = entry.receiver.take() {
                 match receiver.try_recv() {
-                    Ok(outcome) => ready.push((entry, Some(outcome), Some(context.clone()))),
+                    Ok(outcome) => ready.push((entry, Some(outcome), Some(context))),
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                         entry.receiver = Some(receiver);
                         remaining.push(entry);
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        ready.push((entry, None, Some(context.clone())));
+                        ready.push((entry, None, Some(context)));
                     }
                 }
                 continue;
@@ -850,7 +936,7 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
                 ready.push((
                     entry,
                     Some(Arc::new(Ok(Some(column)))),
-                    Some(context.clone()),
+                    Some(context),
                 ));
                 continue;
             }
@@ -859,7 +945,7 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
                     "{}",
                     t_log!("console.block.executor_busy_60s", request = entry.request_id)
                 );
-                ready.push((entry, None, Some(context.clone())));
+                ready.push((entry, None, Some(context)));
                 continue;
             }
 
@@ -868,7 +954,7 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
                     "{}",
                     t_log!("console.block.executor_unavailable", request = entry.request_id)
                 );
-                ready.push((entry, None, Some(context.clone())));
+                ready.push((entry, None, Some(context)));
                 continue;
             };
             match executor.try_submit(
@@ -891,7 +977,7 @@ pub fn poll_block_change_loads(world: World, pending: ResMut<PendingBlockChangeL
                         "block change #{}: chunk executor is closed",
                         entry.request_id
                     );
-                    ready.push((entry, None, Some(context.clone())));
+                    ready.push((entry, None, Some(context)));
                 }
             }
         }

@@ -100,7 +100,7 @@ pub fn async_system(attr: TokenStream, input: TokenStream) -> TokenStream {
         parse_macro_input!(attr as syn::LitStr).value()
     } else {
         return syn::Error::new_spanned(
-            &input.sig.fn_token,
+            input.sig.fn_token,
             "async_system requires an explicit mode; use \"block_on\" or spawn tasks manually",
         )
         .to_compile_error()
@@ -108,7 +108,7 @@ pub fn async_system(attr: TokenStream, input: TokenStream) -> TokenStream {
     };
     if attr != "block_on" {
         return syn::Error::new_spanned(
-            &input.sig.fn_token,
+            input.sig.fn_token,
             "async_system only supports \"block_on\"; spawn mode can move ECS guards across await",
         )
         .to_compile_error()
@@ -118,7 +118,7 @@ pub fn async_system(attr: TokenStream, input: TokenStream) -> TokenStream {
     let is_async = input.sig.asyncness.is_some();
     if !is_async {
         return syn::Error::new_spanned(
-            &input.sig.fn_token,
+            input.sig.fn_token,
             "async_system can only be used on async functions",
         )
         .to_compile_error()
@@ -127,7 +127,7 @@ pub fn async_system(attr: TokenStream, input: TokenStream) -> TokenStream {
 
     let ecs_path = get_path("sc_ecs", input.span());
 
-    let mut new_input = input.clone();
+    let mut new_input = input;
     new_input.sig.asyncness = None;
     let async_code = new_input.block;
     let new_code = quote! {

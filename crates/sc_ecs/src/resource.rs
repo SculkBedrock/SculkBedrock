@@ -94,40 +94,6 @@ pub fn cached_resource_id_for<T: 'static>(build_layout: impl FnOnce() -> String)
     *cache.entry(type_id).or_insert(id)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CacheProbe;
-
-    #[test]
-    fn cached_resource_id_for_skips_layout_formatting_after_first_lookup() {
-        let builds = AtomicUsize::new(0);
-        let first = cached_resource_id_for::<CacheProbe>(|| {
-            builds.fetch_add(1, Ordering::SeqCst);
-            "CacheProbe{field:u32}".to_string()
-        });
-        let second = cached_resource_id_for::<CacheProbe>(|| {
-            builds.fetch_add(1, Ordering::SeqCst);
-            "CacheProbe{field:u32}".to_string()
-        });
-        assert_eq!(first, second);
-        assert_eq!(first, ResourceId::from_layout("CacheProbe{field:u32}"));
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-    }
-
-    struct HostProbe;
-    struct PluginProbe;
-
-    #[test]
-    fn local_type_id_key_does_not_change_canonical_layout_id() {
-        let host = cached_resource_id_for::<HostProbe>(|| "SharedLayout{x:u32}".into());
-        let plugin = cached_resource_id_for::<PluginProbe>(|| "SharedLayout{x:u32}".into());
-        assert_eq!(host, plugin);
-    }
-}
-
 impl fmt::Debug for ResourceId {
     /// 以 `ResourceId(十六进制)` 形式输出资源 id。
     ///
@@ -240,5 +206,39 @@ impl ResourceManager {
         // there is no mis-reinterpretation path.
         let raw = Arc::into_raw(erased) as *const RwLock<R>;
         Some(unsafe { Arc::from_raw(raw) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CacheProbe;
+
+    #[test]
+    fn cached_resource_id_for_skips_layout_formatting_after_first_lookup() {
+        let builds = AtomicUsize::new(0);
+        let first = cached_resource_id_for::<CacheProbe>(|| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            "CacheProbe{field:u32}".to_string()
+        });
+        let second = cached_resource_id_for::<CacheProbe>(|| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            "CacheProbe{field:u32}".to_string()
+        });
+        assert_eq!(first, second);
+        assert_eq!(first, ResourceId::from_layout("CacheProbe{field:u32}"));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    struct HostProbe;
+    struct PluginProbe;
+
+    #[test]
+    fn local_type_id_key_does_not_change_canonical_layout_id() {
+        let host = cached_resource_id_for::<HostProbe>(|| "SharedLayout{x:u32}".into());
+        let plugin = cached_resource_id_for::<PluginProbe>(|| "SharedLayout{x:u32}".into());
+        assert_eq!(host, plugin);
     }
 }

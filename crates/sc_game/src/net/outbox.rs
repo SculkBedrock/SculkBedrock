@@ -56,6 +56,7 @@ enum CoalesceKey {
     PlayerSwimming(u64),
     UsingItem(u64),
     AirSupply(u64),
+    Freezing(u64),
 }
 
 impl Default for NetworkOutbox {
@@ -70,11 +71,11 @@ impl Default for NetworkOutbox {
 
 impl NetworkOutbox {
     /// Default soft cap for overwriteable state.
-    pub const DEFAULT_MAX_ENTRIES: usize = 8192;
+    pub const DEFAULT_MAX_ENTRIES: usize = crate::config::net::OUTBOX_MAX_ENTRIES;
     /// Default hard cap for reliable facts (twice the soft cap).
-    pub const DEFAULT_MAX_FACT_ENTRIES: usize = 16384;
+    pub const DEFAULT_MAX_FACT_ENTRIES: usize = crate::config::net::OUTBOX_MAX_FACT_ENTRIES;
     /// Default structural byte cap.
-    pub const DEFAULT_MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+    pub const DEFAULT_MAX_RETAINED_BYTES: usize = crate::config::net::OUTBOX_MAX_RETAINED_BYTES;
 
     pub fn with_capacity(max_entries: usize) -> Self {
         let state_entries = max_entries.max(1);
@@ -434,6 +435,9 @@ fn coalesce_key(intent: &NetworkIntent) -> Option<CoalesceKey> {
         NetworkIntent::SyncAirSupply(payload) => {
             Some(CoalesceKey::AirSupply(payload.entity_id))
         }
+        NetworkIntent::SyncFreezing(payload) => {
+            Some(CoalesceKey::Freezing(payload.entity_id))
+        }
         _ => None,
     }
 }
@@ -467,6 +471,7 @@ fn is_coalescing_barrier(intent: &NetworkIntent) -> bool {
         | NetworkIntent::AbortDimensionTransition(_)
         | NetworkIntent::FinishDimensionTransition(_)
         | NetworkIntent::SyncGamemode(_)
+        | NetworkIntent::SyncOnFire(_)
         | NetworkIntent::SyncSpawnAndTime(_) => true,
         _ => false,
     }
@@ -558,7 +563,7 @@ mod tests {
         assert!(outbox.push(fact(2)).is_ok());
         // State is refused at the soft budget...
         assert!(matches!(
-            outbox.push(state.clone()),
+            outbox.push(state),
             Err(OutboxPushError::StateBudget { .. })
         ));
         // ...while facts still fit in the reserved headroom.
@@ -723,7 +728,7 @@ mod tests {
                 count: 2,
             }),
             NetworkIntent::TakeItemEntity(TakeItemEntity {
-                world_id: world_id.clone(),
+                world_id: world_id,
                 runtime_id: 1,
                 target_entity_id: 2,
             }),

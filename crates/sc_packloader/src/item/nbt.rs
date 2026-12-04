@@ -22,7 +22,7 @@ impl ItemNbt {
     pub fn write_lore(nbt: &mut CompoundNbt, lore: Vec<String>) -> Option<()> {
         let lore = lore
             .into_iter()
-            .map(|s| NbtValue::String(s))
+            .map(NbtValue::String)
             .collect::<Vec<_>>();
         let lore = NbtValue::List(lore);
         if let Some(display) = nbt.get_mut("display") {

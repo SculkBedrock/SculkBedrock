@@ -233,6 +233,12 @@ const BEDROCK_JAVA_BLOCK_ALIASES: &[(&str, &str)] = &[
     ("minecraft:snow_layer", "minecraft:snow"),
     ("minecraft:waterlily", "minecraft:lily_pad"),
     ("minecraft:quartz_ore", "minecraft:nether_quartz_ore"),
+    ("minecraft:deadbush", "minecraft:dead_bush"),
+    ("minecraft:hardened_clay", "minecraft:terracotta"),
+    ("minecraft:reeds", "minecraft:sugar_cane"),
+    ("minecraft:dirt_with_roots", "minecraft:rooted_dirt"),
+    ("minecraft:grass_path", "minecraft:dirt_path"),
+    ("minecraft:azalea_leaves_flowered", "minecraft:flowering_azalea_leaves"),
 ];
 
 /// 由 PumpkinMC 官方 dump 金值反推、`pumpkin_parity.rs` 验证过的方块 state id。

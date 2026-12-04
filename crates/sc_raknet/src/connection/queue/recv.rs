@@ -269,7 +269,7 @@ impl RecvQueue {
     }
 
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
-        let ready = self.ready.drain(..).collect::<Vec<Vec<u8>>>();
+        let ready = std::mem::take(&mut self.ready);
         self.frames_ready = self.frames_ready.saturating_add(ready.len() as u64);
         ready
     }
@@ -348,7 +348,7 @@ impl RecvQueue {
                 trace!("Fragment size is too large, rejected {}!", meta.size);
                 return Ok(());
             }
-            if let Err(_) = self.frag_queue.insert(frame.clone()) {}
+            self.frag_queue.insert(frame.clone()).is_err();
 
             let res = self.frag_queue.collect(meta.id);
             if let Ok(data) = res {
@@ -495,16 +495,22 @@ impl RecvQueue {
     }
 }
 
+impl Default for RecvQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Ackable for RecvQueue {
     type NackItem = ();
 
     fn ack(&mut self, ack: Ack) {
         if ack.is_nack() {
-            trace!("Invalid ack: {:?}", ack.clone());
+            trace!("Invalid ack: {:?}", ack);
             return;
         }
 
-        trace!("Got ack item: {:?}", ack.clone());
+        trace!("Got ack item: {:?}", ack);
 
         // these packets are acknowledged, so we can remove them from the queue.
         // RakNet range records [start, end] are INCLUSIVE on both ends.

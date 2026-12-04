@@ -258,7 +258,7 @@ pub(crate) fn outbox_to_packets(world: World, mut outbox: ResMut<NetworkOutbox>)
     let batch = OrderedOutboxBatch {
         intents,
         intent_hooks,
-        world: world.clone(),
+        world,
         _byte_permit: byte_permit,
     };
     // The reserved slot cannot be lost between admission and send.
@@ -283,7 +283,7 @@ fn report_delta_gap(key: ChunkKey, tracked_columns: usize) {
 fn report_outbox_consumer_gone(pending: usize) {
     static REPORTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seen = REPORTED.fetch_add(1, Ordering::Relaxed);
-    if seen % 200 != 0 {
+    if !seen.is_multiple_of(200) {
         return;
     }
     log::error!(
@@ -683,6 +683,33 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             }) => {
                 // Living entities use the raw feet y (like MoveEntityAbsolute);
                 // the item actor's +0.125 is that actor's own render origin only.
+                let mut metadata = mob_actor_metadata(
+                    health,
+                    scale,
+                    has_gravity,
+                    width,
+                    height,
+                    name_tag.as_deref(),
+                    name_tag_always_visible,
+                );
+                if let Some(mob_entity) = runtime_entity(&runtime_routes, runtime_id) {
+                    let on_fire = world
+                        .get_component::<sc_game::damage::OnFire>(&mob_entity)
+                        .is_some_and(|fire| fire.is_on_fire());
+                    let fire_immune = world
+                        .get_component::<sc_packloader::entity::component::FireImmune>(&mob_entity)
+                        .is_some();
+                    metadata.set_flag(EntityFlags::ONFIRE, on_fire);
+                    metadata.set_flag(EntityFlags::FIRE_IMMUNE, fire_immune);
+                    if let Some(freezing) =
+                        world.get_component::<sc_game::damage::Freezing>(&mob_entity)
+                    {
+                        let strength = freezing.strength();
+                        if strength > 0.0 {
+                            metadata.set_float(EntityKeys::FREEZING_EFFECT_STRENGTH, strength);
+                        }
+                    }
+                }
                 let packet = AddEntity {
                     entity_unique_id: runtime_id as i64,
                     entity_runtime_id: runtime_id,
@@ -697,7 +724,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     yaw,
                     head_yaw,
                     body_yaw: yaw,
-                    metadata: mob_actor_metadata(health, scale, has_gravity, width, height, name_tag.as_deref(), name_tag_always_visible),
+                    metadata,
                 };
                 // 介绍事实是定向的：收件人来自游戏域算好的可见集，而不是本层的世界广播。
                 // 这样“客户端还没这个区块就先收到实体”的情况不可能发生。
@@ -1374,16 +1401,14 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                     .unwrap_or(false);
 
                 let mut metadata: Vec<EntityMetadataEntry> = Vec::new();
-                metadata.set_flag(EntityFlags::CAN_SHOW_NAMETAG, true);
-                metadata.set_flag(EntityFlags::CAN_CLIMB, true);
-                metadata.set_flag(EntityFlags::HAS_COLLISION, true);
-                metadata.set_flag(EntityFlags::GRAVITY, true);
-                metadata.set_flag(EntityFlags::BREATHING, is_breathing);
-                metadata.set_flag(EntityFlags::SWIMMING, is_swimming);
-                metadata.set_float(
-                    EntityKeys::BOUNDING_BOX_HEIGHT,
-                    if is_swimming { 0.6 } else { 1.8 },
+                write_player_state_flags(
+                    &mut metadata,
+                    &world,
+                    &runtime_routes,
+                    entity_id,
+                    is_swimming,
                 );
+                metadata.set_flag(EntityFlags::BREATHING, is_breathing);
                 metadata.set_short(EntityKeys::AIR, air_supply);
                 metadata.set_short(EntityKeys::MAX_AIR, max_air);
 
@@ -1404,6 +1429,31 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                         sends.push((*player, OutPacket::SetEntityData(packet.clone())));
                     }
                 }
+            }
+            NetworkIntent::SyncOnFire(sc_game::net::SyncOnFire { entity_id, on_fire }) => {
+                emit_actor_state_metadata(
+                    &world,
+                    &runtime_routes,
+                    &players,
+                    entity_id,
+                    Some(on_fire),
+                    None,
+                    &mut sends,
+                );
+            }
+            NetworkIntent::SyncFreezing(sc_game::net::SyncFreezing {
+                entity_id,
+                strength,
+            }) => {
+                emit_actor_state_metadata(
+                    &world,
+                    &runtime_routes,
+                    &players,
+                    entity_id,
+                    None,
+                    Some(strength),
+                    &mut sends,
+                );
             }
             NetworkIntent::BeginDimensionTransition(sc_game::net::BeginDimensionTransition {
                 entity_id,
@@ -1822,6 +1872,8 @@ fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
         })
         | NetworkIntent::CompleteItemUse(sc_game::net::CompleteItemUse { entity_id, .. })
         | NetworkIntent::SyncAirSupply(sc_game::net::SyncAirSupply { entity_id, .. })
+        | NetworkIntent::SyncOnFire(sc_game::net::SyncOnFire { entity_id, .. })
+        | NetworkIntent::SyncFreezing(sc_game::net::SyncFreezing { entity_id, .. })
         | NetworkIntent::BeginDimensionTransition(sc_game::net::BeginDimensionTransition {
             entity_id,
             ..
@@ -2076,7 +2128,8 @@ fn write_player_state_flags(
     metadata.set_flag(EntityFlags::CAN_CLIMB, true);
     metadata.set_flag(EntityFlags::HAS_COLLISION, true);
     metadata.set_flag(EntityFlags::GRAVITY, true);
-    let is_breathing = runtime_entity(runtime_routes, entity_id)
+    let player_opt = runtime_entity(runtime_routes, entity_id);
+    let is_breathing = player_opt
         .and_then(|player| world.get_component::<sc_game::oxygen::OxygenClock>(&player))
         .map(|clock| clock.inner.read().is_breathing)
         .unwrap_or(!is_swimming);
@@ -2084,10 +2137,117 @@ fn write_player_state_flags(
     metadata.set_flag(EntityFlags::SWIMMING, is_swimming);
     metadata.set_flag(
         EntityFlags::USING_ITEM,
-        runtime_entity(runtime_routes, entity_id)
+        player_opt
             .is_some_and(|player| world.get_component::<sc_game::item::UsingItemState>(&player).is_some()),
     );
+    let on_fire = player_opt
+        .and_then(|player| world.get_component::<sc_game::damage::OnFire>(&player))
+        .is_some_and(|fire| fire.is_on_fire());
+    let fire_immune = player_opt.is_some_and(|player| {
+        world
+            .get_component::<sc_packloader::entity::component::FireImmune>(&player)
+            .is_some()
+    });
+    metadata.set_flag(EntityFlags::ONFIRE, on_fire);
+    metadata.set_flag(EntityFlags::FIRE_IMMUNE, fire_immune);
     metadata.set_float(EntityKeys::BOUNDING_BOX_HEIGHT, if is_swimming { 0.6 } else { 1.8 });
+}
+
+fn write_mob_state_flags(
+    metadata: &mut Vec<EntityMetadataEntry>,
+    world: &World,
+    mob: &EntityId,
+    on_fire_override: Option<bool>,
+) {
+    let has_gravity = world
+        .get_component::<sc_entity::motion::PhysicsBody>(mob)
+        .map(|body| body.gravity > 0.0)
+        .unwrap_or(true);
+    let name_tag_always = world
+        .get_component::<sc_entity::name_tag::EntityNameTag>(mob)
+        .is_some_and(|tag| tag.always_visible);
+    let on_fire = on_fire_override.unwrap_or_else(|| {
+        world
+            .get_component::<sc_game::damage::OnFire>(mob)
+            .is_some_and(|f| f.is_on_fire())
+    });
+    let fire_immune = world
+        .get_component::<sc_packloader::entity::component::FireImmune>(mob)
+        .is_some();
+    metadata.set_flag(EntityFlags::CAN_SHOW_NAMETAG, true);
+    metadata.set_flag(EntityFlags::HAS_COLLISION, true);
+    metadata.set_flag(EntityFlags::GRAVITY, has_gravity);
+    metadata.set_flag(EntityFlags::BREATHING, true);
+    metadata.set_flag(EntityFlags::ALWAYS_SHOW_NAMETAG, name_tag_always);
+    metadata.set_flag(EntityFlags::ONFIRE, on_fire);
+    metadata.set_flag(EntityFlags::FIRE_IMMUNE, fire_immune);
+}
+
+fn emit_actor_state_metadata(
+    world: &World,
+    runtime_routes: &HashMap<u64, RuntimeEntityRoute>,
+    players: &[EntityId],
+    entity_id: u64,
+    on_fire_override: Option<bool>,
+    freezing_strength: Option<f32>,
+    sends: &mut Vec<(EntityId, OutPacket)>,
+) {
+    let Some(world_id) = runtime_world(runtime_routes, entity_id) else {
+        return;
+    };
+    let Some(target) = runtime_entity(runtime_routes, entity_id) else {
+        return;
+    };
+    let is_player = world.get_component::<PlayerConnection>(&target).is_some()
+        || world
+            .get_component::<sc_utils::game::client::MinecraftClient>(&target)
+            .is_some()
+        || players.contains(&target);
+
+    let mut metadata: Vec<EntityMetadataEntry> = Vec::new();
+    if is_player {
+        let is_swimming = world
+            .get_component::<sc_game::movement::Swimming>(&target)
+            .is_some_and(|s| s.is_swimming());
+        write_player_state_flags(&mut metadata, world, runtime_routes, entity_id, is_swimming);
+        if let Some(on_fire) = on_fire_override {
+            metadata.set_flag(EntityFlags::ONFIRE, on_fire);
+        }
+    } else {
+        write_mob_state_flags(&mut metadata, world, &target, on_fire_override);
+    }
+
+    if let Some(strength) = freezing_strength {
+        metadata.set_float(
+            EntityKeys::FREEZING_EFFECT_STRENGTH,
+            strength.clamp(0.0, 1.0),
+        );
+    }
+
+    let packet = SetEntityData {
+        entity_runtime_id: entity_id,
+        metadata,
+        frame: 0,
+    };
+
+    if is_player {
+        sends.push((target, OutPacket::SetEntityData(packet.clone())));
+        for player in players.iter().filter(|p| same_world(world, p, &world_id)) {
+            let is_self = world
+                .get_component::<MinecraftEntityId>(player)
+                .map(|id| id.0 == entity_id)
+                .unwrap_or(false);
+            if !is_self {
+                sends.push((*player, OutPacket::SetEntityData(packet.clone())));
+            }
+        }
+    } else {
+        for player in players.iter().filter(|p| same_world(world, p, &world_id)) {
+            if sees_entity(world, runtime_routes, entity_id, player) {
+                sends.push((*player, OutPacket::SetEntityData(packet.clone())));
+            }
+        }
+    }
 }
 
 fn sound_name(cue: &SoundCue) -> &str {
@@ -2347,5 +2507,82 @@ mod tests {
             tracker.track(3, ContainerSetData::FURNACE_LIT_DURATION, 1600),
             "after clear, duration sends again"
         );
+    }
+
+    #[test]
+    fn player_and_mob_state_flags_preserve_onfire_fire_immune_gravity_and_freezing() {
+        use crate::protocol::server::misc::EntityMetadataValue;
+
+        let world = World::new();
+        let player = world.spawn(sc_utils::components::DisplayName("flag-player".to_string()));
+        world.add_component(&player, MinecraftEntityId(77));
+        let on_fire = sc_game::damage::OnFire::new();
+        {
+            let mut d = on_fire.inner.write();
+            d.fire_ticks = 100;
+            d.was_on_fire = true;
+        }
+        world.add_component(&player, on_fire);
+        world.add_component(
+            &player,
+            sc_packloader::entity::component::FireImmune {},
+        );
+        let clock = sc_game::oxygen::OxygenClock::new();
+        clock.inner.write().is_breathing = true;
+        world.add_component(&player, clock);
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            77u64,
+            RuntimeEntityRoute {
+                entity: player,
+                world_id: None,
+            },
+        );
+
+        let mut player_meta = Vec::new();
+        write_player_state_flags(&mut player_meta, &world, &routes, 77, false);
+        let flags_long = player_meta
+            .iter()
+            .find(|e| e.key == EntityKeys::FLAGS)
+            .and_then(|e| match e.value {
+                EntityMetadataValue::Long(v) => Some(v),
+                _ => None,
+            })
+            .expect("FLAGS entry must exist");
+        assert_ne!(flags_long & (1i64 << EntityFlags::GRAVITY), 0, "GRAVITY set");
+        assert_ne!(flags_long & (1i64 << EntityFlags::BREATHING), 0, "BREATHING set");
+        assert_ne!(flags_long & (1i64 << EntityFlags::ONFIRE), 0, "ONFIRE preserved");
+        assert_ne!(
+            flags_long & (1i64 << EntityFlags::FIRE_IMMUNE),
+            0,
+            "FIRE_IMMUNE preserved"
+        );
+
+        let mob = world.spawn(sc_utils::components::DisplayName("flag-mob".to_string()));
+        world.add_component(&mob, MinecraftEntityId(88));
+        world.add_component(&mob, sc_entity::motion::PhysicsBody::default());
+        let mut mob_meta = Vec::new();
+        write_mob_state_flags(&mut mob_meta, &world, &mob, Some(true));
+        mob_meta.set_float(EntityKeys::FREEZING_EFFECT_STRENGTH, 0.75);
+        let mob_flags = mob_meta
+            .iter()
+            .find(|e| e.key == EntityKeys::FLAGS)
+            .and_then(|e| match e.value {
+                EntityMetadataValue::Long(v) => Some(v),
+                _ => None,
+            })
+            .expect("mob FLAGS entry");
+        assert_ne!(mob_flags & (1i64 << EntityFlags::GRAVITY), 0);
+        assert_ne!(mob_flags & (1i64 << EntityFlags::ONFIRE), 0);
+        let freeze_val = mob_meta
+            .iter()
+            .find(|e| e.key == EntityKeys::FREEZING_EFFECT_STRENGTH)
+            .and_then(|e| match e.value {
+                EntityMetadataValue::Float(v) => Some(v),
+                _ => None,
+            });
+        assert_eq!(freeze_val, Some(0.75));
+        assert_eq!(EntityKeys::FREEZING_EFFECT_STRENGTH, 120);
     }
 }

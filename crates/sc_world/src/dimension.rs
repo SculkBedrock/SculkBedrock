@@ -673,7 +673,7 @@ impl DimensionRegistrySnapshot {
                     "{source_label}: invalid vertical bounds [{min_y}, {max_y}]"
                 )));
             }
-            let subchunk = SUBCHUNK_SIZE as i32;
+            let subchunk = SUBCHUNK_SIZE;
             if min_y.rem_euclid(subchunk) != 0 || (max_y + 1).rem_euclid(subchunk) != 0 {
                 return Err(DimensionCompileError::invalid(format!(
                     "{source_label}: vertical bounds [{min_y}, {max_y}] must align to 16-block subchunks (min_y % 16 == 0 and (max_y + 1) % 16 == 0)"

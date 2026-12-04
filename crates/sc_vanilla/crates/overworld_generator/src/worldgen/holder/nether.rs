@@ -78,7 +78,7 @@ impl NetherTerrainHolder {
             Arc::new(NormalNoise::new(
                 &mut id,
                 -5,
-                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.013333333333333334],
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.013_333_334],
             ))
         };
         let soulsand_noise = {
@@ -96,7 +96,7 @@ impl NetherTerrainHolder {
                     0.0,
                     0.0,
                     0.0,
-                    0.013333333333333334,
+                    0.013_333_334,
                 ],
             ))
         };

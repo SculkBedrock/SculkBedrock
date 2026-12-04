@@ -4,7 +4,7 @@
 //! NBT write entry point: `NbtWriter` plus `NbtWriteTrait` implementations; `NbtCustomWrite`
 //! provides the NBT representation for custom types such as bool.
 
-use crate::{write_impl, NbtValue};
+use crate::NbtValue;
 use std::io;
 use sc_binary::ByteWriter;
 pub use sc_nbt_macros::NbtWrite;
@@ -78,7 +78,7 @@ where
         }
 
         //Check Type
-        let mat = self.get(0)?.to_nbt()?;
+        let mat = self.first()?.to_nbt()?;
         match mat {
             NbtValue::Byte(_) => {
                 let mut vec = Vec::new();

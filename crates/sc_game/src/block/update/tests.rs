@@ -275,6 +275,262 @@ fn compile_fluid_test_bundle() -> (
         }"#,
     );
 
+    let seagrass = (
+        "blocks/minecraft/seagrass.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:seagrass",
+                    "states": {"sea_grass_type": ["default", "double_bot", "double_top"]}
+                },
+                "components": {
+                    "sc:replaceable": true,
+                    "sc:can_contain_liquid": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:plant": {
+                        "medium": {
+                            "mode": "required",
+                            "liquid_kind": "water",
+                            "water_mode": "source_or_falling",
+                            "promote_falling_to_source": true,
+                            "allow_layer1_blocks": ["minecraft:frosted_ice"]
+                        },
+                        "support_rules": [
+                            {
+                                "require_solid": true,
+                                "deny_blocks": ["minecraft:magma", "minecraft:soul_sand"]
+                            }
+                        ],
+                        "double_part": {
+                            "property": "sea_grass_type",
+                            "lower": "double_bot",
+                            "upper": "double_top",
+                            "place_both": false
+                        }
+                    }
+                },
+                "sc:protocol_runtime_ids": [9, 10, 11]
+            }
+        }"#,
+    );
+    let kelp = (
+        "blocks/minecraft/kelp.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:kelp",
+                    "states": {"kelp_age": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]}
+                },
+                "components": {
+                    "sc:can_contain_liquid": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:plant": {
+                        "medium": {
+                            "mode": "required",
+                            "liquid_kind": "water",
+                            "water_mode": "source_or_falling",
+                            "promote_falling_to_source": true,
+                            "allow_layer1_blocks": ["minecraft:frosted_ice"]
+                        },
+                        "support_rules": [
+                            {
+                                "allow_self": true,
+                                "require_solid": true,
+                                "deny_blocks": ["minecraft:magma", "minecraft:ice", "minecraft:soul_sand"]
+                            }
+                        ],
+                        "column_state": {
+                            "property": "kelp_age",
+                            "tip_on_place": "random_below_max",
+                            "stem_on_stack": "max",
+                            "tip_on_break_neighbor": "random_below_max"
+                        }
+                    }
+                },
+                "sc:protocol_runtime_ids": [500,501,502,503,504,505,506,507,508,509,510,511,512,513,514,515,516,517,518,519,520,521,522,523,524,525]
+            }
+        }"#,
+    );
+    let magma = (
+        "blocks/minecraft/magma.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:magma", "states": {}},
+                "components": {},
+                "sc:protocol_runtime_ids": [12]
+            }
+        }"#,
+    );
+    let ice = (
+        "blocks/minecraft/ice.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:ice", "states": {}},
+                "components": {},
+                "sc:protocol_runtime_ids": [13]
+            }
+        }"#,
+    );
+    let soul_sand = (
+        "blocks/minecraft/soul_sand.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:soul_sand", "states": {}},
+                "components": {},
+                "sc:protocol_runtime_ids": [14]
+            }
+        }"#,
+    );
+    let dirt = (
+        "blocks/minecraft/dirt.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:dirt", "states": {}},
+                "components": {},
+                "sc:protocol_runtime_ids": [15]
+            }
+        }"#,
+    );
+    let clay = (
+        "blocks/minecraft/clay.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:clay", "states": {}},
+                "components": {},
+                "sc:protocol_runtime_ids": [16]
+            }
+        }"#,
+    );
+    let reeds = (
+        "blocks/minecraft/reeds.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:reeds", "states": {}},
+                "components": {
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:plant": {
+                        "medium": {"mode": "forbidden"},
+                        "support_rules": [
+                            {"allow_self": true},
+                            {
+                                "allow_blocks": ["minecraft:dirt"],
+                                "require_anchor_adjacent_liquid": {"liquid_kind": "water"}
+                            }
+                        ]
+                    }
+                },
+                "sc:protocol_runtime_ids": [17]
+            }
+        }"#,
+    );
+    let small_dripleaf = (
+        "blocks/minecraft/small_dripleaf_block.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:small_dripleaf_block",
+                    "states": {
+                        "minecraft:cardinal_direction": ["south", "east", "north", "west"],
+                        "upper_block_bit": [false, true]
+                    }
+                },
+                "components": {
+                    "sc:can_contain_liquid": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:plant": {
+                        "medium": {"mode": "optional", "liquid_kind": "water", "water_mode": "source"},
+                        "support_rules": [
+                            {"when_in_liquid": false, "allow_blocks": ["minecraft:clay"]},
+                            {"when_in_liquid": true, "allow_blocks": ["minecraft:clay", "minecraft:dirt"]}
+                        ],
+                        "double_part": {
+                            "property": "upper_block_bit",
+                            "lower": false,
+                            "upper": true,
+                            "place_both": true,
+                            "copy_properties": ["minecraft:cardinal_direction"]
+                        }
+                    }
+                },
+                "sc:protocol_runtime_ids": [530,531,532,533,534,535,536,537]
+            }
+        }"#,
+    );
+    let big_dripleaf = (
+        "blocks/minecraft/big_dripleaf.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:big_dripleaf",
+                    "states": {
+                        "big_dripleaf_head": [false, true],
+                        "big_dripleaf_tilt": ["full_tilt", "none"],
+                        "minecraft:cardinal_direction": ["south", "east", "north", "west"]
+                    }
+                },
+                "components": {
+                    "sc:can_contain_liquid": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:plant": {
+                        "medium": {"mode": "optional", "liquid_kind": "water", "water_mode": "source"},
+                        "support_rules": [
+                            {"allow_self": true},
+                            {"allow_blocks": ["minecraft:clay", "minecraft:dirt"]}
+                        ],
+                        "place_properties": {"big_dripleaf_tilt": "none"},
+                        "column_state": {
+                            "property": "big_dripleaf_head",
+                            "tip_on_place": {"value": true},
+                            "stem_on_stack": {"value": false},
+                            "tip_on_break_neighbor": {"value": true},
+                            "inherit_properties": ["minecraft:cardinal_direction"]
+                        }
+                    }
+                },
+                "sc:protocol_runtime_ids": [540,541,542,543,544,545,546,547,548,549,550,551,552,553,554,555]
+            }
+        }"#,
+    );
+    let weeping_vines = (
+        "blocks/minecraft/weeping_vines.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:weeping_vines",
+                    "states": {"weeping_vines_age": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]}
+                },
+                "components": {
+                    "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                    "sc:plant": {
+                        "growth_direction": "down",
+                        "medium": {"mode": "forbidden"},
+                        "support_rules": [
+                            {"allow_self": true, "require_solid": true}
+                        ],
+                        "column_state": {
+                            "property": "weeping_vines_age",
+                            "tip_on_place": "random_below_max",
+                            "stem_on_stack": "max",
+                            "tip_on_break_neighbor": "random_below_max"
+                        }
+                    }
+                },
+                "sc:protocol_runtime_ids": [560,561,562,563,564,565,566,567,568,569,570,571,572,573,574,575,576,577,578,579,580,581,582,583,584,585]
+            }
+        }"#,
+    );
+
     let raws = [
         air,
         stone,
@@ -284,6 +540,17 @@ fn compile_fluid_test_bundle() -> (
         tallgrass,
         oak_stairs,
         oak_slab,
+        seagrass,
+        kelp,
+        magma,
+        ice,
+        soul_sand,
+        dirt,
+        clay,
+        reeds,
+        small_dripleaf,
+        big_dripleaf,
+        weeping_vines,
         water,
         flowing_water,
         lava,
@@ -342,6 +609,37 @@ fn compile_fluid_test_bundle() -> (
     let _ = items.register(
         ItemDefinition::new(14, "minecraft:stone")
             .block(block_hash(&registry, "minecraft:stone"))
+            .max_stack_size(64),
+    );
+    let snap_ref = json_registry.get().unwrap();
+    let _ = items.register(
+        ItemDefinition::new((-130i16) as u16, "minecraft:seagrass")
+            .block(snap_ref.default_hash("minecraft:seagrass").unwrap())
+            .max_stack_size(64),
+    );
+    let _ = items.register(
+        ItemDefinition::new(414, "minecraft:kelp")
+            .block(snap_ref.default_hash("minecraft:kelp").unwrap())
+            .max_stack_size(64),
+    );
+    let _ = items.register(
+        ItemDefinition::new(415, "minecraft:reeds")
+            .block(snap_ref.default_hash("minecraft:reeds").unwrap())
+            .max_stack_size(64),
+    );
+    let _ = items.register(
+        ItemDefinition::new(416, "minecraft:small_dripleaf_block")
+            .block(snap_ref.default_hash("minecraft:small_dripleaf_block").unwrap())
+            .max_stack_size(64),
+    );
+    let _ = items.register(
+        ItemDefinition::new(417, "minecraft:big_dripleaf")
+            .block(snap_ref.default_hash("minecraft:big_dripleaf").unwrap())
+            .max_stack_size(64),
+    );
+    let _ = items.register(
+        ItemDefinition::new(418, "minecraft:weeping_vines")
+            .block(snap_ref.default_hash("minecraft:weeping_vines").unwrap())
             .max_stack_size(64),
     );
 
@@ -1788,4 +2086,525 @@ fn custom_ultrawarm_dimension_drives_lava_speed_and_water_evaporation_without_di
     let intents = h.drain_intents();
     assert!(intents.iter().any(|i| matches!(i, NetworkIntent::PlaySound(_))));
     assert!(intents.iter().any(|i| matches!(i, NetworkIntent::PlayParticle(_))));
+}
+
+#[test]
+fn underwater_seagrass_and_kelp_follow_pnx_placement_age_and_support_rules() {
+    use crate::block::update::plant::block_identifier;
+    use sc_packloader::block::PropValue;
+
+    let mut h = TestHarness::new(WorldType::Overworld);
+    let air = block_hash(&h.reg, "minecraft:air");
+    let stone = block_hash(&h.reg, "minecraft:stone");
+    let magma = block_hash(&h.reg, "minecraft:magma");
+    let ice = block_hash(&h.reg, "minecraft:ice");
+    let soul_sand = block_hash(&h.reg, "minecraft:soul_sand");
+    let water0 = liquid_hash(&h.reg, "minecraft:water", 0);
+    let water2 = liquid_hash(&h.reg, "minecraft:flowing_water", 2);
+    let water8 = liquid_hash(&h.reg, "minecraft:flowing_water", 8);
+    let snapshot = h.world.get_resource::<BlockJsonRegistry>().unwrap().get().unwrap();
+    let seagrass = snapshot.default_hash("minecraft:seagrass").unwrap();
+    let seagrass_item_id = h.items.runtime_id_by_name("minecraft:seagrass").unwrap();
+    let kelp_item_id = h.items.runtime_id_by_name("minecraft:kelp").unwrap();
+
+    let kelp_age_of_pos = |h: &TestHarness, pos: BlockPosition| -> Option<i32> {
+        let rt = BlockRuntimeId(get_block(&h.world, &h.world_id, pos, 0));
+        let dense = h.reg.by_runtime_id(rt)?;
+        snapshot.state(dense.0)?.props.iter().find_map(|(k, v)| {
+            if k == "kelp_age" {
+                match v {
+                    PropValue::Int(i) => Some(*i),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let ident_at = |h: &TestHarness, pos: BlockPosition| -> Option<String> {
+        let rt = BlockRuntimeId(get_block(&h.world, &h.world_id, pos, 0));
+        block_identifier(&h.reg, &snapshot, rt).map(str::to_string)
+    };
+
+    // Build a 6x6x4 underwater pool above stone floor y=64.
+    fill_stone_floor(&h.world, &h.world_id, &h.reg, 64, 0..=5, 0..=5);
+    for x in 0..=5 {
+        for z in 0..=5 {
+            for y in 65..=68 {
+                set_block_raw(&h.world, &h.world_id, BlockPosition::new(x, y, z), 0, water0);
+            }
+        }
+    }
+
+    // Spawn player standing directly inside (2, 65, 2) underwater to test NO_COLLISION bypass.
+    let player = spawn_player(
+        &h.world,
+        &h.world_id,
+        Position::new(2.5, 65.0, 2.5),
+        Rotation::default(),
+        Gamemode::Survival,
+    );
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set(0, ItemStack::new(seagrass_item_id, 16));
+        inv.set(1, ItemStack::new(kelp_item_id, 16));
+        inv.set_selected_slot(0);
+    }
+
+    // 1. Seagrass placed underwater inside player AABB succeeds and survives fluid ticks.
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 64, 2),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: seagrass_item_id as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 0), seagrass);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 1), water0);
+
+    h.step_ticks(15);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 0), seagrass);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 1), water0);
+
+    // 2. Clicking existing seagrass with seagrass cannot stack (PNX replaceable & solid-ground check) and does NOT consume item!
+    let count_before_noop = h.world.get_component::<PlayerInventory>(&player).unwrap().get(0).unwrap().count;
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 65, 2),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: seagrass_item_id as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 66, 2), 0), water0);
+    assert_eq!(
+        h.world.get_component::<PlayerInventory>(&player).unwrap().get(0).unwrap().count,
+        count_before_noop,
+        "clicking seagrass with seagrass must be a no-op without consuming items"
+    );
+
+    // 3. Cannot place seagrass or kelp on dry air, shallow water (depth=2), magma, soul_sand, or ice (kelp).
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(0, 64, 0), 0, magma);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(0, 64, 1), 0, soul_sand);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(1, 64, 0), 0, ice);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(1, 65, 1), 0, water2);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(4, 65, 4), 0, air);
+    for (slot, item_id, pos) in [
+        (0u8, seagrass_item_id, BlockPosition::new(0, 64, 0)),
+        (0, seagrass_item_id, BlockPosition::new(0, 64, 1)),
+        (0, seagrass_item_id, BlockPosition::new(1, 64, 1)),
+        (0, seagrass_item_id, BlockPosition::new(4, 64, 4)),
+        (1, kelp_item_id, BlockPosition::new(0, 64, 0)),
+        (1, kelp_item_id, BlockPosition::new(0, 64, 1)),
+        (1, kelp_item_id, BlockPosition::new(1, 64, 0)),
+        (1, kelp_item_id, BlockPosition::new(4, 64, 4)),
+    ] {
+        {
+            let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+            inv.set_selected_slot(slot);
+        }
+        let target = BlockPosition::new(pos.x, pos.y + 1, pos.z);
+        let prev_l0 = get_block(&h.world, &h.world_id, target, 0);
+        h.world.send_event(PlaceBlockRequest {
+            entity: player,
+            position: pos,
+            face: 1,
+            hotbar_slot: slot as i32,
+            item_id: item_id as i32,
+            click_y: 1.0,
+        });
+        h.run_interactions();
+        h.step_one();
+        assert_eq!(get_block(&h.world, &h.world_id, target, 0), prev_l0);
+    }
+
+    // 4. Downward falling water (`depth=8`) accepts seagrass & promotes Layer 1 to still water0 (PNX isSourceOrFlowingDown).
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(2, 65, 3), 0, water8);
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set_selected_slot(0);
+    }
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 64, 3),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: seagrass_item_id as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 3), 0), seagrass);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 3), 1), water0);
+
+    // 5. Replacing seagrass with kelp (via sc:replaceable) preserves Layer 1 water and sets kelp_age in 0..=24.
+    {
+        let inv = h.world.get_component::<PlayerInventory>(&player).unwrap();
+        inv.set_selected_slot(1);
+    }
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 65, 2),
+        face: 1,
+        hotbar_slot: 1,
+        item_id: kelp_item_id as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(ident_at(&h, BlockPosition::new(2, 65, 2)).as_deref(), Some("minecraft:kelp"));
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 1), water0);
+    let first_age = kelp_age_of_pos(&h, BlockPosition::new(2, 65, 2)).expect("kelp_age");
+    assert!((0..25).contains(&first_age), "placed kelp_age must be 0..25, got {first_age}");
+
+    // 6. Stacking kelp on top of kelp updates down stem kelp_age to 25 and gives new top kelp_age in 0..=24.
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 65, 2),
+        face: 1,
+        hotbar_slot: 1,
+        item_id: kelp_item_id as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(ident_at(&h, BlockPosition::new(2, 66, 2)).as_deref(), Some("minecraft:kelp"));
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 66, 2), 1), water0);
+    assert_eq!(kelp_age_of_pos(&h, BlockPosition::new(2, 65, 2)), Some(25), "supporting kelp stem must update to age 25");
+    let top_age = kelp_age_of_pos(&h, BlockPosition::new(2, 66, 2)).expect("top kelp_age");
+    assert!((0..25).contains(&top_age), "stacked kelp tip must have kelp_age in 0..25, got {top_age}");
+
+    // 7. Breaking top kelp resets supporting kelp_age from 25 back to 0..25 (PNX BlockKelp.onBreak).
+    {
+        let client = h.world.get_component::<MinecraftClient>(&player).unwrap();
+        client.data.write().gamemode = Gamemode::Creative;
+    }
+    h.world.send_event(BreakBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 66, 2),
+        face: 1,
+        require_breaking_state: false,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 66, 2), 0), water0);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 66, 2), 1), air);
+    let reset_age = kelp_age_of_pos(&h, BlockPosition::new(2, 65, 2)).expect("reset kelp_age");
+    assert!((0..25).contains(&reset_age), "breaking top kelp must reset down kelp_age to 0..25, got {reset_age}");
+
+    // 8. Stack kelp 2 blocks high at (3, 65, 2) and (3, 66, 2), then break floor (3, 64, 2) —
+    //    both kelp blocks must cascade-break over ticks and restore water0!
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(3, 64, 2), 0, stone);
+    for (click_pos, kelp_pos) in [
+        (BlockPosition::new(3, 64, 2), BlockPosition::new(3, 65, 2)),
+        (BlockPosition::new(3, 65, 2), BlockPosition::new(3, 66, 2)),
+    ] {
+        h.world.send_event(PlaceBlockRequest {
+            entity: player,
+            position: click_pos,
+            face: 1,
+            hotbar_slot: 1,
+            item_id: kelp_item_id as i32,
+            click_y: 1.0,
+        });
+        h.run_interactions();
+        h.step_one();
+        assert_eq!(ident_at(&h, kelp_pos).as_deref(), Some("minecraft:kelp"));
+    }
+    h.world.send_event(BreakBlockRequest {
+        entity: player,
+        position: BlockPosition::new(3, 64, 2),
+        face: 1,
+        require_breaking_state: false,
+    });
+    h.run_interactions();
+    h.step_one();
+    h.step_ticks(4);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(3, 65, 2), 0), water0);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(3, 65, 2), 1), air);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(3, 66, 2), 0), water0);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(3, 66, 2), 1), air);
+
+    // 9. Breaking bottom half of tall seagrass (`double_bot`) pops `double_top` back to water0 on next tick!
+    let double_bot_idx = snapshot
+        .typed_state_of(
+            "minecraft:seagrass",
+            &[("sea_grass_type".to_string(), PropValue::String("double_bot".to_string()))],
+        )
+        .unwrap();
+    let double_top_idx = snapshot
+        .typed_state_of(
+            "minecraft:seagrass",
+            &[("sea_grass_type".to_string(), PropValue::String("double_top".to_string()))],
+        )
+        .unwrap();
+    let double_bot = snapshot.state(double_bot_idx).unwrap().hash;
+    let double_top = snapshot.state(double_top_idx).unwrap().hash;
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(5, 64, 5), 0, stone);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(5, 65, 5), 0, double_bot);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(5, 65, 5), 1, water0);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(5, 66, 5), 0, double_top);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(5, 66, 5), 1, water0);
+
+    h.world.send_event(BreakBlockRequest {
+        entity: player,
+        position: BlockPosition::new(5, 65, 5),
+        face: 1,
+        require_breaking_state: false,
+    });
+    h.run_interactions();
+    h.step_one();
+    h.step_ticks(2);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(5, 65, 5), 0), water0);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(5, 66, 5), 0), water0);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(5, 66, 5), 1), air);
+}
+
+#[test]
+fn sc_plant_component_drives_reeds_dripleafs_and_downward_vines() {
+    use crate::block::update::plant::block_identifier;
+    use sc_packloader::block::PropValue;
+
+    let mut h = TestHarness::new(WorldType::Overworld);
+    let air = block_hash(&h.reg, "minecraft:air");
+    let stone = block_hash(&h.reg, "minecraft:stone");
+    let dirt = block_hash(&h.reg, "minecraft:dirt");
+    let clay = block_hash(&h.reg, "minecraft:clay");
+    let water0 = liquid_hash(&h.reg, "minecraft:water", 0);
+    let reeds = block_hash(&h.reg, "minecraft:reeds");
+    let snapshot = h.world.get_resource::<BlockJsonRegistry>().unwrap().get().unwrap();
+
+    let reeds_item = h.items.runtime_id_by_name("minecraft:reeds").unwrap();
+    let small_dl_item = h.items.runtime_id_by_name("minecraft:small_dripleaf_block").unwrap();
+    let big_dl_item = h.items.runtime_id_by_name("minecraft:big_dripleaf").unwrap();
+    let vines_item = h.items.runtime_id_by_name("minecraft:weeping_vines").unwrap();
+
+    let prop_at = |h: &TestHarness, pos: BlockPosition, key: &str| -> Option<PropValue> {
+        let rt = BlockRuntimeId(get_block(&h.world, &h.world_id, pos, 0));
+        let dense = h.reg.by_runtime_id(rt)?;
+        snapshot
+            .state(dense.0)?
+            .props
+            .iter()
+            .find_map(|(k, v)| (k == key).then(|| v.clone()))
+    };
+    let ident_at = |h: &TestHarness, pos: BlockPosition| -> Option<String> {
+        let rt = BlockRuntimeId(get_block(&h.world, &h.world_id, pos, 0));
+        block_identifier(&h.reg, &snapshot, rt).map(str::to_string)
+    };
+
+    fill_stone_floor(&h.world, &h.world_id, &h.reg, 63, 0..=10, 0..=10);
+    let player = spawn_player(
+        &h.world,
+        &h.world_id,
+        Position::new(5.0, 65.0, 5.0),
+        Rotation::new(90.0, 0.0, 90.0),
+        Gamemode::Creative,
+    );
+
+    // ---- 1. Sugar cane (`minecraft:reeds`): needs adjacent water on dirt, stacks exempt, drains break column ----
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(2, 64, 2), 0, dirt);
+    // Dry dirt (no adjacent water) -> rejected.
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(2, 64, 2),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: reeds_item as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 0), air);
+
+    // Place water adjacent to dirt at (3, 64, 2) -> reeds succeeds & stacks 2 blocks high!
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(3, 64, 2), 0, water0);
+    for click_pos in [BlockPosition::new(2, 64, 2), BlockPosition::new(2, 65, 2)] {
+        h.world.send_event(PlaceBlockRequest {
+            entity: player,
+            position: click_pos,
+            face: 1,
+            hotbar_slot: 0,
+            item_id: reeds_item as i32,
+            click_y: 1.0,
+        });
+        h.run_interactions();
+        h.step_one();
+    }
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 0), reeds);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 66, 2), 0), reeds);
+
+    // Replace adjacent water at (3, 64, 2) with stone -> diagonal reeds wakes up and breaks both blocks!
+    push_block_via_queue(&h.world, &h.world_id, BlockPosition::new(3, 64, 2), 0, stone);
+    h.step_one();
+    h.step_ticks(4);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 65, 2), 0), air);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(2, 66, 2), 0), air);
+
+    // ---- 2. Small dripleaf: dry land rejects dirt, accepts clay, places BOTH halves copying direction; underwater accepts dirt! ----
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(4, 64, 4), 0, dirt);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(5, 64, 4), 0, clay);
+    // Dry dirt rejected:
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(4, 64, 4),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: small_dl_item as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(4, 65, 4), 0), air);
+
+    // Dry clay accepted -> places both lower & upper with matching cardinal_direction!
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(5, 64, 4),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: small_dl_item as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(
+        ident_at(&h, BlockPosition::new(5, 65, 4)).as_deref(),
+        Some("minecraft:small_dripleaf_block")
+    );
+    assert_eq!(
+        ident_at(&h, BlockPosition::new(5, 66, 4)).as_deref(),
+        Some("minecraft:small_dripleaf_block")
+    );
+    assert_eq!(prop_at(&h, BlockPosition::new(5, 65, 4), "upper_block_bit"), Some(PropValue::Byte(0)));
+    assert_eq!(prop_at(&h, BlockPosition::new(5, 66, 4), "upper_block_bit"), Some(PropValue::Byte(1)));
+    assert_eq!(
+        prop_at(&h, BlockPosition::new(5, 65, 4), "minecraft:cardinal_direction"),
+        prop_at(&h, BlockPosition::new(5, 66, 4), "minecraft:cardinal_direction")
+    );
+    // Breaking upper half pops lower half on next tick!
+    h.world.send_event(BreakBlockRequest {
+        entity: player,
+        position: BlockPosition::new(5, 66, 4),
+        face: 1,
+        require_breaking_state: false,
+    });
+    h.run_interactions();
+    h.step_one();
+    h.step_ticks(2);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(5, 65, 4), 0), air);
+
+    // Underwater dirt accepts small dripleaf & waterlogs both halves!
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(4, 65, 4), 0, water0);
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(4, 66, 4), 0, water0);
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(4, 64, 4),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: small_dl_item as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(
+        ident_at(&h, BlockPosition::new(4, 65, 4)).as_deref(),
+        Some("minecraft:small_dripleaf_block")
+    );
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(4, 65, 4), 1), water0);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(4, 66, 4), 1), water0);
+
+    // ---- 3. Big dripleaf: head=true + tilt=none on place, stacking flips lower head=false & inherits facing, break restores head=true! ----
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(7, 64, 4), 0, clay);
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(7, 64, 4),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: big_dl_item as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(prop_at(&h, BlockPosition::new(7, 65, 4), "big_dripleaf_head"), Some(PropValue::Byte(1)));
+    assert_eq!(
+        prop_at(&h, BlockPosition::new(7, 65, 4), "big_dripleaf_tilt"),
+        Some(PropValue::String("none".to_string()))
+    );
+    let base_dir = prop_at(&h, BlockPosition::new(7, 65, 4), "minecraft:cardinal_direction");
+
+    // Rotate player yaw before stacking: stacked top must still inherit lower stem's cardinal_direction!
+    {
+        let tf = h.world.get_component::<Transform>(&player).unwrap();
+        tf.inner.write().rotation = Rotation::new(180.0, 0.0, 180.0);
+    }
+    h.world.send_event(PlaceBlockRequest {
+        entity: player,
+        position: BlockPosition::new(7, 65, 4),
+        face: 1,
+        hotbar_slot: 0,
+        item_id: big_dl_item as i32,
+        click_y: 1.0,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(prop_at(&h, BlockPosition::new(7, 65, 4), "big_dripleaf_head"), Some(PropValue::Byte(0)));
+    assert_eq!(prop_at(&h, BlockPosition::new(7, 66, 4), "big_dripleaf_head"), Some(PropValue::Byte(1)));
+    assert_eq!(prop_at(&h, BlockPosition::new(7, 66, 4), "minecraft:cardinal_direction"), base_dir);
+
+    // Breaking top restores lower stem back to big_dripleaf_head=true!
+    h.world.send_event(BreakBlockRequest {
+        entity: player,
+        position: BlockPosition::new(7, 66, 4),
+        face: 1,
+        require_breaking_state: false,
+    });
+    h.run_interactions();
+    h.step_one();
+    assert_eq!(prop_at(&h, BlockPosition::new(7, 65, 4), "big_dripleaf_head"), Some(PropValue::Byte(1)));
+
+    // ---- 4. Weeping vines (`growth_direction: "down"`): hangs from ceiling, stacks downward updating age=25, ceiling break cascades down! ----
+    set_block_raw(&h.world, &h.world_id, BlockPosition::new(6, 70, 6), 0, stone);
+    for (click_pos, expected_pos) in [
+        (BlockPosition::new(6, 70, 6), BlockPosition::new(6, 69, 6)),
+        (BlockPosition::new(6, 69, 6), BlockPosition::new(6, 68, 6)),
+    ] {
+        h.world.send_event(PlaceBlockRequest {
+            entity: player,
+            position: click_pos,
+            face: 0, // DOWN face
+            hotbar_slot: 0,
+            item_id: vines_item as i32,
+            click_y: 0.0,
+        });
+        h.run_interactions();
+        h.step_one();
+        assert_eq!(
+            ident_at(&h, expected_pos).as_deref(),
+            Some("minecraft:weeping_vines")
+        );
+    }
+    assert_eq!(prop_at(&h, BlockPosition::new(6, 69, 6), "weeping_vines_age"), Some(PropValue::Int(25)));
+    let Some(PropValue::Int(tip_age)) = prop_at(&h, BlockPosition::new(6, 68, 6), "weeping_vines_age") else {
+        panic!("expected weeping_vines_age");
+    };
+    assert!((0..25).contains(&tip_age));
+
+    // Breaking ceiling stone cascades downward through both vines!
+    h.world.send_event(BreakBlockRequest {
+        entity: player,
+        position: BlockPosition::new(6, 70, 6),
+        face: 0,
+        require_breaking_state: false,
+    });
+    h.run_interactions();
+    h.step_one();
+    h.step_ticks(4);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(6, 69, 6), 0), air);
+    assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(6, 68, 6), 0), air);
 }

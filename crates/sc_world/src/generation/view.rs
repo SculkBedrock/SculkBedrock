@@ -463,7 +463,7 @@ impl GenerationView {
         let chunk_x = world_x >> 4;
         let chunk_z = world_z >> 4;
 
-        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or_else(|| {
+        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or({
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x,
@@ -490,7 +490,7 @@ impl GenerationView {
         let chunk_x = world_x >> 4;
         let chunk_z = world_z >> 4;
 
-        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or_else(|| {
+        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or({
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x,
@@ -516,7 +516,7 @@ impl GenerationView {
         let chunk_x = world_x >> 4;
         let chunk_z = world_z >> 4;
 
-        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or_else(|| {
+        let snapshot = self.snapshot(chunk_x, chunk_z).ok_or({
             GenerationContractError::MissingDependency {
                 dimension: self.dimension,
                 chunk_x,

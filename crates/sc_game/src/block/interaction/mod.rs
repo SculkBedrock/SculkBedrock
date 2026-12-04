@@ -76,60 +76,19 @@ pub mod placing;
 pub mod use_place;
 
 pub use breaking::handle_break_block;
-pub use mining::{advance_block_break, handle_abort_break, handle_start_break};
+pub use mining::{
+    advance_block_break, advance_block_break_in_region, handle_abort_break, handle_start_break,
+};
 pub use placing::{handle_place_block, resolve_block_placement_reservations};
 
-/// 秒到 tick 的换算基数（Bedrock 每秒 20 tick）。
-///
-/// Seconds-to-ticks conversion base (Bedrock runs 20 ticks/second).
-const TICKS_PER_SECOND: f32 = 20.0;
-
-/// 没有 `minecraft:destructible_by_mining` 的状态使用的**显式**回退时长
-/// （tick）。
-///
-/// **Explicit** fallback duration (ticks) for states without
-/// `minecraft:destructible_by_mining`.
-///
-/// 不是猜测：常量被显式命名，且启动时记录未声明状态的数量（参见
-/// `sc_bootstrap::load_block_bundle`）；权威数据到达后回退即消失。
-/// Not a guess: the constant is named explicitly and startup logs the
-/// undeclared-state count (see `sc_bootstrap::load_block_bundle`); the
-/// fallback vanishes once authoritative data arrives.
-pub const FALLBACK_BREAK_TIME_TICKS: i32 = 20;
-
-/// `BlockBreakProgress` 进度分母（协议固定 0..=65535）。
-///
-/// `BlockBreakProgress` progress denominator (protocol-fixed 0..=65535).
-const BREAK_PROGRESS_MAX: i32 = 65_535;
-
-/// 客户端预测与权威服务端计时的容差（tick；5 tick = 250ms）。
-///
-/// Tolerance between client prediction and authoritative server timing
-/// (ticks; 5 ticks = 250ms).
-///
-/// 实测（2026-10-07 线上日志）：由于服务端 `started_at` 从 START 包到达的
-/// tick 才开始，比客户端按下晚网络半程加 tick 量化，客户端总是比服务端
-/// 早 1-3 tick 提交（`need 60 ticks, have 58 ticks` /
-/// `need 350 ticks, have 347 ticks`）。容差内的完成直接落地（不回滚）；
-/// 超出容差的仍按作弊级早提交回滚并保留计时。
-/// Measured (2026-10-07 live logs): clients always submit 1-3 ticks earlier
-/// than the server (`need 60 ticks, have 58 ticks` /
-/// `need 350 ticks, have 347 ticks`) because server-side `started_at`
-/// starts on the tick the START packet arrives, later than the client press
-/// by network half-trip plus tick quantization. In-tolerance completions
-/// land directly (no rollback); out-of-tolerance ones still roll back as
-/// cheating-level early submits and keep timing.
-pub const BREAK_EARLY_TOLERANCE_TICKS: i32 = 5;
-
-/// 最大破坏/放置交互距离平方（格²），参照 PowerNukkitX `Player.java`：
-/// - 生存/冒险模式：7 格（`7² = 49.0`）
-/// - 创造模式：13 格（`13² = 169.0`）
-///
-/// Max break/place interaction distance squared (blocks²), matching PowerNukkitX:
-/// - Survival/Adventure: 7 blocks (`7² = 49.0`)
-/// - Creative: 13 blocks (`13² = 169.0`)
-const SURVIVAL_BLOCK_REACH_SQ: f32 = 49.0;
-const CREATIVE_BLOCK_REACH_SQ: f32 = 169.0;
+// 交互调参集中在 `crate::config::interaction`；原路径通过 `pub use` 保留。
+// Interaction tuning lives in `crate::config::interaction`; the old paths are
+// preserved through `pub use`.
+pub use crate::config::interaction::{BREAK_EARLY_TOLERANCE_TICKS, FALLBACK_BREAK_TIME_TICKS};
+use crate::config::interaction::{
+    BREAK_PROGRESS_MAX, CREATIVE_BLOCK_REACH_SQ, HOTBAR_SLOTS, SURVIVAL_BLOCK_REACH_SQ,
+};
+use crate::config::time::ticks_from_seconds_ceil;
 
 /// 面到偏移向量（0=down, 1=up, 2=north, 3=south, 4=west, 5=east）。
 ///
@@ -775,7 +734,7 @@ impl MiningProfile {
         if !seconds.is_finite() || seconds < 0.0 {
             return Self::fallback();
         }
-        let ticks = (seconds * TICKS_PER_SECOND).ceil() as i32;
+        let ticks = ticks_from_seconds_ceil(seconds);
         Self {
             required_ticks: ticks.max(1),
             unbreakable: false,
@@ -1156,7 +1115,7 @@ fn same_mining_target(
 pub fn handle_held_slot_changed(world: World, mut reader: EventReader<HeldSlotChanged>) {
     for event in reader.read() {
         let slot = event.slot;
-        if slot > 8 {
+        if slot >= HOTBAR_SLOTS {
             warn!("[interaction] HeldSlotChanged 槽位越界: {}", slot);
             continue;
         }
@@ -1221,7 +1180,7 @@ pub fn handle_open_inventory(world: World, mut reader: EventReader<OpenInventory
 ///   on the entity forever so the player can never open containers again.
 pub fn handle_close_inventory(world: World, mut reader: EventReader<CloseInventoryRequest>) {
     for request in reader.read() {
-        close_open_container(&world, &request);
+        close_open_container(&world, request);
     }
 }
 
@@ -1286,11 +1245,11 @@ fn close_open_container_inner(
     let container_type = if open.is_player_inventory() {
         -1
     } else if let Some((world_id, pos, _)) = open.chest_info() {
-        crate::inventory::crafting::container_type_at(&world, &world_id, pos).unwrap_or(0)
+        crate::inventory::crafting::container_type_at(world, &world_id, pos).unwrap_or(0)
     } else {
         open.workstation()
             .and_then(|(_, world_id, pos)| {
-                crate::inventory::crafting::container_type_at(&world, &world_id, pos)
+                crate::inventory::crafting::container_type_at(world, &world_id, pos)
             })
             .unwrap_or(0)
     };
@@ -1330,7 +1289,7 @@ fn close_open_container_inner(
             });
             if let Some((px, py, pz)) = paired {
                 IntentPublisher::new(outbox).publish(crate::net::PlayBlockAnimation {
-                    world_id: world_id.clone(),
+                    world_id,
                     cue: crate::net::BlockAnimationCue::ChestLid,
                     data: 0,
                     x: px,
@@ -2678,7 +2637,7 @@ mod tests {
             }
         );
         // base 0 goes to the 1-tick floor.
-        let mut instant = compiled.clone();
+        let mut instant = compiled;
         instant.base_seconds = 0.0;
         assert_eq!(
             mining_decision(&instant, &HandSnapshot::default()),
@@ -2809,7 +2768,7 @@ mod tests {
     /// an authoritative inventory resync.
     #[test]
     fn spawn_egg_creative_and_failure_paths() {
-        use sc_item::ItemStack;
+        
         use sc_utils::game::gamemode::Gamemode;
 
         // Creative: the egg stays in the slot.

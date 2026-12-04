@@ -250,15 +250,9 @@ pub(crate) fn gamemode_command(world: World, mut reader: EventReader<CommandInvo
 /// Finds an online player by name (case-insensitive).
 fn find_player_by_name(world: &World, name: &str) -> Option<sc_ecs::entity::EntityId> {
     use sc_utils::components::DisplayName;
-    for entity in world.entities_with_component::<PlayerConnection>() {
-        if world
+    world.entities_with_component::<PlayerConnection>().into_iter().find(|&entity| world
             .get_component::<DisplayName>(&entity)
-            .is_some_and(|display| display.0.eq_ignore_ascii_case(name))
-        {
-            return Some(entity);
-        }
-    }
-    None
+            .is_some_and(|display| display.0.eq_ignore_ascii_case(name)))
 }
 
 /// 执行 /give：发放版本包物品并做权威槽位同步。
@@ -1184,7 +1178,7 @@ mod tests {
     #[test]
     fn summon_requires_operator_permission() {
         use sc_command::events::RawCommandInput;
-        use sc_entity::MinecraftEntityId;
+        
 
         let (app, player, _world_id) = summon_test_app(false);
         app.finish();

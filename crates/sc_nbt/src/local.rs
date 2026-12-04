@@ -82,18 +82,18 @@ impl BedrockLocalNbt {
     #[inline]
     fn read_i8_array(reader: &mut ByteReader) -> io::Result<Vec<i8>> {
         let len = checked_len_i32(reader.read_i32_le()?, reader.as_slice().len(), 1)?;
-        Ok(reader.read_i8_bytes(len)?)
+        reader.read_i8_bytes(len)
     }
 
     #[inline]
     fn read_i32_le_array(reader: &mut ByteReader) -> io::Result<Vec<i32>> {
         let len = checked_len_i32(reader.read_i32_le()?, reader.as_slice().len(), 4)?;
-        Ok(reader.read_i32_le_array(len)?)
+        reader.read_i32_le_array(len)
     }
 
     fn read_i64_le_array(reader: &mut ByteReader) -> io::Result<Vec<i64>> {
         let len = checked_len_i32(reader.read_i32_le()?, reader.as_slice().len(), 8)?;
-        Ok(reader.read_i64_le_array(len)?)
+        reader.read_i64_le_array(len)
     }
     #[inline]
     fn read_any(reader: &mut ByteReader, type_id: u8, depth: usize) -> io::Result<NbtValue> {
@@ -319,18 +319,18 @@ impl JavaLocalNbt {
     #[inline]
     fn read_i8_array(reader: &mut ByteReader) -> io::Result<Vec<i8>> {
         let len = checked_len_i32(reader.read_i32()?, reader.as_slice().len(), 1)?;
-        Ok(reader.read_i8_bytes(len)?)
+        reader.read_i8_bytes(len)
     }
 
     #[inline]
     fn read_i32_array(reader: &mut ByteReader) -> io::Result<Vec<i32>> {
         let len = checked_len_i32(reader.read_i32()?, reader.as_slice().len(), 4)?;
-        Ok(reader.read_i32_array(len)?)
+        reader.read_i32_array(len)
     }
 
     fn read_i64_array(reader: &mut ByteReader) -> io::Result<Vec<i64>> {
         let len = checked_len_i32(reader.read_i32()?, reader.as_slice().len(), 8)?;
-        Ok(reader.read_i64_array(len)?)
+        reader.read_i64_array(len)
     }
     #[inline]
     fn read_any(reader: &mut ByteReader, type_id: u8, depth: usize) -> io::Result<NbtValue> {

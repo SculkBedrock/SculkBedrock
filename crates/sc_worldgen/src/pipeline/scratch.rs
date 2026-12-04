@@ -33,6 +33,8 @@ pub struct ScratchBuffer {
     pub eval_stamp: u64,
     pub cache_2d: Vec<(i32, i32, f32)>,
     pub cache_once: Vec<([i32; 3], u64, f32)>,
+    /// Y 无关 `CacheOnce` 槽位的区块级 `(x, z) -> 值` 缓存（跨 `eval_stamp` 有效）。
+    pub cache_once_2d: Vec<(i32, i32, f32)>,
     pub flat_cache: Vec<(i32, i32, f32)>,
     /// 当前正在填充格点角点值时 `CellCache` 槽临时值与脏位时间戳。
     pub cell_cache: Vec<(u64, f32)>,
@@ -71,6 +73,7 @@ impl ScratchBuffer {
             eval_stamp: 1,
             cache_2d: vec![(i32::MIN, i32::MIN, 0.0); plan.cache_2d_count],
             cache_once: vec![([i32::MIN, i32::MIN, i32::MIN], 0, 0.0); plan.cache_once_count],
+            cache_once_2d: vec![(i32::MIN, i32::MIN, 0.0); plan.cache_once_count],
             flat_cache: vec![(i32::MIN, i32::MIN, 0.0); plan.flat_cache_count],
             cell_cache: vec![(0, 0.0); plan.cell_cache_count],
             volume_cache_2d: vec![CachedVolume::default(); plan.cache_2d_count],
@@ -107,6 +110,7 @@ impl ScratchBuffer {
     #[inline]
     pub fn reset_chunk_caches(&mut self) {
         self.cache_2d.fill((i32::MIN, i32::MIN, 0.0));
+        self.cache_once_2d.fill((i32::MIN, i32::MIN, 0.0));
         self.flat_cache.fill((i32::MIN, i32::MIN, 0.0));
         self.advance_sample_stamp();
         for c in &mut self.volume_cache_2d {

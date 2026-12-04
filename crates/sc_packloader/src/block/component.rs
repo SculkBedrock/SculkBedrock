@@ -748,6 +748,365 @@ fn default_portal_non_player_cooldown() -> u16 {
     300
 }
 
+/// 植物延伸/生长方向（`sc:plant.growth_direction`）。
+///
+/// Plant growth / extension direction (`sc:plant.growth_direction`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlantGrowthDirection {
+    /// 向上延伸（锚点在下方 `y - 1`；海草、海带、甘蔗、垂滴叶、缠怨藤）。
+    #[default]
+    Up,
+    /// 向下垂挂（锚点在上方 `y + 1`；垂泪藤、洞穴藤蔓）。
+    Down,
+}
+
+/// 植物对液体环境的模式要求（`sc:plant.medium.mode`）。
+///
+/// Liquid medium policy for a plant (`sc:plant.medium.mode`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlantMediumMode {
+    /// 必须处于目标液体中（海草、海带）。
+    #[default]
+    Required,
+    /// 水陆两栖：在目标液体中自动含水，也可在空气中放置（小/大垂滴叶）。
+    Optional,
+    /// 禁止放置于液体中（甘蔗、普通陆生植物）。
+    Forbidden,
+}
+
+/// 液体深度匹配模式（`sc:plant.medium.water_mode`）。
+///
+/// Liquid depth matching mode (`sc:plant.medium.water_mode`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlantWaterMode {
+    /// 仅接受静水源（`liquid_depth == 0`）。
+    Source,
+    /// 接受静水源或竖直下落水（`liquid_depth == 0 || (liquid_depth & 0x8) != 0`）。
+    #[default]
+    SourceOrFalling,
+}
+
+/// 植物的液体/淹没环境配置（`sc:plant.medium`）。
+///
+/// Plant liquid / submerged medium specification (`sc:plant.medium`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlantMedium {
+    #[serde(default)]
+    pub mode: PlantMediumMode,
+    #[serde(default = "default_plant_liquid_kind")]
+    pub liquid_kind: String,
+    #[serde(default)]
+    pub water_mode: PlantWaterMode,
+    #[serde(default)]
+    pub promote_falling_to_source: bool,
+    #[serde(default)]
+    pub allow_layer1_blocks: Vec<String>,
+}
+
+fn default_plant_liquid_kind() -> String {
+    "water".to_string()
+}
+
+/// 锚点水平邻接液体要求（如甘蔗底座四邻需邻水/霜冰）。
+///
+/// Requirement that at least one horizontal neighbor of the anchor carries a given liquid
+/// (e.g. sugar cane next to water or frosted ice).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlantAdjacentLiquid {
+    #[serde(default = "default_plant_liquid_kind")]
+    pub liquid_kind: String,
+    #[serde(default)]
+    pub allow_blocks: Vec<String>,
+}
+
+/// 单条植物支撑规则（`sc:plant.support_rules[i]`，多条规则之间为逻辑或）。
+///
+/// One plant support rule (`sc:plant.support_rules[i]`; multiple rules are OR-combined).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlantSupportRule {
+    /// 仅在指定液体环境（`Some(true)` = 含水、`Some(false)` = 陆地、`None` = 不限）下生效。
+    #[serde(default)]
+    pub when_in_liquid: Option<bool>,
+    /// 锚点格为同类方块时是否满足本规则（命中时豁免 `require_solid` 与 `allow_blocks`）。
+    #[serde(default)]
+    pub allow_self: bool,
+    /// 锚点格是否必须为实心方块（`flags::SOLID`）。
+    #[serde(default)]
+    pub require_solid: bool,
+    /// 非空时锚点格标识符必须命中白名单。
+    #[serde(default)]
+    pub allow_blocks: Vec<String>,
+    /// 锚点格标识符黑名单。
+    #[serde(default)]
+    pub deny_blocks: Vec<String>,
+    /// 可选：要求锚点格 4 个水平邻格至少存在一格满足该液体条件（含 Layer 1 含水）。
+    #[serde(default)]
+    pub require_anchor_adjacent_liquid: Option<PlantAdjacentLiquid>,
+    /// 可选：要求植物自身 4 个水平邻格均不可为实心方块（如仙人掌）。
+    #[serde(default)]
+    pub forbid_self_adjacent_solid: bool,
+}
+
+/// 方块状态属性字面量（支持 `bool` / `i32` / `String`）。
+///
+/// Typed block-state property literal (`bool` / `i32` / `String`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PlantPropLiteral {
+    Bool(bool),
+    Int(i32),
+    String(String),
+}
+
+impl PlantPropLiteral {
+    /// 转为统一的 [`crate::block::parse::PropValue`]。
+    pub fn to_prop_value(&self) -> crate::block::parse::PropValue {
+        match self {
+            Self::Bool(b) => crate::block::parse::PropValue::Byte(if *b { 1 } else { 0 }),
+            Self::Int(i) => crate::block::parse::PropValue::Int(*i),
+            Self::String(s) => crate::block::parse::PropValue::String(s.clone()),
+        }
+    }
+}
+
+/// 双格成对植物规则（`sc:plant.double_part`）。
+///
+/// Two-block paired plant rule (`sc:plant.double_part`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlantDoublePart {
+    pub property: String,
+    pub lower: PlantPropLiteral,
+    pub upper: PlantPropLiteral,
+    /// `true` 时手动放置自动写入 `lower` 与 `upper` 两格（小垂滴叶/高草）；
+    /// `false` 时仅在更新期校验已成对态（高海草）。
+    #[serde(default)]
+    pub place_both: bool,
+    /// 同步放置两格时，从下半格复制到上半格的状态属性列表（如朝向）。
+    #[serde(default)]
+    pub copy_properties: Vec<String>,
+}
+
+/// 柱状植物状态联动动作（`sc:plant.column_state`）。
+///
+/// State transition action for columnar plants (`sc:plant.column_state`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PlantStateAction {
+    #[default]
+    Keep,
+    RandomBelowMax,
+    Max,
+    Value(PlantPropLiteral),
+}
+
+impl<'de> serde::Deserialize<'de> for PlantStateAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ValueObj {
+            value: PlantPropLiteral,
+        }
+
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        match raw {
+            serde_json::Value::String(s) => match s.as_str() {
+                "keep" => Ok(Self::Keep),
+                "random_below_max" => Ok(Self::RandomBelowMax),
+                "max" => Ok(Self::Max),
+                other => Err(serde::de::Error::custom(format!(
+                    "未知的 PlantStateAction 动作 {other:?}（允许 \"keep\" / \"random_below_max\" / \"max\" 或 {{\"value\": ...}}）"
+                ))),
+            },
+            serde_json::Value::Object(_) => {
+                let obj: ValueObj =
+                    serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+                Ok(Self::Value(obj.value))
+            }
+            _ => Err(serde::de::Error::custom(
+                "PlantStateAction 必须是字符串动作名或 {\"value\": ...} 对象",
+            )),
+        }
+    }
+}
+
+/// 柱状植物茎/顶状态联动规则（`sc:plant.column_state`）。
+///
+/// Columnar plant tip/stem state linkage (`sc:plant.column_state`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlantColumnState {
+    pub property: String,
+    #[serde(default)]
+    pub tip_on_place: PlantStateAction,
+    #[serde(default)]
+    pub stem_on_stack: PlantStateAction,
+    #[serde(default)]
+    pub tip_on_break_neighbor: PlantStateAction,
+    /// 向上/向下堆叠在同类方块上时，从锚点继承的状态属性列表（如大垂滴叶朝向）。
+    #[serde(default)]
+    pub inherit_properties: Vec<String>,
+}
+
+/// 危害/环境效果触发方式（`sc:hazard.trigger`）。
+///
+/// Trigger geometry for block hazards (`sc:hazard.trigger`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HazardTrigger {
+    /// 实体碰撞盒与方块内部区域（向内收缩 `aabb_inset`）相交（岩浆、火、水、细雪）。
+    #[default]
+    Inside,
+    /// 实体站立在方块顶面（岩浆块）。
+    StandOn,
+    /// 实体碰撞盒外扩 `aabb_inset` 后与方块相交（仙人掌）。
+    Touch,
+}
+
+/// 危害伤害来源分类（`sc:hazard.damage.cause`）。
+///
+/// Damage cause classification for block hazards (`sc:hazard.damage.cause`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HazardDamageCause {
+    #[default]
+    Contact,
+    Lava,
+    Fire,
+    Magma,
+}
+
+/// 接触危害的直接伤害配置（`sc:hazard.damage`）。
+///
+/// Direct contact damage specification (`sc:hazard.damage`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HazardDamage {
+    pub amount: f32,
+    #[serde(default)]
+    pub cause: HazardDamageCause,
+    #[serde(default = "default_hazard_interval_ticks")]
+    pub interval_ticks: u16,
+    #[serde(default)]
+    pub bypass_if_sneaking: bool,
+}
+
+fn default_hazard_interval_ticks() -> u16 {
+    10
+}
+
+/// 接触危害的点燃配置（`sc:hazard.ignite`）。
+///
+/// Ignition configuration (`sc:hazard.ignite`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HazardIgnite {
+    pub ticks: u32,
+    #[serde(default = "default_burn_damage")]
+    pub burn_damage: f32,
+    #[serde(default = "default_burn_interval_ticks")]
+    pub burn_interval_ticks: u16,
+}
+
+fn default_burn_damage() -> f32 {
+    1.0
+}
+
+fn default_burn_interval_ticks() -> u16 {
+    20
+}
+
+/// 接触危害的冰冻配置（`sc:hazard.freeze`）。
+///
+/// Freezing accumulation & damage specification (`sc:hazard.freeze`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HazardFreeze {
+    #[serde(default = "default_freeze_max_ticks")]
+    pub max_ticks: u16,
+    #[serde(default = "default_freeze_accumulate")]
+    pub accumulate_per_tick: u16,
+    #[serde(default = "default_freeze_thaw")]
+    pub thaw_per_tick: u16,
+    #[serde(default = "default_burn_damage")]
+    pub damage: f32,
+    #[serde(default = "default_freeze_damage_interval")]
+    pub damage_interval_ticks: u16,
+}
+
+fn default_freeze_max_ticks() -> u16 {
+    140
+}
+
+fn default_freeze_accumulate() -> u16 {
+    1
+}
+
+fn default_freeze_thaw() -> u16 {
+    2
+}
+
+fn default_freeze_damage_interval() -> u16 {
+    40
+}
+
+fn default_hazard_inset() -> f32 {
+    0.001
+}
+
+/// 数据驱动的方块危害/灭火/冰冻组件（`sc:hazard`）。
+///
+/// Data-driven block hazard, extinguish and freeze component (`sc:hazard`).
+#[derive(Clone, Component, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Hazard {
+    #[serde(default)]
+    pub trigger: HazardTrigger,
+    #[serde(default = "default_hazard_inset")]
+    pub aabb_inset: f32,
+    #[serde(default)]
+    pub damage: Option<HazardDamage>,
+    #[serde(default)]
+    pub ignite: Option<HazardIgnite>,
+    #[serde(default)]
+    pub freeze: Option<HazardFreeze>,
+    #[serde(default)]
+    pub extinguish_fire: bool,
+    #[serde(default)]
+    pub extinguish_destroys_block: bool,
+    #[serde(default)]
+    pub destroy_items: bool,
+}
+
+/// 数据驱动的植物行为组件（`sc:plant`）。
+///
+/// Data-driven plant behavior component (`sc:plant`).
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Plant {
+    #[serde(default)]
+    pub growth_direction: PlantGrowthDirection,
+    #[serde(default)]
+    pub medium: Option<PlantMedium>,
+    #[serde(default)]
+    pub support_rules: Vec<PlantSupportRule>,
+    #[serde(default)]
+    pub double_part: Option<PlantDoublePart>,
+    #[serde(default)]
+    pub column_state: Option<PlantColumnState>,
+    /// 手动放置时强制写入的初始状态属性（例如 `big_dripleaf_tilt: "none"`）。
+    #[serde(default)]
+    pub place_properties: std::collections::BTreeMap<String, PlantPropLiteral>,
+}
+
 /// Client-side/future ignore list: legal vanilla file content the server currently does not consume.
 /// Dropped at parse time (shapes vary: string/object/array), never enters snapshots.
 pub const IGNORED_COMPONENTS: &[&str] = &[
@@ -792,9 +1151,11 @@ mod tests {
                 "sc:chest",
                 "sc:crafting_table",
                 "sc:furnace",
+                "sc:hazard",
                 "sc:liquid",
                 "sc:mining",
                 "sc:needs_support",
+                "sc:plant",
                 "sc:portal",
                 "sc:random_tick",
                 "sc:replaceable",

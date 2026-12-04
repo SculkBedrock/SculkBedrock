@@ -26,12 +26,8 @@ pub fn find_spawn_xz(
     if targets.is_empty() {
         return None;
     }
-    if biome_source
-        .sample_climate_quart(sampler, 0, 0, 0)
-        .is_none()
-    {
-        return None;
-    }
+    biome_source
+        .sample_climate_quart(sampler, 0, 0, 0)?;
 
     let boxes: Vec<QuantizedBox> = targets.iter().map(QuantizedBox::from_cube).collect();
     let mut best = eval_candidate(&boxes, biome_source, sampler, 0, 0);

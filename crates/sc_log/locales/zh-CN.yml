@@ -12,7 +12,7 @@ console.resource_pack: "§e加载资源包 >> §a已加载 §b%{count} §a个资
 console.behavior_pack: "§e加载资源包 >> §a已加载 §b%{count} §a个行为包, 耗时: §b%{ms}ms§r"
 console.resource_pack.entities: "§e加载资源包 >> §a共计加载 §b%{count} §a个实体§r"
 console.resource_pack.entities.error: "§e加载资源包 >> §c加载实体失败: §b%{name} >> 原因: %{reason}§r"
-console.resource_pack.items: "§e加载资源包 >> 共计加载 %{count} 个物品§r"
+console.resource_pack.items: "§e加载资源包 >> §a共计加载 §b%{count} §a个物品§r"
 console.resource_pack.items.error: "§c加载资源包错误 >> 加载物品失败: §r%{name} §c>> §e原因: §r%{reason}§r"
 console.level.load: "§e加载世界 >> §a共计加载 §b%{count} §a个世界, 耗时: §b%{ms}ms§r"
 console.level.generate: "§e生成世界 >> §a已生成 §b%{level} §a世界§r"

@@ -195,7 +195,7 @@ impl Ack {
     /// empty input yields an empty message.
     pub fn from_records(mut sequences: Vec<u32>, nack: bool) -> Self {
         // there at least one record
-        if sequences.len() > 0 {
+        if !sequences.is_empty() {
             // these sequences may not be in order.
             for seq in sequences.iter_mut() {
                 *seq &= 0x00FF_FFFF;

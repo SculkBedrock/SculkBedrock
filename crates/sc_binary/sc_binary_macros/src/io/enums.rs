@@ -37,9 +37,7 @@ pub(crate) fn derive_enum(
     // get the repr attribute if it exists
     let repr = ast_ctx
         .1
-        .iter()
-        .filter(|attr| attr.path().is_ident("repr"))
-        .next();
+        .iter().find(|attr| attr.path().is_ident("repr"));
 
     // if there's no repr, we're using u8, otherwise we're using the repr specified.
     let repr_type = match repr {
@@ -51,7 +49,7 @@ pub(crate) fn derive_enum(
         None => {
             // we need to force the user to specify a repr attribute
             error_stream.append_all(
-                Error::new_spanned(&enum_name, "Enum must have a #[repr] attribute.")
+                Error::new_spanned(enum_name, "Enum must have a #[repr] attribute.")
                     .to_compile_error(),
             );
             return TokenStream::new();
@@ -116,7 +114,7 @@ pub(crate) fn derive_enum(
         let attributes = variant
             .attrs
             .iter()
-            .filter_map(|att| match parse_attribute(&att, error_stream) {
+            .filter_map(|att| match parse_attribute(att, error_stream) {
                 Ok(attr) => match attr {
                     IoAttr::Unknown => None,
                     IoAttr::Doc(_) => None,
@@ -132,7 +130,7 @@ pub(crate) fn derive_enum(
                 IoAttr::Satisfy(_) | IoAttr::IfPresent(_) | IoAttr::Require(_) => {
                     error_stream.append_all(
                         Error::new_spanned(
-                            &variant,
+                            variant,
                             "Attributes: #[satisfy], #[if_present], and #[require] are not valid on enum variants."
                         )
                         .to_compile_error()
@@ -228,7 +226,7 @@ fn parse_enum_variant(
                 let inner_attrs = field
                     .attrs
                     .iter()
-                    .filter_map(|att| match parse_attribute(&att, error_stream) {
+                    .filter_map(|att| match parse_attribute(att, error_stream) {
                         Ok(attr) => match attr {
                             IoAttr::Unknown => None,
                             _ => Some(attr),
@@ -237,7 +235,7 @@ fn parse_enum_variant(
                     })
                     .collect::<Vec<IoAttr>>();
 
-                if inner_attrs.len() != 0 {
+                if !inner_attrs.is_empty() {
                     error_stream.append_all(
                         Error::new_spanned(
                             field,

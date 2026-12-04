@@ -63,7 +63,7 @@ pub fn stream_parse(input: DeriveInput) -> Result<TokenStream> {
 
             if !enum_ty
                 .to_string()
-                .starts_with(|v| v == 'u' || v == 'i' || v == 'f')
+                .starts_with(['u', 'i', 'f'])
             {
                 return Err(Error::new_spanned(
                     representation,
@@ -109,7 +109,7 @@ pub fn stream_parse(input: DeriveInput) -> Result<TokenStream> {
                             );
                             // readers
                             readers.push(quote!(#discrim => Ok(Self::#var_name),));
-                            last_field = Some(discrim.clone());
+                            last_field = Some(discrim);
                         } else {
                             if last_field.is_some() {
                                 // The discriminant exists, but the variant is unit.
@@ -119,7 +119,7 @@ pub fn stream_parse(input: DeriveInput) -> Result<TokenStream> {
                                 match last_field.unwrap() {
                                     Expr::Lit(v) => {
                                         // get the literal value of the last field.
-                                        let lit = v.lit.clone();
+                                        let lit = v.lit;
                                         match lit {
                                             Lit::Int(literal_value) => {
                                                 let next =
@@ -165,7 +165,7 @@ pub fn stream_parse(input: DeriveInput) -> Result<TokenStream> {
                                 // If last field is none, then this is the first field.
                                 // In this case, we will just write the discriminant as 0.
                                 last_field = Some(Expr::Lit(ExprLit {
-                                    lit: Lit::Int(LitInt::new(&"0", Span::call_site())),
+                                    lit: Lit::Int(LitInt::new("0", Span::call_site())),
                                     attrs: Vec::new(),
                                 }));
 

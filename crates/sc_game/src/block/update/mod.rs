@@ -3,11 +3,13 @@
 //! Block update tick scheduler, pack startup validator, and non-recursive step executor.
 
 pub mod fluid;
+pub mod plant;
 
 use crate::net::{IntentPublisher, NetworkOutbox, PlayParticle, PlaySound};
 use fluid::{
     effective_fluid_at, fluid_step_decision, liquid_props_of, CachedCell, FluidWorldView,
 };
+use plant::{plant_of, PlantEnv};
 use sc_block::block_json::{BlockJsonRegistry, BlockJsonSnapshot};
 use sc_block::position::BlockPosition;
 use sc_block::registry::BlockStateRegistry;
@@ -189,24 +191,12 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
     if change.previous == change.current || (change.flags & update_flags::NEIGHBORS) == 0 {
         return;
     }
-    let (
-        Some(manager),
-        Some(registry),
-        Some(json_reg),
-        Some(flags_table),
-        Some(clock),
-        Some(mut queue),
-        Some(mut stats),
-    ) = (
+    let (Some(manager), Some(registry), Some(json_reg), Some(flags_table)) = (
         world.get_resource::<MinecraftWorldManager>(),
         world.get_resource::<BlockStateRegistry>(),
         world.get_resource::<BlockJsonRegistry>(),
         world.get_resource::<BlockComponentFlags>(),
-        world.get_resource::<BlockTickClock>(),
-        world.get_resource_mut::<BlockUpdateQueue>(),
-        world.get_resource_mut::<BlockUpdateStats>(),
-    )
-    else {
+    ) else {
         return;
     };
     let Some(snapshot) = json_reg.get() else {
@@ -215,26 +205,25 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
     let Some(mc_world) = manager.get_world(&change.world_id) else {
         return;
     };
-    let current_tick = clock.tick;
     let fast_lava = mc_world.capabilities().lava_fast_flow;
     let view = CachedMinecraftWorldView::new(mc_world);
 
-    // 1. Self reschedule when new block reacts (or Layer 0 waterlogged candidate stays active).
+    let mut pending_items: Vec<(BlockPosition, u8, u64, BlockUpdateKind, i8)> = Vec::new();
+
+    // 1. Self reschedule when new block reacts, and also keep active Layer 1 waterlogging scheduled.
     if change.layer == 0 {
         if let Some((delay, prio)) =
             update_delay_for_runtime(&registry, &snapshot, change.current, fast_lava)
         {
-            queue.enqueue_delay(
-                change.world_id.clone(),
+            pending_items.push((
                 change.position,
                 0,
                 delay,
                 BlockUpdateKind::Scheduled,
                 prio,
-                current_tick,
-                &mut stats,
-            );
-        } else if let Some(dense) = registry.by_runtime_id(change.current) {
+            ));
+        }
+        if let Some(dense) = registry.by_runtime_id(change.current) {
             // Newly placed waterloggable block or altered Layer 0 on an existing waterlogged cell.
             if flags_table.has(dense, sc_block::state::flags::CAN_CONTAIN_LIQUID) {
                 if let Some(cell) = view.cached_cell(change.position) {
@@ -243,37 +232,44 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
                     {
                         if fluid.can_waterlog {
                             let (rate, _) = fluid.effective_flow_params(fast_lava);
-                            queue.enqueue_delay(
-                                change.world_id.clone(),
+                            pending_items.push((
                                 change.position,
                                 1,
                                 u64::from(rate),
                                 BlockUpdateKind::Scheduled,
                                 0,
-                                current_tick,
-                                &mut stats,
-                            );
+                            ));
                         }
                     }
                 }
             }
         }
     } else if change.layer == 1 {
+        if let Some(cell) = view.cached_cell(change.position) {
+            if let Some((delay, prio)) =
+                update_delay_for_runtime(&registry, &snapshot, cell.layer0, fast_lava)
+            {
+                pending_items.push((
+                    change.position,
+                    0,
+                    delay,
+                    BlockUpdateKind::Neighbor,
+                    prio,
+                ));
+            }
+        }
         if let Some(ef) =
             effective_fluid_at(&view, &registry, &snapshot, &flags_table, change.position)
         {
             if ef.layer == 1 {
                 let (rate, _) = ef.fluid.effective_flow_params(fast_lava);
-                queue.enqueue_delay(
-                    change.world_id.clone(),
+                pending_items.push((
                     change.position,
                     1,
                     u64::from(rate),
                     BlockUpdateKind::Scheduled,
                     0,
-                    current_tick,
-                    &mut stats,
-                );
+                ));
             }
         }
     }
@@ -292,33 +288,165 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
         if let Some((delay, prio)) =
             update_delay_for_runtime(&registry, &snapshot, ncell.layer0, fast_lava)
         {
-            queue.enqueue_delay(
-                change.world_id.clone(),
-                npos,
-                0,
-                delay,
-                BlockUpdateKind::Neighbor,
-                prio,
-                current_tick,
-                &mut stats,
-            );
-        } else if let Some(ef) =
+            pending_items.push((npos, 0, delay, BlockUpdateKind::Neighbor, prio));
+        }
+        if let Some(ef) =
             effective_fluid_at(&view, &registry, &snapshot, &flags_table, npos)
         {
             if ef.layer == 1 {
                 let (rate, _) = ef.fluid.effective_flow_params(fast_lava);
-                queue.enqueue_delay(
-                    change.world_id.clone(),
-                    npos,
-                    1,
-                    u64::from(rate),
-                    BlockUpdateKind::Neighbor,
-                    0,
-                    current_tick,
-                    &mut stats,
-                );
+                pending_items.push((npos, 1, u64::from(rate), BlockUpdateKind::Neighbor, 0));
             }
         }
+        // 锚点邻接液体变更唤醒：当水平邻格变化时，通知站在该邻格上方/下方且声明了
+        // `require_anchor_adjacent_liquid` 的植物（如甘蔗底座旁的格点水被抽干）。
+        if dy == 0 {
+            for py_off in [1, -1] {
+                let py = npos.y + py_off;
+                if py < min_y || py > max_y {
+                    continue;
+                }
+                let ppos = BlockPosition::new(npos.x, py, npos.z);
+                let Some(pcell) = view.cached_cell(ppos) else {
+                    continue;
+                };
+                if let Some(p) = plant_of(&registry, &snapshot, pcell.layer0) {
+                    if p.support_rules
+                        .iter()
+                        .any(|r| r.require_anchor_adjacent_liquid.is_some())
+                    {
+                        if let Some((delay, prio)) = update_delay_for_runtime(
+                            &registry,
+                            &snapshot,
+                            pcell.layer0,
+                            fast_lava,
+                        ) {
+                            pending_items.push((
+                                ppos,
+                                0,
+                                delay,
+                                BlockUpdateKind::Neighbor,
+                                prio,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if pending_items.is_empty() {
+        return;
+    }
+
+    let seed_tick = crate::region::runtime::seed_tick_from_world(world);
+    if let (Some(region_updates), Some(map)) = (
+        world.get_resource::<crate::region::RegionBlockUpdates>(),
+        world.get_resource::<crate::world::GameWorldMap>(),
+    ) {
+        let mut activated = Vec::new();
+        for (pos, layer, delay, kind, prio) in pending_items {
+            if let Some(target_region) =
+                crate::region::region_of_mc_world_block(&map, &change.world_id, pos)
+            {
+                let outcome = region_updates.schedule_delay(
+                    target_region,
+                    seed_tick,
+                    change.world_id.clone(),
+                    pos,
+                    layer,
+                    delay,
+                    kind,
+                    prio,
+                );
+                if outcome.accepted() && !activated.contains(&target_region) {
+                    activated.push(target_region);
+                }
+            }
+        }
+        drop(region_updates);
+        drop(map);
+        for target_region in activated {
+            crate::region::ensure_region_active(world, target_region);
+        }
+        return;
+    }
+
+    let (Some(mut queue), Some(mut stats)) = (
+        world.get_resource_mut::<BlockUpdateQueue>(),
+        world.get_resource_mut::<BlockUpdateStats>(),
+    ) else {
+        return;
+    };
+    for (pos, layer, delay, kind, prio) in pending_items {
+        queue.enqueue_delay(
+            change.world_id.clone(),
+            pos,
+            layer,
+            delay,
+            kind,
+            prio,
+            seed_tick,
+            &mut stats,
+        );
+    }
+}
+
+/// 供 `BoundedRegionScheduler` 使用的区域分片计划刻执行器：
+/// 只锁定并步进 `region` 独占的 [`RegionUpdateShard`]，派生编辑全部写入调用方提供的局部 [`BlockChangeQueue`]。
+pub fn block_tick_in_region(
+    world: &World,
+    region: crate::region::RegionId,
+    change_queue: &mut BlockChangeQueue,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    let Some(updates) = world.get_resource::<crate::region::RegionBlockUpdates>() else {
+        return;
+    };
+    let shard = updates.shard(region, crate::region::runtime::seed_tick_from_world(world));
+    let (current_tick, due) = {
+        let mut guard = shard.lock();
+        guard.current_tick = guard.current_tick.wrapping_add(1);
+        let current_tick = guard.current_tick;
+        let mut stats = std::mem::take(&mut guard.stats);
+        let due = guard
+            .queue
+            .pop_due(current_tick, BlockUpdateQueue::MAX_PER_TICK, &mut stats);
+        guard.stats = stats;
+        (current_tick, due)
+    };
+    if due.is_empty() {
+        return;
+    }
+
+    let (Some(manager), Some(registry), Some(json_reg), Some(flags_table)) = (
+        world.get_resource::<MinecraftWorldManager>(),
+        world.get_resource::<BlockStateRegistry>(),
+        world.get_resource::<BlockJsonRegistry>(),
+        world.get_resource::<BlockComponentFlags>(),
+    ) else {
+        return;
+    };
+    let Some(snapshot) = json_reg.get() else {
+        return;
+    };
+
+    let skipped = execute_due_updates(
+        due,
+        current_tick,
+        &manager,
+        &registry,
+        &snapshot,
+        &flags_table,
+        change_queue,
+        publisher,
+    );
+    if skipped > 0 {
+        let mut guard = shard.lock();
+        guard.stats.skipped_stale_or_unloaded = guard
+            .stats
+            .skipped_stale_or_unloaded
+            .saturating_add(skipped);
     }
 }
 
@@ -369,22 +497,82 @@ pub fn block_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
     };
 
     let mut publisher = IntentPublisher::new(&mut outbox).with_world(&world);
+    let skipped = execute_due_updates(
+        due,
+        current_tick,
+        &manager,
+        &registry,
+        &snapshot,
+        &flags_table,
+        &mut change_queue,
+        &mut publisher,
+    );
+    if skipped > 0 {
+        stats.skipped_stale_or_unloaded =
+            stats.skipped_stale_or_unloaded.saturating_add(skipped);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_due_updates(
+    due: Vec<sc_block::update::BlockUpdate>,
+    current_tick: u64,
+    manager: &MinecraftWorldManager,
+    registry: &BlockStateRegistry,
+    snapshot: &BlockJsonSnapshot,
+    flags_table: &BlockComponentFlags,
+    change_queue: &mut BlockChangeQueue,
+    publisher: &mut IntentPublisher<'_>,
+) -> u64 {
+    let mut skipped = 0u64;
     for item in due {
         let Some(mc_world) = manager.get_world(&item.world_id) else {
-            stats.skipped_stale_or_unloaded = stats.skipped_stale_or_unloaded.saturating_add(1);
+            skipped = skipped.saturating_add(1);
             continue;
         };
         let view = CachedMinecraftWorldView::new(mc_world);
-        if view.cached_cell(item.position).is_none() {
-            stats.skipped_stale_or_unloaded = stats.skipped_stale_or_unloaded.saturating_add(1);
+        let Some(cell) = view.cached_cell(item.position) else {
+            skipped = skipped.saturating_add(1);
+            continue;
+        };
+        if item.layer == 0
+            && liquid_props_of(registry, snapshot, cell.layer0).is_none()
+            && plant_of(registry, snapshot, cell.layer0).is_some()
+        {
+            let env = PlantEnv::new(
+                &item.world_id,
+                &view,
+                registry,
+                snapshot,
+                flags_table,
+                current_tick,
+            );
+            for write in env.step(item.position, cell) {
+                let pushed = if let Some(companion) = write.companion {
+                    change_queue.try_push_paired(
+                        write.change,
+                        write.expectation,
+                        companion,
+                        write.break_context,
+                    )
+                } else if let Some(break_ctx) = write.break_context {
+                    change_queue.try_push_break(write.change, write.expectation, break_ctx)
+                } else {
+                    change_queue.try_push_with_expectation(write.change, write.expectation)
+                };
+                if pushed.is_none() {
+                    skipped = skipped.saturating_add(1);
+                    break;
+                }
+            }
             continue;
         }
         let plan = fluid_step_decision(
             &item.world_id,
             &view,
-            &registry,
-            &snapshot,
-            &flags_table,
+            registry,
+            snapshot,
+            flags_table,
             item.position,
             item.layer,
         );
@@ -393,7 +581,7 @@ pub fn block_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
                 .try_push_with_expectation(write.change, write.expectation)
                 .is_none()
             {
-                stats.skipped_stale_or_unloaded = stats.skipped_stale_or_unloaded.saturating_add(1);
+                skipped = skipped.saturating_add(1);
                 break;
             }
         }
@@ -423,6 +611,7 @@ pub fn block_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
             }
         }
     }
+    skipped
 }
 
 /// Immediately schedules a fluid neighbor check when a static source (like `/setblock`) lands

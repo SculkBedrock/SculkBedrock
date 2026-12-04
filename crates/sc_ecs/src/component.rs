@@ -174,7 +174,7 @@ impl ComponentManager {
         let replaced = self
             .entity_bindings
             .entry(entity)
-            .or_insert_with(HashMap::new)
+            .or_default()
             .insert(Arc::clone(&name), component.clone());
         if let Some(replaced) = replaced {
             // Replacing a binding must release the previous Arc storage, except
@@ -185,7 +185,7 @@ impl ComponentManager {
         } else {
             self.component_entities
                 .entry(name)
-                .or_insert_with(HashMap::new)
+                .or_default()
                 .insert(entity, ());
         }
     }

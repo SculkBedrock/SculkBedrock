@@ -8,13 +8,12 @@ use sc_world::chunk::BlockRuntimeId;
 
 use super::palette::{FrameFacing, PortalPalette};
 
-/// Vanilla End arrival platform center (`minecraft:the_end`).
-pub const END_PLATFORM_CENTER_X: i32 = 100;
-pub const END_PLATFORM_FLOOR_Y: i32 = 48;
-pub const END_PLATFORM_CENTER_Z: i32 = 0;
-
-/// Maximum contiguous `end_portal` tiles scanned on break cleanup.
-pub const MAX_END_PIT_BFS: usize = 64;
+// 末地平台调参集中在 `crate::config::portal`；原路径通过 `pub use` 保留。
+// End-platform tuning lives in `crate::config::portal`; the old paths are
+// preserved through `pub use`.
+pub use crate::config::portal::{
+    END_PLATFORM_CENTER_X, END_PLATFORM_CENTER_Z, END_PLATFORM_FLOOR_Y, MAX_END_PIT_BFS,
+};
 
 /// 12 ring slot offsets relative to a 3x3 End Portal center `(cx, y, cz)` and their
 /// required inward facing orientation.

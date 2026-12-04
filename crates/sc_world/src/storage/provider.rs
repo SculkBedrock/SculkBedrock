@@ -1161,7 +1161,7 @@ impl WorldChunkProvider {
     pub(crate) fn release_dirty_bytes(&self, bytes: usize) {
         let _ = self
             .dirty_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(bytes))
             });
     }
@@ -1679,9 +1679,7 @@ impl WorldChunkProvider {
                     .fetch_sub(requested, Ordering::Relaxed);
                 self.pending_spillover_bytes
                     .fetch_sub(requested_bytes, Ordering::Release);
-                if let Err(error) = result {
-                    return Err(error);
-                }
+                result?;
                 direct.clear();
                 source_writes.clear();
             }

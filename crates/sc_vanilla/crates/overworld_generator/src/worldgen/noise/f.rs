@@ -255,9 +255,7 @@ impl PerlinF {
         }
         for i in 0..256usize {
             let pos = (random.next_bounded_int(255 - i as i32) + i as i32) as usize;
-            let old = perm[i];
-            perm[i] = perm[pos];
-            perm[pos] = old;
+            perm.swap(i, pos);
             perm[i + 256] = perm[i];
         }
 
@@ -373,7 +371,7 @@ pub const GRAD3: [[i32; 3]; 12] = [
 pub const SQRT_3: f32 = 1.7320508;
 /// `(float) Math.sqrt(5)` (4D-path spare, kept for parity).
 #[allow(dead_code)]
-pub const SQRT_5: f32 = 2.2360680;
+pub const SQRT_5: f32 = 2.236_068;
 /// Java: `SimplexF.F2`(L33)——`0.5f * (SQRT_3 - 1f)`.
 pub const F2: f32 = 0.5 * (SQRT_3 - 1.0);
 /// Java: `SimplexF.G2`(L34)——`(3f - SQRT_3) / 6f`.

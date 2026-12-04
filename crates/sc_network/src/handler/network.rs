@@ -45,7 +45,7 @@ fn broadcast_disconnect_on_exit(world: World, mut reader: EventReader<sc_utils::
         let Some(connection) = world.get_component::<PlayerConnection>(&entity) else {
             continue;
         };
-        let connection = connection.clone();
+        let connection = connection;
         let reason = reason.clone();
         handles.push(SCECSAsync::runtime().spawn(async move {
             let _ = connection.disconnect(&reason, false).await;
@@ -129,7 +129,6 @@ pub(crate) fn request_network_settings(
         let handle = SCECSAsync::runtime().spawn(async move {
             let Some(connection) = world
                 .get_component::<PlayerConnection>(&entity)
-                .map(|connection| connection.clone())
             else {
                 log::warn!(
                     "{}",
@@ -219,7 +218,6 @@ pub(crate) fn login(world: World, mut event_reader: EventReader<MinecraftPacketR
         let handle = SCECSAsync::runtime().spawn(async move {
             let Some(connection) = world
                 .get_component::<PlayerConnection>(&entity)
-                .map(|connection| connection.clone())
             else {
                 log::warn!("{}", t_log!("console.login.ignored", packet = "Login"));
                 return;
@@ -245,8 +243,8 @@ pub(crate) fn login(world: World, mut event_reader: EventReader<MinecraftPacketR
                         .await;
                     return;
                 };
-                if properties.xbox_auth {
-                    if !auth_type.is_authenticated() || !signed {
+                if properties.xbox_auth
+                    && (!auth_type.is_authenticated() || !signed) {
                         debug!(
                             "Login Packet >> xbox auth failed >> auth_type: {:?}, signed: {}",
                             auth_type, signed
@@ -256,7 +254,6 @@ pub(crate) fn login(world: World, mut event_reader: EventReader<MinecraftPacketR
                             .await;
                         return;
                     }
-                }
                 let temp_username = packet.username.as_str();
                 if temp_username == "rcon" || temp_username == "console" {
                     let _ = connection
@@ -361,7 +358,6 @@ pub(crate) fn client_to_server_handshake(
         let handle = SCECSAsync::runtime().spawn(async move {
             let Some(connection) = world
                 .get_component::<PlayerConnection>(&entity)
-                .map(|connection| connection.clone())
             else {
                 log::warn!(
                     "{}",

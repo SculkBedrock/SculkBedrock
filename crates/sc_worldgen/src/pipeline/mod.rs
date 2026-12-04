@@ -4,9 +4,11 @@
 
 pub mod orchestrator;
 pub mod scratch;
+pub mod timing;
 
 pub use orchestrator::{ThreeLayerLocalOrchestrator, ThreeLayerTargetBundle};
 pub use scratch::{ScratchBuffer, ScratchGuard, ScratchPool};
+pub use timing::{StageScope, StageTimingSnapshot, StageTimings};
 
 use std::sync::Arc;
 
@@ -45,6 +47,7 @@ pub struct BuiltinWorldGenerator {
     layer2: Arc<StructureLayerSolver>,
     layer3: Arc<DecorationLayerSolver>,
     orchestrator: Arc<ThreeLayerLocalOrchestrator>,
+    timings: Arc<StageTimings>,
 }
 
 impl BuiltinWorldGenerator {
@@ -145,7 +148,8 @@ impl BuiltinWorldGenerator {
         let biome_sampler: crate::layer3_decoration::solver::BiomeNameSampler =
             Arc::new(move |wx, wy, wz| {
                 layer1_for_biomes
-                    .biome_name_at(wx, wy, wz)
+                    .biome_dense_at(wx, wy, wz)
+                    .and_then(|dense| layer1_for_biomes.biome_name_of(dense))
                     .map(str::to_string)
             });
         let layer3 = Arc::new(
@@ -173,6 +177,7 @@ impl BuiltinWorldGenerator {
             )
             .with_decoration_scope(decoration_scope),
         );
+        let timings = Arc::clone(orchestrator.stage_timings());
         Self {
             compiled: compiled.clone(),
             seed,
@@ -184,7 +189,13 @@ impl BuiltinWorldGenerator {
             layer2,
             layer3,
             orchestrator,
+            timings,
         }
+    }
+
+    /// 阶段耗时探针（默认关闭；基准/诊断调用 `enable()` 后生效）。
+    pub fn stage_timings(&self) -> &Arc<StageTimings> {
+        &self.timings
     }
 
     pub fn compiled(&self) -> &CompiledWorldgen {
@@ -330,7 +341,8 @@ impl BuiltinWorldGenerator {
             cz,
             |kind, ax, gy, az| {
                 self.layer1
-                    .biome_name_at(ax, gy, az)
+                    .biome_dense_at(ax, gy, az)
+                    .and_then(|dense| self.layer1.biome_name_of(dense))
                     .is_none_or(|name| is_structure_biome_eligible(kind, name))
             },
         )
@@ -414,6 +426,7 @@ impl ThreeLayerRegionDriver for BuiltinWorldGenerator {
     ) -> Result<Arc<BaseSnapshot>, WorldStorageError> {
         let cx = key.position.x;
         let cz = key.position.z;
+        let _scope = StageScope::new(&self.timings, |t| &t.base);
         let beard = self.beardifier_for_chunk(cx, cz);
         let (mut chunk, height_map) = self.layer1.generate_base_chunk_with_beardifier(cx, cz, &beard);
         if chunk.min_y != min_y || chunk.max_y != max_y || chunk.dimension != key.dimension {
@@ -456,6 +469,7 @@ impl ThreeLayerRegionDriver for BuiltinWorldGenerator {
         origin: OriginCell,
         view: &GenerationView,
     ) -> Result<StageOriginOutput, WorldStorageError> {
+        let _scope = StageScope::new(&self.timings, |t| &t.structure);
         let res = self
             .layer2
             .solve_origin(origin, view)
@@ -493,6 +507,7 @@ impl ThreeLayerRegionDriver for BuiltinWorldGenerator {
         view: &GenerationView,
         occupancy_boxes: &[OccupancyAabb],
     ) -> Result<StageOriginOutput, WorldStorageError> {
+        let _scope = StageScope::new(&self.timings, |t| &t.decoration);
         let mask = StructureOccupancyMask {
             boxes: occupancy_boxes
                 .iter()

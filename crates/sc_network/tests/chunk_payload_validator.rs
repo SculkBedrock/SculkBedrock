@@ -62,7 +62,7 @@ fn parse_storage(reader: &mut ByteReader, what: &str) -> Vec<u32> {
         32 => 1,
         _ => panic!("unsupported bits {bits}"),
     };
-    let word_count = (4096 + values_per_word - 1) / values_per_word;
+    let word_count = 4096_usize.div_ceil(values_per_word);
     let mut words = Vec::with_capacity(word_count);
     for _ in 0..word_count {
         words.push(reader.read_u32_le().expect("packed word"));

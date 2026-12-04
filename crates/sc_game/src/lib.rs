@@ -32,7 +32,9 @@
 
 pub mod block;
 pub mod block_entity;
+pub mod config;
 pub mod damage;
+pub mod ecs_ext;
 pub mod entity;
 pub mod furnace;
 pub mod hunger;
@@ -53,8 +55,9 @@ pub use block::{
     block_changed_to_outbox, harvested_for_hand, roll_break_drops, BreakSettlementReceipts,
 };
 pub use damage::{
-    apply_fall_damage, calc_fall_damage, decide_fall_damage, Dead, FallDamageInput,
-    FallDamageOutcome, FallSettlement, LandingMaterial, FALL_DAMAGE_OFFSET, FALL_LANDING_THRESHOLD,
+    apply_damage, apply_fall_damage, calc_fall_damage, decide_fall_damage, hazard_and_fire_tick,
+    DamageCause, DamageSettlement, Dead, FallDamageInput, FallDamageOutcome, FallSettlement,
+    Freezing, HurtCooldown, LandingMaterial, OnFire, FALL_DAMAGE_OFFSET, FALL_LANDING_THRESHOLD,
 };
 pub use inventory::{
     bump_inventory_revision, ContainerKind, ContainerOpen, CraftingRevision, CraftingSession,
@@ -64,7 +67,7 @@ pub use inventory::crafting::{
     BlockProcessState, CraftOutcome, ProcessSnapshot, RecipeBookState, SharedItemTags,
     SharedRecipeRegistry,
 };
-pub use item::{DropHandle, ItemDrop, ItemDropStore, RegionItemDropStore};
+pub use item::{DropHandle, DropRegionKey, ItemDrop, ItemDropStore, RegionItemDropStore};
 pub use movement::{
     get_or_create_swimming, is_player_sneaking, PlayerActionFlags, PlayerActionState, PlayerMovement,
     PlayerMovementState, Swimming, SwimmingState,
@@ -73,7 +76,8 @@ pub use net::{
     dispatch_intent_hooks, intent_fault_runtime_id, BlockAnimationCue, BlockBreakProgressCue,
     HurtEntity, IntentReliability, IntentSendEvent, IntentSendHook, IntentSendHooks, NetworkIntent,
     NetworkOutbox, OutboxAdmissionStats, OutboxPushError, ParticleCue, PlayBlockAnimation,
-    PlayerInput, PlayerMoveMode, SoundCue, SyncAirSupply, SyncHealth, SyncPlayerSwimming,
+    PlayerInput, PlayerMoveMode, SoundCue, SyncAirSupply, SyncFreezing, SyncHealth, SyncOnFire,
+    SyncPlayerSwimming,
 };
 pub use net::{
     escalate_block_fact, escalate_inventory_fact, flush_pending_inventory_resync,
@@ -87,8 +91,10 @@ pub use portal::{
 pub use net::{escalate_fact_to_connection_fault, ConnectionFault, PendingConnectionFaults};
 pub use plugin::SCGamePlugin;
 pub use region::{
-    region_tick, BoundedRegionScheduler, EntityRegion, OperationId, Region, RegionCommands,
-    RegionDriver, RegionGrid, RegionHub, RegionId, RegionPhysicsCommand, TransactionCoordinator,
+    region_game_tick, region_reconcile_tick, region_tick, BoundedRegionScheduler, EntityRegion,
+    Migrating, OperationId, Region, RegionActivity, RegionBlockQueues, RegionBlockUpdates,
+    RegionCommands, RegionDriver, RegionGrid, RegionHub, RegionId, RegionPhysicsCommand,
+    RegionRuntimeConfig, TransactionCoordinator,
 };
 pub use profile::{
     PlayerProfileSnapshot, PlayerProfileStore, ProfileStoreError, SavedItemSlot, SavedRespawnAnchor,

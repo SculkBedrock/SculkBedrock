@@ -178,7 +178,7 @@ mod tests {
             .enumerate()
             .map(|(i, raw)| {
                 let bytes = serde_json::to_vec(&raw).unwrap();
-                SourceRecipe::new("p", 0, &format!("{i}.json"), "1.12", raw, &bytes)
+                SourceRecipe::new("p", 0, format!("{i}.json"), "1.12", raw, &bytes)
             })
             .collect();
         let (snap, _) =

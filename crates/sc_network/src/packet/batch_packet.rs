@@ -49,14 +49,19 @@ impl BatchPacket {
     }
 }
 
+impl Default for BatchPacket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Iterator for BatchPacket {
     type Item = MinecraftPackets;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.index += 1;
         self.packets
-            .get(self.index - 1)
-            .and_then(|packet| Some(packet.clone()))
+            .get(self.index - 1).cloned()
     }
 }
 
@@ -64,7 +69,7 @@ impl Reader<BatchPacket> for BatchPacket {
     fn read(buf: &mut ByteReader) -> Result<BatchPacket, Error> {
         if buf.read_u8()? == 0xfe {
             let mut packets = Vec::new();
-            while buf.as_slice().len() != 0 {
+            while !buf.as_slice().is_empty() {
                 let packet = buf.read_sized_slice()?;
                 let mut packet_reader = ByteReader::from(packet);
                 let packet_flags = packet_reader.read_var_u32()?;
@@ -112,7 +117,7 @@ impl Reader<BatchPacket> for BatchPacket {
                         let n = counts.entry(packet_id).or_insert(0);
                         *n += 1;
                         let total: u32 = counts.values().sum();
-                        if total % 200 == 0 {
+                        if total.is_multiple_of(200) {
                             let snapshot: Vec<(u32, u32)> =
                                 counts.iter().map(|(k, v)| (*k, *v)).collect();
                             log::debug!("packet >> client packet stats {total}: {snapshot:?}");
@@ -127,7 +132,7 @@ impl Reader<BatchPacket> for BatchPacket {
                         *n += 1;
                         let n = *n;
                         drop(counts);
-                        if n == 1 || n % 100 == 0 {
+                        if n == 1 || n.is_multiple_of(100) {
                             let data = packet_data
                                 .get(..packet_data.len().min(64))
                                 .unwrap_or(packet_data);
@@ -187,7 +192,7 @@ impl Writer for BatchPacket {
             // the id varint into a 5-byte stack array (u32 varint max),
             // length = id_len + payload length. Output bytes match the old
             // implementation byte for byte.
-            let header = packet_id as u32 | (0 << 10) | (0 << 12);
+            let header = packet_id as u32;
             let mut id_bytes = [0u8; 5];
             let mut cursor = 0usize;
             let mut shifted = header;
@@ -294,14 +299,19 @@ impl OriginBatchPacket {
     }
 }
 
+impl Default for OriginBatchPacket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Iterator for OriginBatchPacket {
     type Item = Vec<u8>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.index += 1;
         self.packets
-            .get(self.index - 1)
-            .and_then(|packet| Some(packet.clone()))
+            .get(self.index - 1).cloned()
     }
 }
 
@@ -309,7 +319,7 @@ impl Reader<OriginBatchPacket> for OriginBatchPacket {
     fn read(buf: &mut ByteReader) -> Result<OriginBatchPacket, Error> {
         if buf.read_u8()? == 0xfe {
             let mut packets = Vec::new();
-            while buf.as_slice().len() != 0 {
+            while !buf.as_slice().is_empty() {
                 if let Ok(packet) = buf.read_sized_slice() {
                     let mut packet_reader = ByteReader::from(packet);
                     let packet_flags = packet_reader.read_var_u32()?;
@@ -353,7 +363,7 @@ impl Writer for OriginBatchPacket {
             let packet_data = &packet_bytes[2..packet_bytes.len()];
 
             let mut byte_writer = ByteWriter::new();
-            byte_writer.write_var_u32(packet_id | (0 << 10) | (0 << 12))?;
+            byte_writer.write_var_u32(packet_id)?;
             byte_writer.write(packet_data)?;
             let packet_bytes = byte_writer.as_slice();
 

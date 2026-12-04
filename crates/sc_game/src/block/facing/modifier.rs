@@ -44,7 +44,7 @@ impl<'a> BlockStateModifier<'a> {
             registry,
             block_name: entry.name.to_string(),
             state_id,
-            states: entry.states.clone(),
+            states: entry.states,
             base_hash,
         })
     }
@@ -93,7 +93,7 @@ impl<'a> BlockStateModifier<'a> {
             let fresh_states = self
                 .registry
                 .state(self.state_id)
-                .and_then(|entry| entry.states.clone());
+                .and_then(|entry| entry.states);
             let current = fresh_states.as_ref().and_then(|s| s.get("upside_down_bit"));
             let prop_val = match current {
                 Some(NbtValue::Byte(_)) => BlockPropertyValue::Bool(int_val != 0),

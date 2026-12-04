@@ -273,7 +273,7 @@ impl Reader<Login> for Login {
         let chain_data = buf.read_bytes(len)?;
         let chain_data_str = String::from_utf8_lossy(&chain_data).to_string();
 
-        debug!("Login >> Auth data: {}", &chain_data_str);
+        debug!("Login >> Auth data: {}", chain_data_str);
 
         // Parse the outer JSON via the auth module.
         let auth_payload = auth::parse_auth_wrapper(&chain_data_str)?;
@@ -409,7 +409,7 @@ impl Reader<Login> for Login {
                             if let Some(cape_b64) =
                                 skin_token.get("CapeData").and_then(|v| v.as_str())
                             {
-                                if let Some(cape) = BASE64_STANDARD.decode(cape_b64).ok() {
+                                if let Ok(cape) = BASE64_STANDARD.decode(cape_b64) {
                                     s.cape_width = skin_token
                                         .get("CapeImageWidth")
                                         .and_then(|v| v.as_u64())

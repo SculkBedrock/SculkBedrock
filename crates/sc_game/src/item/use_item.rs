@@ -68,23 +68,12 @@ use crate::net::{
     SyncHunger, SyncUsingItem, UpdateInventorySlot,
 };
 
-/// 一次 tick 的时长（服务端 20 TPS）。
-///
-/// One server tick (20 TPS).
-const TICK: Duration = Duration::from_millis(50);
-
-/// 释放包与服务器计时之间的容差：客户端在最后一 tick 就发包，到达时可能还差几毫秒；
-/// 不放宽容差会把"刚吃完"误判成"提前松手"。
-///
-/// Slack between the release packet and server timing: the client sends on its final
-/// tick, so arrival can be milliseconds short; without slack a just-finished meal would
-/// read as an early release.
-const RELEASE_TOLERANCE: Duration = Duration::from_millis(250);
-
-/// 物品未声明 `minecraft:use_duration` 时的兜底时长（tick）。
-///
-/// Fallback duration in ticks when an item declares no `minecraft:use_duration`.
-const DEFAULT_USE_TICKS: u32 = 32;
+// 持续使用调参集中在 `crate::config::item`；本地别名保持既有表达式不变。
+// Sustained-use tuning lives in `crate::config::item`; local aliases keep the
+// existing expressions unchanged.
+use crate::config::item::{
+    DEFAULT_USE_TICKS, USE_RELEASE_TOLERANCE as RELEASE_TOLERANCE, USE_TICK_INTERVAL as TICK,
+};
 
 /// 玩家手上正在持续使用的物品（服务端权威计时，不参与同步）。
 ///
@@ -219,10 +208,7 @@ impl UseProfile {
             nutrition: food.nutrition,
             saturation_ratio: food.saturation_modifier.ratio(),
             can_always_eat: food.can_always_eat,
-            converts_to: match food.using_converts_to.as_ref() {
-                Some(MinecraftItemIdent::ItemName(name)) => Some(name.clone()),
-                None => None,
-            },
+            converts_to: food.using_converts_to.as_ref().map(|MinecraftItemIdent::ItemName(name)| name.clone()),
         })
     }
 }
@@ -301,7 +287,7 @@ fn bite_item_use(world: &World, event: &ItemBiteEvent, publisher: &mut IntentPub
     let Some(state) = world.get_component::<UsingItemState>(&event.entity) else {
         return;
     };
-    let state = state.clone();
+    let state = state;
     if state.item_runtime_id != event.item_runtime_id {
         log::debug!(
             "[item-use] feed ignored: reports item {} while using {}",
@@ -492,7 +478,7 @@ fn finish_item_use(
     let Some(state) = world.get_component::<UsingItemState>(&request.entity) else {
         return;
     };
-    let state = state.clone();
+    let state = state;
     world.remove_component::<UsingItemState>(&request.entity);
     publish_using_item_flag(world, &request.entity, publisher);
     if state.slot != request.slot || state.item_runtime_id != request.item_runtime_id {

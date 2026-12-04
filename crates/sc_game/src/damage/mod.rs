@@ -13,8 +13,17 @@
 
 pub mod apply;
 pub mod fall;
+pub mod hazard;
 
-pub use apply::{apply_fall_damage, decide_fall_damage, Dead, FallSettlement};
+pub use apply::{
+    apply_damage, apply_fall_damage, decide_fall_damage, is_entity_immune_to_damage, DamageCause,
+    DamageSettlement, Dead, FallSettlement, HurtCooldown, HurtCooldownData,
+    DEFAULT_HURT_COOLDOWN_TICKS,
+};
+pub use hazard::{
+    clear_fire_and_freeze, hazard_and_fire_tick, hazard_and_fire_tick_in_region, Freezing,
+    FreezingData, OnFire, OnFireData, DEFAULT_MAX_FREEZE_TICKS, DEFAULT_THAW_RATE,
+};
 
 pub use fall::{
     calc_fall_damage, FallDamageInput, FallDamageOutcome, LandingMaterial, FALL_DAMAGE_OFFSET,

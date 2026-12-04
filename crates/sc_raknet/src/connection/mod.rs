@@ -1231,7 +1231,7 @@ impl Connection {
                             &buffer, &address, sender, priority, keepalive, state, stats,
                         );
                         if let Ok(v) = res {
-                            if v == true {
+                            if v {
                                 // DISCONNECT
                                 trace!(
                                     "[{}] Connection::process_packet returned true!",
@@ -1330,7 +1330,7 @@ impl Connection {
             );
             return Ok(false);
         }
-        if let Ok(online_packet) = OnlinePacket::read_from_slice(&buffer) {
+        if let Ok(online_packet) = OnlinePacket::read_from_slice(buffer) {
             return match online_packet {
                 OnlinePacket::ConnectedPing(pk) => {
                     debug!(
@@ -1394,7 +1394,7 @@ impl Connection {
                     match offer_control(
                         priority,
                         PriorityCommand::RakPacket {
-                            packet: response.clone().into(),
+                            packet: response.into(),
                             reliability: Reliability::Reliable,
                             immediate: true,
                         },
@@ -1442,14 +1442,14 @@ impl Connection {
                         to_address_token(*address),
                         buffer
                     );
-                    if let Err(reason) = hand_to_game_layer(sender, &buffer, stats) {
+                    if let Err(reason) = hand_to_game_layer(sender, buffer, stats) {
                         error!("{}", t_log!("console.raknet.handoff_error", addr = to_address_token(*address), reason = reason));
                         return Err(());
                     }
                     Ok(false)
                 }
             };
-        } else if let Ok(_) = OfflinePacket::read_from_slice(&buffer) {
+        } else if OfflinePacket::read_from_slice(buffer).is_ok() {
             state.store(ConnectionState::Disconnecting);
             trace!(
                 "[{}] Invalid protocol! Disconnecting client!",
@@ -1462,7 +1462,7 @@ impl Connection {
             "[{}] Either Game-packet or unknown packet, sending buffer to client...",
             to_address_token(*address)
         );
-        if let Err(reason) = hand_to_game_layer(sender, &buffer, stats) {
+        if let Err(reason) = hand_to_game_layer(sender, buffer, stats) {
             error!("{}", t_log!("console.raknet.handoff_error", addr = to_address_token(*address), reason = reason));
             return Err(());
         }

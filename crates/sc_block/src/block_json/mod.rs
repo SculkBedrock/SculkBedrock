@@ -41,14 +41,23 @@ use sc_packloader::block::PropValue;
 use sc_packloader::block::{BlockBundleBudgets, BlockJsonBundle};
 
 pub mod compile;
+pub mod hazard;
 pub mod legacy;
+pub mod plant;
 pub mod portal;
 pub mod snapshot;
 
 pub use compile::compile_bundle;
+pub use hazard::{
+    HazardCompiled, HazardDamageCompiled, HazardFreezeCompiled, HazardIgniteCompiled,
+};
 pub use legacy::{
     compare_legacy_snapshot, global_preexisting_lookup, publish_legacy_support,
     BlockJsonRegistry, EquivalenceReport,
+};
+pub use plant::{
+    PlantAdjacentLiquidCompiled, PlantColumnStateCompiled, PlantCompiled, PlantDoublePartCompiled,
+    PlantDoubleRole, PlantMediumCompiled, PlantStateActionCompiled, PlantSupportRuleCompiled,
 };
 pub use portal::{
     PortalArrivalCompiled, PortalCompiled, PortalDestinationCompiled, PortalEntityPolicyCompiled,
@@ -1460,4 +1469,260 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sc_plant_compiles_vanilla_blocks_and_rejects_invalid_declarations() {
+        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
+        let files = [
+            "air.json",
+            "seagrass.json",
+            "kelp.json",
+            "reeds.json",
+            "small_dripleaf_block.json",
+            "big_dripleaf.json",
+        ];
+        let entries: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|name| {
+                (
+                    format!("blocks/{name}"),
+                    std::fs::read(vanilla_blocks.join(name))
+                        .unwrap_or_else(|e| panic!("read {name}: {e}")),
+                )
+            })
+            .collect();
+        let bundle = bundle_of(&entries, "hashed");
+        let (snap, _) = compile_bundle(
+            &bundle,
+            "Vanilla-1.26.40",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("vanilla sc:plant blocks compile");
+
+        for ident in [
+            "minecraft:seagrass",
+            "minecraft:kelp",
+            "minecraft:reeds",
+            "minecraft:small_dripleaf_block",
+            "minecraft:big_dripleaf",
+        ] {
+            let ty = snap.type_by_identifier(ident).unwrap();
+            let def = ty.default_state;
+            assert!(snap.plant_of(def).is_some(), "{ident} must compile sc:plant");
+            assert!(
+                snap.block_tick_of(def).is_some(),
+                "{ident} with sc:plant must default to block_tick delay=1"
+            );
+        }
+        // Verify seagrass double_part roles pre-resolved per state.
+        let sg_ty = snap.type_by_identifier("minecraft:seagrass").unwrap();
+        let roles: Vec<PlantDoubleRole> = sg_ty
+            .state_ids
+            .iter()
+            .map(|&sid| snap.plant_double_role_of(sid))
+            .collect();
+        assert!(roles.contains(&PlantDoubleRole::Single));
+        assert!(roles.contains(&PlantDoubleRole::Lower));
+        assert!(roles.contains(&PlantDoubleRole::Upper));
+
+        // Fail-fast: medium.mode = required without sc:can_contain_liquid must be rejected.
+        let bad_no_waterlog = (
+            "blocks/bad_plant.json".to_string(),
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "custom:bad_plant", "states": {}},
+                    "components": {
+                        "sc:plant": {
+                            "medium": {"mode": "required", "liquid_kind": "water"}
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [99001]
+                }
+            }"#
+            .to_vec(),
+        );
+        let err = compile_bundle(
+            &bundle_of(&[entries[0].clone(), bad_no_waterlog], "hashed"),
+            "test",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect_err("required medium without can_contain_liquid must fail");
+        assert!(err.message.contains("sc:can_contain_liquid"), "got: {}", err.message);
+
+        // Fail-fast: unknown column_state.property must be rejected.
+        let bad_col_prop = (
+            "blocks/bad_col.json".to_string(),
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "custom:bad_col", "states": {}},
+                    "components": {
+                        "sc:plant": {
+                            "column_state": {
+                                "property": "missing_age",
+                                "tip_on_place": "random_below_max"
+                            }
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [99002]
+                }
+            }"#
+            .to_vec(),
+        );
+        let col_err = compile_bundle(
+            &bundle_of(&[entries[0].clone(), bad_col_prop], "hashed"),
+            "test",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect_err("unknown column_state.property must fail");
+        assert!(col_err.message.contains("missing_age"), "got: {}", col_err.message);
+    }
+
+    #[test]
+    fn sc_hazard_compiles_vanilla_blocks_and_rejects_invalid_declarations() {
+        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
+        let files = [
+            "air.json",
+            "lava.json",
+            "flowing_lava.json",
+            "fire.json",
+            "soul_fire.json",
+            "water.json",
+            "flowing_water.json",
+            "powder_snow.json",
+            "magma.json",
+            "cobblestone.json",
+            "stone.json",
+            "obsidian.json",
+        ];
+        let entries: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|name| {
+                (
+                    format!("blocks/{name}"),
+                    std::fs::read(vanilla_blocks.join(name))
+                        .unwrap_or_else(|e| panic!("read {name}: {e}")),
+                )
+            })
+            .collect();
+        let bundle = bundle_of(&entries, "hashed");
+        let (snap, _) = compile_bundle(
+            &bundle,
+            "Vanilla-1.26.40",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("vanilla sc:hazard blocks compile");
+
+        for ident in [
+            "minecraft:lava",
+            "minecraft:flowing_lava",
+            "minecraft:fire",
+            "minecraft:soul_fire",
+            "minecraft:water",
+            "minecraft:flowing_water",
+            "minecraft:powder_snow",
+            "minecraft:magma",
+        ] {
+            let ty = snap.type_by_identifier(ident).unwrap();
+            let def = ty.default_state;
+            assert_ne!(
+                snap.flag_bits(def) & crate::state::flags::HAZARD,
+                0,
+                "{ident} must set HAZARD flag bit"
+            );
+            assert!(snap.hazard_of(def).is_some(), "{ident} must compile sc:hazard");
+        }
+
+        let lava = snap
+            .hazard_of(snap.type_by_identifier("minecraft:lava").unwrap().default_state)
+            .unwrap();
+        assert_eq!(lava.trigger, sc_packloader::block::HazardTrigger::Inside);
+        assert_eq!(lava.damage.unwrap().amount, 4.0);
+        assert_eq!(lava.ignite.unwrap().ticks, 300);
+        assert!(lava.destroy_items);
+
+        let soul_fire = snap
+            .hazard_of(
+                snap.type_by_identifier("minecraft:soul_fire")
+                    .unwrap()
+                    .default_state,
+            )
+            .unwrap();
+        assert_eq!(soul_fire.damage.unwrap().amount, 2.0);
+        assert_eq!(soul_fire.ignite.unwrap().ticks, 160);
+        assert!(soul_fire.destroy_items);
+
+        let snow_state = snap
+            .type_by_identifier("minecraft:powder_snow")
+            .unwrap()
+            .default_state;
+        assert_eq!(
+            snap.flag_bits(snow_state) & crate::state::flags::SOLID,
+            0,
+            "powder_snow must have collision_box.enabled=false (non-solid)"
+        );
+        let snow = snap.hazard_of(snow_state).unwrap();
+        assert!(snow.extinguish_fire);
+        assert!(snow.extinguish_destroys_block);
+        assert_eq!(snow.freeze.unwrap().max_ticks, 140);
+
+        let magma = snap
+            .hazard_of(snap.type_by_identifier("minecraft:magma").unwrap().default_state)
+            .unwrap();
+        assert_eq!(magma.trigger, sc_packloader::block::HazardTrigger::StandOn);
+        assert!(magma.damage.unwrap().bypass_if_sneaking);
+
+        // Fail-fast: out-of-range aabb_inset, destroy_block without extinguish, and empty sc:hazard.
+        for (tag, body, needle) in [
+            (
+                "bad_inset",
+                r#"{"aabb_inset": 0.5, "extinguish_fire": true}"#,
+                "aabb_inset",
+            ),
+            (
+                "bad_destroy",
+                r#"{"extinguish_destroys_block": true}"#,
+                "extinguish_fire",
+            ),
+            ("empty_hazard", r#"{}"#, "至少需要声明"),
+        ] {
+            let bad = (
+                format!("blocks/{tag}.json"),
+                format!(
+                    r#"{{
+                        "format_version": "1.10.0",
+                        "minecraft:block": {{
+                            "description": {{"identifier": "custom:{tag}", "states": {{}}}},
+                            "components": {{"sc:hazard": {body}}},
+                            "sc:protocol_runtime_ids": [99100]
+                        }}
+                    }}"#
+                )
+                .into_bytes(),
+            );
+            let err = compile_bundle(
+                &bundle_of(&[entries[0].clone(), bad], "hashed"),
+                "test",
+                &BlockBundleBudgets::default(),
+                NO_PREEXISTING,
+                ALLOW_ALL_ITEMS,
+            )
+            .expect_err("invalid sc:hazard must fail");
+            assert!(
+                err.message.contains(needle),
+                "{tag} expected '{needle}', got '{}'",
+                err.message
+            );
+        }
+    }
 }

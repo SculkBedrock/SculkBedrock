@@ -130,7 +130,7 @@ pub fn find_stage_idx(stages: &[Box<dyn GenerateStage>], name: &str) -> Option<u
 /// `(x << 32) | (z & 0xffffffff)`: packs chunk coordinates into an `i64`.
 /// Used for seed mixing: `level_seed ^ chunk_hash(x, z)`.
 pub fn chunk_hash(x: i32, z: i32) -> i64 {
-    (((x as i64) << 32) | ((z as u32) as i64)) as i64
+    ((x as i64) << 32) | ((z as u32) as i64)
 }
 
 // ---------------------------------------------------------------------------

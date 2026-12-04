@@ -97,15 +97,15 @@ pub(crate) mod attrs {
     /// Parses the attributes of a struct or enum.
     /// todo: this is a bit of a mess, and should be cleaned up.
     /// todo: There's probably a better way to resolve the type without having to do this.
-    pub fn resolve_generic_type<'a>(
-        ty: &'a syn::Type,
+    pub fn resolve_generic_type(
+        ty: &syn::Type,
         name: &str,
         error_stream: &mut TokenStream2,
     ) -> Option<syn::Type> {
         match *ty {
             syn::Type::Path(ref tp) => {
                 if let Some(first) = tp.path.segments.first() {
-                    if first.ident.to_string() == name {
+                    if first.ident == name {
                         if let syn::PathArguments::AngleBracketed(args) = &first.arguments {
                             if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
                                 return Some(inner.clone());

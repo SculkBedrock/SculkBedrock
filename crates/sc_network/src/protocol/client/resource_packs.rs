@@ -107,8 +107,7 @@ impl Reader<ResourcePackClientResponse> for ResourcePackClientResponse {
                     let entry = buf.read_string()?;
                     let entry: Vec<&str> = entry.splitn(2, '_').collect();
                     packet.entries.push(ResponseEntry {
-                        uuid: entry
-                            .get(0)
+                        uuid: entry.first()
                             .ok_or(Error::other("Cannot get uuid"))?
                             .to_string(),
                         version: entry
@@ -125,8 +124,7 @@ impl Reader<ResourcePackClientResponse> for ResourcePackClientResponse {
                 let entry = buf.read_string()?;
                 let entry: Vec<&str> = entry.splitn(2, '_').collect();
                 packet.entries.push(ResponseEntry {
-                    uuid: entry
-                        .get(0)
+                    uuid: entry.first()
                         .ok_or(Error::other("Cannot get uuid"))?
                         .to_string(),
                     version: entry

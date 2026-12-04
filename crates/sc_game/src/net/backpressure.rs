@@ -61,7 +61,7 @@ impl Default for PendingInventoryResync {
 }
 
 impl PendingInventoryResync {
-    pub const DEFAULT_MAX_PENDING: usize = 4096;
+    pub const DEFAULT_MAX_PENDING: usize = crate::config::net::BACKPRESSURE_MAX_PENDING;
 
     pub fn with_limits(max_pending: usize) -> Self {
         Self {
@@ -229,7 +229,11 @@ impl<'a> IntentPublisher<'a> {
     /// [`IntentPayload::into_intent`], so callers never write the enum
     /// wrapper by hand.
     pub fn publish(&mut self, payload: impl IntentPayload) {
-        let intent = payload.into_intent();
+        self.publish_intent(payload.into_intent());
+    }
+
+    /// Publish an already-converted [`NetworkIntent`], handling admission rejection by category.
+    pub fn publish_intent(&mut self, intent: NetworkIntent) {
         // Judge budget with the same caps first; rejected intents stay owned
         // here for handling without extra clones.
         if self.outbox.admits_intent(&intent) {
@@ -296,7 +300,7 @@ impl<'a> IntentPublisher<'a> {
                     FactBackpressure::Unrecoverable
                 }
             },
-            ref other => {
+            other => {
                 record_unrecoverable_fact(other.kind());
                 // Terminal escalation: a fact with no authoritative resync path
                 // leaves the client with state the server can no longer correct.
@@ -380,7 +384,7 @@ pub fn record_unrecoverable_fact(kind: &str) {
     });
 }
 
-const UNRECOVERABLE_LOG_INTERVAL: u64 = 100;
+const UNRECOVERABLE_LOG_INTERVAL: u64 = crate::config::net::BACKPRESSURE_LOG_INTERVAL;
 
 #[derive(Default)]
 struct UnrecoverableCounters {
@@ -421,6 +425,32 @@ pub fn flush_pending_inventory_resync(world: World) {
     }
 }
 
+/// The connection that must be isolated for an unrecoverable fact, if the
+/// intent identifies one.
+///
+/// Entity lifecycle facts (`SpawnItemEntity`, `DespawnItemEntity`,
+/// `UpdateItemStackSize`, `RemoveEntity`) carry the runtime id of the affected
+/// entity; `TakeItemEntity` names the collector instead, because a stale ghost
+/// item actor is the collector's problem.
+pub fn intent_fault_runtime_id(intent: &NetworkIntent) -> Option<u64> {
+    match intent {
+        NetworkIntent::CraftResponse(payload) => Some(payload.entity_id),
+        NetworkIntent::CorrectBlockPrediction(payload) => Some(payload.entity_id),
+        NetworkIntent::OpenCraftingStation(payload) => Some(payload.entity_id),
+        NetworkIntent::OpenContainerWindow(payload) => Some(payload.entity_id),
+        NetworkIntent::SyncFurnaceWindow(payload) => Some(payload.entity_id),
+        NetworkIntent::SyncChestWindow(payload) => Some(payload.entity_id),
+        NetworkIntent::RemoveEntity(payload) => Some(payload.entity_id),
+        NetworkIntent::SpawnItemEntity(payload) => Some(payload.runtime_id),
+        NetworkIntent::DespawnItemEntity(payload) => Some(payload.runtime_id),
+        NetworkIntent::UpdateItemStackSize(payload) => Some(payload.runtime_id),
+        NetworkIntent::TakeItemEntity(payload) => Some(payload.target_entity_id),
+        NetworkIntent::SyncHealth(payload) => Some(payload.entity_id),
+        NetworkIntent::HurtEntity(payload) => Some(payload.entity_id),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,7 +465,7 @@ mod tests {
     fn world_with_view(world_id: MinecraftWorldId, dimension: i32) -> (World, EntityIdAlias) {
         let world = World::new();
         let view = ChunkView::new(world_id.clone(), dimension, 2, ChunkPosition::new(0, 0));
-        let entity = world.spawn((world_id, view.clone()));
+        let entity = world.spawn((world_id, view));
         (world, entity)
     }
 
@@ -501,7 +531,7 @@ mod tests {
             0,
             ChunkPosition::new(0, 0)
         ));
-        assert!(view.read().refresh_required.contains(&key) == false);
+        assert!(!view.read().refresh_required.contains(&key));
     }
 
     #[test]
@@ -535,7 +565,7 @@ mod tests {
         IntentPublisher::new(&mut outbox)
             .with_world(&world)
             .publish(UpdateBlock {
-                world_id: world_id.clone(),
+                world_id: world_id,
                 dimension: 0,
                 incarnation: 7,
                 generation: 3,
@@ -709,31 +739,5 @@ mod tests {
             })),
             Err(OutboxPushError::StateBudget { .. })
         ));
-    }
-}
-
-/// The connection that must be isolated for an unrecoverable fact, if the
-/// intent identifies one.
-///
-/// Entity lifecycle facts (`SpawnItemEntity`, `DespawnItemEntity`,
-/// `UpdateItemStackSize`, `RemoveEntity`) carry the runtime id of the affected
-/// entity; `TakeItemEntity` names the collector instead, because a stale ghost
-/// item actor is the collector's problem.
-pub fn intent_fault_runtime_id(intent: &NetworkIntent) -> Option<u64> {
-    match intent {
-        NetworkIntent::CraftResponse(payload) => Some(payload.entity_id),
-        NetworkIntent::CorrectBlockPrediction(payload) => Some(payload.entity_id),
-        NetworkIntent::OpenCraftingStation(payload) => Some(payload.entity_id),
-        NetworkIntent::OpenContainerWindow(payload) => Some(payload.entity_id),
-        NetworkIntent::SyncFurnaceWindow(payload) => Some(payload.entity_id),
-        NetworkIntent::SyncChestWindow(payload) => Some(payload.entity_id),
-        NetworkIntent::RemoveEntity(payload) => Some(payload.entity_id),
-        NetworkIntent::SpawnItemEntity(payload) => Some(payload.runtime_id),
-        NetworkIntent::DespawnItemEntity(payload) => Some(payload.runtime_id),
-        NetworkIntent::UpdateItemStackSize(payload) => Some(payload.runtime_id),
-        NetworkIntent::TakeItemEntity(payload) => Some(payload.target_entity_id),
-        NetworkIntent::SyncHealth(payload) => Some(payload.entity_id),
-        NetworkIntent::HurtEntity(payload) => Some(payload.entity_id),
-        _ => None,
     }
 }

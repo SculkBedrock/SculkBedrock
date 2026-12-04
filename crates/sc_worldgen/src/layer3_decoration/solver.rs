@@ -185,6 +185,8 @@ impl DecorationLayerSolver {
         .with_sea_level(sea_level);
 
         // 原版：取 3x3 区块邻域内出现过的所有生物群系。
+        // 邻域 9 个区块 × 每区块 24 段，绝大多数段是同一群系：先 `contains` 再插入，
+        // 避免每次都为已存在的名字克隆一个 `String`。
         let mut possible: std::collections::HashSet<String> = std::collections::HashSet::new();
         for dx in -1..=1 {
             for dz in -1..=1 {
@@ -195,13 +197,17 @@ impl DecorationLayerSolver {
                     match storage {
                         PalettedBiomeStorage::Single(id) => {
                             if let Some(name) = vanilla.biome_names.get(id) {
-                                possible.insert(name.clone());
+                                if !possible.contains(name) {
+                                    possible.insert(name.clone());
+                                }
                             }
                         }
                         PalettedBiomeStorage::Paletted { palette, .. } => {
                             for id in palette {
                                 if let Some(name) = vanilla.biome_names.get(id) {
-                                    possible.insert(name.clone());
+                                    if !possible.contains(name) {
+                                        possible.insert(name.clone());
+                                    }
                                 }
                             }
                         }
@@ -307,17 +313,23 @@ impl DecorationLayerSolver {
         fragments_by_target: &mut BTreeMap<(i32, i32), Vec<ChunkFragmentPayload>>,
     ) -> Result<(), WorldgenError> {
         const WRITE_RADIUS: i32 = 1;
-        let mut per_target: BTreeMap<(i32, i32), Vec<FragmentBlockWrite>> = BTreeMap::new();
+        // 写半径固定 1 ⇒ 目标区块只可能是 origin 的 3×3 邻域共 9 个。
+        // 用定长槽位数组替代每特征一次的 `BTreeMap` 分配；按 (dx, dz) 行主序迭代，
+        // 与 `BTreeMap<(i32, i32), _>` 的排序序完全一致，`part_index` 与碎片顺序不变。
+        let mut per_target: [Vec<FragmentBlockWrite>; 9] = Default::default();
         for (wx, wy, wz, block) in writes {
             if wy < self.min_y || wy > self.max_y {
                 continue;
             }
             let tcx = wx.div_euclid(16);
             let tcz = wz.div_euclid(16);
-            if (tcx - origin.x).abs() > WRITE_RADIUS || (tcz - origin.z).abs() > WRITE_RADIUS {
+            let dx = tcx - origin.x;
+            let dz = tcz - origin.z;
+            if dx.abs() > WRITE_RADIUS || dz.abs() > WRITE_RADIUS {
                 continue;
             }
-            per_target.entry((tcx, tcz)).or_default().push(FragmentBlockWrite {
+            let slot = ((dx + WRITE_RADIUS) * 3 + (dz + WRITE_RADIUS)) as usize;
+            per_target[slot].push(FragmentBlockWrite {
                 local_x: wx.rem_euclid(16) as u8,
                 y: wy,
                 local_z: wz.rem_euclid(16) as u8,
@@ -333,7 +345,14 @@ impl DecorationLayerSolver {
             origin,
             candidate_ordinal: checked_ordinal(candidate_ordinal as usize)?,
         };
-        for ((tcx, tcz), writes) in per_target {
+        for (slot, writes) in per_target.into_iter().enumerate() {
+            if writes.is_empty() {
+                continue;
+            }
+            let dx = (slot / 3) as i32 - WRITE_RADIUS;
+            let dz = (slot % 3) as i32 - WRITE_RADIUS;
+            let tcx = origin.x + dx;
+            let tcz = origin.z + dz;
             let target_frags = fragments_by_target.entry((tcx, tcz)).or_default();
             let part_index = target_frags.len() as u32;
             target_frags.push(ChunkFragmentPayload {

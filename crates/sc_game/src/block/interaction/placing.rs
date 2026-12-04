@@ -4,6 +4,7 @@
 //! live in [`super`] and are re-exported there so existing paths keep compiling.
 
 use super::*;
+use crate::block::capabilities::with_block_capabilities;
 use log::{info, warn};
 use sc_block::position::BlockPosition;
 use sc_block::registry::BlockStateRegistry;
@@ -33,20 +34,9 @@ fn target_is_replaceable(
     if state.0 == sc_world::block_dictionary::air_runtime_id() {
         return true;
     }
-    if let (Some(block_registry), Some(flags_table)) = (
-        world.get_resource::<BlockStateRegistry>(),
-        world.get_resource::<sc_block::state::BlockComponentFlags>(),
-    ) {
-        if !flags_table.is_empty() {
-            if let Some(dense) = block_registry.by_runtime_id(state) {
-                use sc_block::state::flags;
-                return flags_table.has(dense, flags::IS_AIR)
-                    || flags_table.has(dense, flags::REPLACEABLE)
-                    || flags_table.has(dense, flags::LIQUID);
-            }
-        }
-    }
-    false
+    with_block_capabilities(world, |caps| caps.is_replaceable(state))
+        .flatten()
+        .unwrap_or(false)
 }
 
 fn clicked_block_is_replaceable_cover(
@@ -58,20 +48,9 @@ fn clicked_block_is_replaceable_cover(
     let Some(state) = block_at(manager, world_id, pos) else {
         return false;
     };
-    if let (Some(block_registry), Some(flags_table)) = (
-        world.get_resource::<BlockStateRegistry>(),
-        world.get_resource::<sc_block::state::BlockComponentFlags>(),
-    ) {
-        if !flags_table.is_empty() {
-            if let Some(dense) = block_registry.by_runtime_id(state) {
-                use sc_block::state::flags;
-                return flags_table.has(dense, flags::REPLACEABLE)
-                    && !flags_table.has(dense, flags::IS_AIR)
-                    && !flags_table.has(dense, flags::LIQUID);
-            }
-        }
-    }
-    false
+    with_block_capabilities(world, |caps| caps.is_replaceable_non_liquid(state))
+        .flatten()
+        .unwrap_or(false)
 }
 
 pub(super) fn target_intersects_player(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
@@ -152,11 +131,10 @@ pub fn handle_place_block(
         // are not opened) and place the held item against the block directly;
         // sneaking with an empty hand triggers nothing.
         let is_sneaking = crate::movement::is_player_sneaking(&world, &request.entity);
-        if !is_sneaking {
-            if try_interact_block(&world, request.entity, request.position, &mut outbox) {
+        if !is_sneaking
+            && try_interact_block(&world, request.entity, request.position, &mut outbox) {
                 continue;
             }
-        }
         // Empty hands cannot place (clients never predict empty-hand placement, no resync needed).
         if request.item_id == 0 {
             continue;
@@ -165,12 +143,12 @@ pub fn handle_place_block(
         // item carried no block mapping, so the game domain (not the wire layer)
         // decides which semantics apply. Returns true when this branch owned the
         // request, success or not.
-        if use_spawn_egg(&world, &request, &mut outbox) {
+        if use_spawn_egg(&world, request, &mut outbox) {
             continue;
         }
         if super::use_place::use_place_block(
             &world,
-            &request,
+            request,
             &item_registry,
             &mut queue,
             &mut outbox,
@@ -180,7 +158,7 @@ pub fn handle_place_block(
         }
         if super::bucket::use_bucket(
             &world,
-            &request,
+            request,
             &item_registry,
             &mut queue,
             &mut outbox,
@@ -190,7 +168,7 @@ pub fn handle_place_block(
         }
         if crate::portal::try_use_portal_tool(
             &world,
-            &request,
+            request,
             &item_registry,
             &mut queue,
             &mut outbox,
@@ -270,15 +248,6 @@ pub fn handle_place_block(
             request_inventory_resync(&world, &mut outbox, &request.entity);
             continue;
         }
-        if target_intersects_player(&world, &request.entity, &target) {
-            warn!(
-                "[interaction] target block intersects player AABB; skipping place: target={}",
-                target
-            );
-            request_inventory_resync(&world, &mut outbox, &request.entity);
-            continue;
-        }
-
         let placed_state = BlockRuntimeId(resolve_placement_state(
             &world,
             &request.entity,
@@ -287,13 +256,96 @@ pub fn handle_place_block(
             request.click_y,
             &target,
         ));
+        let placed_has_no_collision = world
+            .get_resource::<BlockStateRegistry>()
+            .zip(world.get_resource::<sc_block::state::BlockComponentFlags>())
+            .is_some_and(|(reg, flags_table)| {
+                !flags_table.is_empty()
+                    && reg.by_runtime_id(placed_state).is_some_and(|d| {
+                        flags_table.has(d, sc_block::state::flags::NO_COLLISION)
+                    })
+            });
+        if !placed_has_no_collision && target_intersects_player(&world, &request.entity, &target) {
+            warn!(
+                "[interaction] target block intersects player AABB; skipping place: target={}",
+                target
+            );
+            request_inventory_resync(&world, &mut outbox, &request.entity);
+            continue;
+        }
         let Some(target_l0_exp) = block_snapshot(&world_manager, &world_id, &target) else {
             request_inventory_resync(&world, &mut outbox, &request.entity);
             continue;
         };
         let air = BlockRuntimeId(sc_world::block_dictionary::air_runtime_id());
-        let waterlog_companion = {
-            let l1_exp = block_snapshot_layer(&world_manager, &world_id, &target, 1);
+        let l1_exp = block_snapshot_layer(&world_manager, &world_id, &target, 1);
+
+        let mut placed_state = placed_state;
+        let mut plant_extra_writes: Vec<crate::block::update::plant::PlantWrite> = Vec::new();
+        let mut plant_layer1_override: Option<Option<sc_block::write::CompanionLayerChange>> = None;
+        let plant_ctx = world
+            .get_resource::<BlockStateRegistry>()
+            .zip(world.get_resource::<BlockJsonRegistry>())
+            .and_then(|(reg, jreg)| {
+                jreg.get().and_then(|snap| {
+                    let has_plant =
+                        crate::block::update::plant::plant_of(&reg, &snap, placed_state).is_some();
+                    has_plant.then_some((reg, snap))
+                })
+            });
+        if let Some((reg, snap)) = plant_ctx {
+            let (Some(flags_table), Some(mc_world)) = (
+                world.get_resource::<sc_block::state::BlockComponentFlags>(),
+                world_manager.get_world(&world_id),
+            ) else {
+                request_inventory_resync(&world, &mut outbox, &request.entity);
+                continue;
+            };
+            let Some(plant) = crate::block::update::plant::plant_of(&reg, &snap, placed_state) else {
+                request_inventory_resync(&world, &mut outbox, &request.entity);
+                continue;
+            };
+            let view = crate::block::update::CachedMinecraftWorldView::new(mc_world);
+            let tick = world
+                .get_resource::<sc_block::update::BlockTickClock>()
+                .map(|c| c.tick)
+                .unwrap_or(0);
+            let env = crate::block::update::plant::PlantEnv::new(&world_id, &view, &reg, &snap, &flags_table, tick);
+            let Ok(plan) = env.plan_placement(
+                plant,
+                placed_state,
+                target,
+                target_l0_exp.state,
+                l1_exp.map(|e| e.state),
+            ) else {
+                request_inventory_resync(&world, &mut outbox, &request.entity);
+                continue;
+            };
+            if let Some((ext_pos, ext_state)) = plan.extra_occupied_pos {
+                let ext_no_collision = !flags_table.is_empty()
+                    && reg.by_runtime_id(ext_state).is_some_and(|d| {
+                        flags_table.has(d, sc_block::state::flags::NO_COLLISION)
+                    });
+                if !ext_no_collision && target_intersects_player(&world, &request.entity, &ext_pos) {
+                    request_inventory_resync(&world, &mut outbox, &request.entity);
+                    continue;
+                }
+            }
+            if target_l0_exp.state == plan.placed_state
+                && plan.layer1_companion.is_none()
+                && plan.extra_writes.is_empty()
+            {
+                request_inventory_resync(&world, &mut outbox, &request.entity);
+                continue;
+            }
+            placed_state = plan.placed_state;
+            plant_layer1_override = Some(plan.layer1_companion);
+            plant_extra_writes = plan.extra_writes;
+        }
+
+        let waterlog_companion = if let Some(override_comp) = plant_layer1_override {
+            override_comp
+        } else {
             let can_waterlog_placed = world
                 .get_resource::<BlockStateRegistry>()
                 .zip(world.get_resource::<sc_block::state::BlockComponentFlags>())
@@ -303,20 +355,21 @@ pub fn handle_place_block(
                             flags_table.has(d, sc_block::state::flags::CAN_CONTAIN_LIQUID)
                         })
                 });
-            let l0_is_waterloggable_source = world
-                .get_resource::<BlockStateRegistry>()
-                .zip(world.get_resource::<BlockJsonRegistry>())
-                .and_then(|(reg, jreg)| {
-                    jreg.get().and_then(|snap| {
-                        crate::block::update::fluid::liquid_props_of(
-                            &reg,
-                            &snap,
-                            target_l0_exp.state,
-                        )
-                        .map(|(_, f, d)| f.can_waterlog && d == 0)
+            let is_waterloggable_source = |state: BlockRuntimeId| {
+                world
+                    .get_resource::<BlockStateRegistry>()
+                    .zip(world.get_resource::<BlockJsonRegistry>())
+                    .and_then(|(reg, jreg)| {
+                        jreg.get().and_then(|snap| {
+                            crate::block::update::fluid::liquid_props_of(&reg, &snap, state)
+                                .map(|(_, f, d)| f.can_waterlog && d == 0)
+                        })
                     })
-                })
-                .unwrap_or(false);
+                    .unwrap_or(false)
+            };
+            let l0_is_waterloggable_source = is_waterloggable_source(target_l0_exp.state);
+            let l1_is_waterloggable_source =
+                l1_exp.is_some_and(|e| is_waterloggable_source(e.state));
             if can_waterlog_placed && l0_is_waterloggable_source {
                 Some(sc_block::write::CompanionLayerChange {
                     layer: 1,
@@ -324,6 +377,8 @@ pub fn handle_place_block(
                     expected_state: l1_exp.map(|e| e.state),
                     flags: update_flags::DEFAULT,
                 })
+            } else if can_waterlog_placed && l1_is_waterloggable_source {
+                None
             } else if l1_exp.is_some_and(|e| e.state != air) {
                 Some(sc_block::write::CompanionLayerChange {
                     layer: 1,
@@ -413,6 +468,18 @@ pub fn handle_place_block(
         };
         if let Some(reservation) = reservation {
             reservations.pending.insert(request_id, reservation);
+        }
+        for extra in plant_extra_writes {
+            let _ = if let Some(companion) = extra.companion {
+                queue.try_push_paired(
+                    extra.change,
+                    extra.expectation,
+                    companion,
+                    extra.break_context,
+                )
+            } else {
+                queue.try_push_with_expectation(extra.change, extra.expectation)
+            };
         }
     }
 }

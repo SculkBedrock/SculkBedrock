@@ -65,7 +65,7 @@ fn six_d_biome_rtree_resolves_representative_overworld_and_cave_biomes() {
     let (sources, pack_assets) = load_full_overworld_sources();
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld")
         .unwrap()
-        .with_pack_assets(pack_assets.clone());
+        .with_pack_assets(pack_assets);
     let list = compiled.settings().overworld_biomes.as_ref().unwrap();
     let (reg, _) = BiomeIdRegistry::from_json_bytes(
         std::fs::read(pack_defs().join("biome_ids.json")).ok().as_deref(),

@@ -7,9 +7,8 @@
 //! Covers wall-mounted blocks (ladder/button/lightning rod), hoppers, pistons, and
 //! dispensers/droppers/barrels, etc.
 
-use crate::block::facing::context::PlacementContext;
+use super::facing_rule;
 use crate::block::facing::face::BlockFace;
-use crate::block::facing::modifier::BlockStateModifier;
 use sc_block::state::BlockPropertyValue;
 
 fn is_wall_mounted(name: &str) -> bool {
@@ -29,35 +28,35 @@ fn is_piston(name: &str) -> bool {
     name == "minecraft:piston" || name == "minecraft:sticky_piston"
 }
 
-/// 尝试应用整数 6 向朝向规则。
-///
-/// Applies the integer 6-way facing rule when the block has `facing_direction`.
-pub fn try_apply(m: &mut BlockStateModifier, ctx: &PlacementContext) -> bool {
-    if !m.has_property("facing_direction") {
-        return false;
-    }
-    let name = &m.block_name;
-    let facing = if is_wall_mounted(name) {
-        // Wall-mounted: attaches to the face the player clicked.
-        ctx.clicked_face.index() as i32
-    } else if is_hopper(name) {
-        // Hopper: opposite of the clicked face; a top/bottom click gives DOWN (0).
-        if ctx.clicked_face == BlockFace::Down || ctx.clicked_face == BlockFace::Up {
-            0
+facing_rule!(
+    /// 尝试应用整数 6 向朝向规则。
+    ///
+    /// Applies the integer 6-way facing rule when the block has `facing_direction`.
+    try_apply,
+    "facing_direction",
+    |m, ctx| {
+        let name = &m.block_name;
+        let facing = if is_wall_mounted(name) {
+            // Wall-mounted: attaches to the face the player clicked.
+            ctx.clicked_face.index() as i32
+        } else if is_hopper(name) {
+            // Hopper: opposite of the clicked face; a top/bottom click gives DOWN (0).
+            if ctx.clicked_face == BlockFace::Down || ctx.clicked_face == BlockFace::Up {
+                0
+            } else {
+                ctx.clicked_face.opposite().index() as i32
+            }
+        } else if is_piston(name) {
+            // Piston: head points away from the player (along the look direction), vertical
+            // follows the eye rule.
+            ctx.eye_facing(ctx.look_face()).index() as i32
         } else {
-            ctx.clicked_face.opposite().index() as i32
-        }
-    } else if is_piston(name) {
-        // Piston: head points away from the player (along the look direction), vertical
-        // follows the eye rule.
-        ctx.eye_facing(ctx.look_face()).index() as i32
-    } else {
-        // Others (dispenser/dropper/barrel, etc.): front faces the player (opposite of
-        // the look direction with the vertical eye override).
-        ctx.eye_facing(ctx.look_face().opposite()).index() as i32
-    };
+            // Others (dispenser/dropper/barrel, etc.): front faces the player (opposite of
+            // the look direction with the vertical eye override).
+            ctx.eye_facing(ctx.look_face().opposite()).index() as i32
+        };
 
-    m.set_property("facing_direction", BlockPropertyValue::Int(facing));
-    m.apply_upside_down(ctx.is_upside_down());
-    true
-}
+        m.set_property("facing_direction", BlockPropertyValue::Int(facing));
+        m.apply_upside_down(ctx.is_upside_down());
+    }
+);

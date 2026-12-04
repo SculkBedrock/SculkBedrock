@@ -37,12 +37,10 @@ impl WorldDirectoryLoader {
     pub fn peek_names(&self) -> Vec<(PathBuf, String)> {
         let mut names = vec![];
         if let Ok(read_dir) = fs::read_dir(&self.dir_path) {
-            for entry in read_dir {
-                if let Ok(entry) = entry {
-                    if entry.metadata().is_ok_and(|m| m.is_dir()) {
-                        let dir_path = entry.path().as_path().to_path_buf();
-                        names.push((dir_path.clone(), DirectoryWorld::peek_name(&dir_path)));
-                    }
+            for entry in read_dir.flatten() {
+                if entry.metadata().is_ok_and(|m| m.is_dir()) {
+                    let dir_path = entry.path().as_path().to_path_buf();
+                    names.push((dir_path.clone(), DirectoryWorld::peek_name(&dir_path)));
                 }
             }
         }
@@ -54,14 +52,12 @@ impl WorldLoaderTrait for WorldDirectoryLoader {
     fn get_worlds(&self) -> Vec<MinecraftWorld> {
         let mut worlds = vec![];
         if let Ok(read_dir) = fs::read_dir(&self.dir_path) {
-            for entry in read_dir {
-                if let Ok(entry) = entry {
-                    if let Ok(metadata) = entry.metadata() {
-                        if metadata.is_dir() {
-                            let dir_path = entry.path().as_path().to_path_buf();
-                            if let Ok(world) = DirectoryWorld::get_world(dir_path) {
-                                worlds.push(world);
-                            }
+            for entry in read_dir.flatten() {
+                if let Ok(metadata) = entry.metadata() {
+                    if metadata.is_dir() {
+                        let dir_path = entry.path().as_path().to_path_buf();
+                        if let Ok(world) = DirectoryWorld::get_world(dir_path) {
+                            worlds.push(world);
                         }
                     }
                 }

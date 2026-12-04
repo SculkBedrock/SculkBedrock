@@ -15,6 +15,9 @@ pub trait BeardifierSampler {
     }
 }
 
+/// Y 无关 `CacheOnce` 槽位在标量快路径中的 `y` 哨兵（世界 y 合法范围远小于该值）。
+const Y_INDEPENDENT_SENTINEL: i32 = i32::MIN;
+
 /// 空 Beardifier（Layer 1 无结构盒时零开销）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ZeroBeardifier;
@@ -193,7 +196,11 @@ impl<'a, B: BeardifierSampler> ChunkNoiseSampler<'a, B> {
 
     #[inline]
     fn eval_node_f32(&mut self, node: NodeId, x: i32, y: i32, z: i32) -> f32 {
-        let op = &self.plan.ops[node.0 as usize];
+        // 先把不可变借用提到局部变量：递归调用会重新借用 `&mut self`，
+        // 若每次都经 `self.plan` / `self.noises` 取引用，编译器必须在每次递归后重载字段。
+        let plan: &'a DensityPlan = self.plan;
+        let noises: &'a SeededNoiseBank = self.noises;
+        let op = &plan.ops[node.0 as usize];
         match op {
             DensityOp::Constant(v) => *v as f32,
             DensityOp::Abs(a) => self.eval_node_f32(*a, x, y, z).abs(),
@@ -296,7 +303,7 @@ impl<'a, B: BeardifierSampler> ChunkNoiseSampler<'a, B> {
                 noise,
                 xz_scale,
                 y_scale,
-            } => self.noises.sample_double_perlin_f32(
+            } => noises.sample_double_perlin_f32(
                 *noise,
                 f64::from(x) * *xz_scale,
                 f64::from(y) * *y_scale,
@@ -313,7 +320,7 @@ impl<'a, B: BeardifierSampler> ChunkNoiseSampler<'a, B> {
                 let sx = f64::from(x) * *xz_scale + f64::from(self.eval_node_f32(*shift_x, x, y, z));
                 let sy = f64::from(y) * *y_scale + f64::from(self.eval_node_f32(*shift_y, x, y, z));
                 let sz = f64::from(z) * *xz_scale + f64::from(self.eval_node_f32(*shift_z, x, y, z));
-                self.noises.sample_double_perlin_f32(*noise, sx, sy, sz)
+                noises.sample_double_perlin_f32(*noise, sx, sy, sz)
             }
             DensityOp::ShiftA(nid) => {
                 self.noises
@@ -326,7 +333,7 @@ impl<'a, B: BeardifierSampler> ChunkNoiseSampler<'a, B> {
                     * 4.0
             }
             DensityOp::Shift(nid) => {
-                self.noises.sample_double_perlin_f32(
+                noises.sample_double_perlin_f32(
                     *nid,
                     f64::from(x) * 0.25,
                     f64::from(y) * 0.25,
@@ -426,12 +433,28 @@ impl<'a, B: BeardifierSampler> ChunkNoiseSampler<'a, B> {
                         computed
                     }
                     CacheMarkerKind::CacheOnce => {
+                        // Y 无关节点在同一 `eval_stamp` 内只需按 `(x, z)` 命中：
+                        // `FindTopSurface` 会沿 Y 逐 `cell_height` 下探求值 `density`，
+                        // 若仍比对 `y`，`offset` / `factor` / `continents` / `erosion`
+                        // / `ridges` / `shift_*` 这些 `cache` 节点会在每次下探时全部 Miss，
+                        // 单列可放大 15~30 倍重复求值。用 `y` 哨兵把键退化为 `(x, z)`，
+                        // 与「节点值不依赖 y」的编译期事实一致，逐位等价。
                         let stamp = self.scratch.eval_stamp;
+                        let indep = self.plan.is_y_independent[arg.0 as usize];
+                        // Y 无关且不处于细胞插值模式时，节点值是 `(x, z)` 的纯函数：
+                        // 提升为区块级 2D 缓存（跨 `eval_stamp` 有效），消除
+                        // `erosion` 之类节点沿整列逐体素的重复求值。
+                        if indep && !self.scratch.cell_interpolation_active {
+                            let (cx2, cz2, v2) = self.scratch.cache_once_2d[slot_idx];
+                            if cx2 == x && cz2 == z {
+                                return v2;
+                            }
+                        }
+                        let key_y = if indep { Y_INDEPENDENT_SENTINEL } else { y };
                         let (cached_pos, cached_stamp, val) = self.scratch.cache_once[slot_idx];
-                        if cached_stamp == stamp && cached_pos == [x, y, z] {
+                        if cached_stamp == stamp && cached_pos == [x, key_y, z] {
                             return val;
                         }
-                        let indep = self.plan.is_y_independent[arg.0 as usize];
                         let vc = &self.scratch.volume_cache_once[slot_idx];
                         if vc.valid {
                             let check_y = if indep && vc.volume.size_y == 1 {
@@ -441,12 +464,18 @@ impl<'a, B: BeardifierSampler> ChunkNoiseSampler<'a, B> {
                             };
                             if let Some(idx) = vc.volume.index_of_block(x, check_y, z) {
                                 let v = vc.buffer[idx];
-                                self.scratch.cache_once[slot_idx] = ([x, y, z], stamp, v);
+                                self.scratch.cache_once[slot_idx] = ([x, key_y, z], stamp, v);
+                                if indep && !self.scratch.cell_interpolation_active {
+                                    self.scratch.cache_once_2d[slot_idx] = (x, z, v);
+                                }
                                 return v;
                             }
                         }
                         let computed = self.eval_node_f32(*arg, x, y, z);
-                        self.scratch.cache_once[slot_idx] = ([x, y, z], stamp, computed);
+                        self.scratch.cache_once[slot_idx] = ([x, key_y, z], stamp, computed);
+                        if indep && !self.scratch.cell_interpolation_active {
+                            self.scratch.cache_once_2d[slot_idx] = (x, z, computed);
+                        }
                         computed
                     }
                     CacheMarkerKind::FlatCache => {

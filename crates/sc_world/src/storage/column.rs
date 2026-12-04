@@ -413,7 +413,7 @@ impl ChunkColumn {
         }
         Self {
             chunk: RwLock::new(chunk),
-            incarnation: incarnation,
+            incarnation,
             dirty_subchunks: Mutex::new(BTreeSet::new()),
             applied_spillover_operations: Mutex::new(BTreeSet::new()),
             spillover_conflicts: Mutex::new(SpilloverConflictState::default()),
@@ -1178,7 +1178,7 @@ impl ChunkColumn {
     ///
     /// Current ReadyCertificate, if ready.
     pub fn ready_certificate(&self) -> Option<ReadyCertificate> {
-        self.ready_certificate.read().clone()
+        *self.ready_certificate.read()
     }
 
     /// 绑定的生成器指纹。

@@ -109,7 +109,7 @@ impl BlockStateRegistry {
             if let Some(state) = self.state(state_id) {
                 return Some(Arc::new(BlockStateEntry {
                     name: state.name.to_string(),
-                    states: state.states.clone(),
+                    states: state.states,
                 }));
             }
         }
@@ -224,7 +224,7 @@ impl BlockStateRegistry {
     ) -> Option<BlockStateId> {
         let mut states = sc_nbt::compound::CompoundNbt::new(None);
         for (key, value) in props {
-            states.insert(*key, property_to_nbt(value));
+            states.insert(key, property_to_nbt(value));
         }
         let sig = state_signature(&Some(states));
         self.by_name_sig
@@ -504,7 +504,7 @@ mod tests {
         fn entry(name: &str, states: &[(&str, NbtValue)], network_id: i32) -> NbtValue {
             let mut state_compound = CompoundNbt::new(None);
             for (key, value) in states {
-                state_compound.insert(*key, value.clone());
+                state_compound.insert(key, value.clone());
             }
             let mut entry = CompoundNbt::new(None);
             entry.insert("name", NbtValue::String(name.to_string()));
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(flags.len(), count);
         let air = registry.air_state_id().unwrap();
         assert!(flags.has(air, crate::state::flags::IS_AIR));
-        assert!(flags.has(air, crate::state::flags::SOLID) == false);
+        assert!(!flags.has(air, crate::state::flags::SOLID));
         // Multi-state block (log) with non-empty states sets the HAS_STATES bit.
         let log = registry
             .state_of(

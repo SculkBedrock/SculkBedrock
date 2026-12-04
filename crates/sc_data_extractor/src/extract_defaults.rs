@@ -911,7 +911,7 @@ pub fn extract_from_entries(java_root: &Path, entries: &[LegacyPaletteEntry]) ->
     let mut dup_blocks = 0usize;
     let block_dir = java_root.join("org/powernukkitx/block");
     let mut block_files = Vec::new();
-    let mut dirs = vec![block_dir.clone()];
+    let mut dirs = vec![block_dir];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;

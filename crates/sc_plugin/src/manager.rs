@@ -291,7 +291,7 @@ impl SCPluginDependenciesManager {
             version: manifest.version,
         };
         self.dependencies
-            .insert(plugin.clone(), manifest.dependencies.clone());
+            .insert(plugin.clone(), manifest.dependencies);
         self.loaded_plugins.insert(plugin.name.clone(), plugin);
     }
 
@@ -433,6 +433,12 @@ impl SCPluginDependenciesManager {
         self.dependencies
             .retain(|plugin, _| names.contains(&plugin.name));
         self.loaded_plugins.retain(|name, _| names.contains(name));
+    }
+}
+
+impl Default for SCPluginDependenciesManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

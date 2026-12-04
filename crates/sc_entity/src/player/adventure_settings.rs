@@ -265,7 +265,7 @@ impl AdventureSettings {
     }
 
     pub fn get(&self, setting: &AdventureSettingsType) -> bool {
-        self.map.read().get(setting).unwrap_or(&false).clone()
+        *self.map.read().get(setting).unwrap_or(&false)
     }
 
     fn read_nbt(&self, nbt: CompoundNbt) -> Option<()> {

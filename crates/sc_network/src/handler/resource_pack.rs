@@ -112,8 +112,7 @@ pub(crate) fn resource_pack_client_response(
                             };
                             let info = &resource_pack.manifest.information;
                             let pack_size = resource_pack.pack_data.len() as u64;
-                            let chunk_count = (pack_size + RESOURCE_PACK_CHUNK_SIZE as u64 - 1)
-                                / RESOURCE_PACK_CHUNK_SIZE as u64;
+                            let chunk_count = pack_size.div_ceil(RESOURCE_PACK_CHUNK_SIZE as u64);
                             let _ = connection
                                 .send_packet(
                                     ResourcePackDataInfo {

@@ -142,7 +142,7 @@ macro_rules! loop_exec {
 /// Formats a `SocketAddr` into an `ip:port` connection token.
 pub fn to_address_token(remote: SocketAddr) -> String {
     let mut address = remote.ip().to_string();
-    address.push_str(":");
+    address.push(':');
     address.push_str(remote.port().to_string().as_str());
     address
 }

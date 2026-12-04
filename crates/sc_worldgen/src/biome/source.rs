@@ -355,7 +355,7 @@ impl ChunkBiomeCache {
                 // Preserve PumpkinMC's exact `(section_y, lx, ly, lz)` traversal order so
                 // `last_leaf_hint` tie-breaking matches Mojang/PumpkinMC bit-for-bit.
                 let mut hint = None;
-                let mut prev_coords = [i64::MIN; 6];
+                let mut prev_coords = [i32::MIN; 6];
                 let mut prev_biome = ResolvedBiome {
                     dense_idx: 0,
                     bedrock_id: 1,

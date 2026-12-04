@@ -153,27 +153,27 @@ impl From<ByteWriter> for ByteReader {
         let bytes = writer.buf.freeze();
         Self {
             raw_buf: bytes.clone(),
-            buf: bytes.clone(),
+            buf: bytes,
             pos: 0,
         }
     }
 }
 
-impl Into<Bytes> for ByteReader {
-    fn into(self) -> Bytes {
-        self.buf
+impl From<ByteReader> for Bytes {
+    fn from(val: ByteReader) -> Self {
+        val.buf
     }
 }
 
-impl Into<Vec<u8>> for ByteReader {
-    fn into(self) -> Vec<u8> {
-        self.buf.to_vec()
+impl From<ByteReader> for Vec<u8> {
+    fn from(val: ByteReader) -> Self {
+        val.buf.to_vec()
     }
 }
 
-impl Into<VecDeque<u8>> for ByteReader {
-    fn into(self) -> VecDeque<u8> {
-        self.buf.to_vec().into()
+impl From<ByteReader> for VecDeque<u8> {
+    fn from(val: ByteReader) -> Self {
+        val.buf.to_vec().into()
     }
 }
 
@@ -375,8 +375,7 @@ impl ByteReader {
                 return Ok(num);
             }
         }
-        Err(Error::new(
-            std::io::ErrorKind::Other,
+        Err(Error::other(
             "Varint overflow's 32-bit integer",
         ))
     }
@@ -394,8 +393,7 @@ impl ByteReader {
             // Guard length before shifting: 32-bit takes at most 5 bytes (shifts 0/7/14/21/28);
             // a 6th byte errors out instead of overflowing the shift in debug builds.
             if size >= 5 {
-                return Err(Error::new(
-                    std::io::ErrorKind::Other,
+                return Err(Error::other(
                     "Varint overflow's 32-bit integer",
                 ));
             }
@@ -434,8 +432,7 @@ impl ByteReader {
                 return Ok(num);
             }
         }
-        Err(Error::new(
-            std::io::ErrorKind::Other,
+        Err(Error::other(
             "Varint overflow's 64-bit integer",
         ))
     }
@@ -455,8 +452,7 @@ impl ByteReader {
             // 64-bit takes at most 10 bytes (shifts 0..=63); an 11th byte errors out
             // instead of overflowing the shift in debug builds.
             if size >= 10 {
-                return Err(Error::new(
-                    std::io::ErrorKind::Other,
+                return Err(Error::other(
                     "Varint overflow's 64-bit integer",
                 ));
             }
@@ -761,27 +757,27 @@ pub struct ByteWriter {
     pub(crate) buf: BytesMut,
 }
 
-impl Into<BytesMut> for ByteWriter {
-    fn into(self) -> BytesMut {
-        self.buf
+impl From<ByteWriter> for BytesMut {
+    fn from(val: ByteWriter) -> Self {
+        val.buf
     }
 }
 
-impl Into<Bytes> for ByteWriter {
-    fn into(self) -> Bytes {
-        self.buf.freeze()
+impl From<ByteWriter> for Bytes {
+    fn from(val: ByteWriter) -> Self {
+        val.buf.freeze()
     }
 }
 
-impl Into<Vec<u8>> for ByteWriter {
-    fn into(self) -> Vec<u8> {
-        self.buf.to_vec()
+impl From<ByteWriter> for Vec<u8> {
+    fn from(val: ByteWriter) -> Self {
+        val.buf.to_vec()
     }
 }
 
-impl Into<VecDeque<u8>> for ByteWriter {
-    fn into(self) -> VecDeque<u8> {
-        self.buf.to_vec().into()
+impl From<ByteWriter> for VecDeque<u8> {
+    fn from(val: ByteWriter) -> Self {
+        val.buf.to_vec().into()
     }
 }
 
@@ -875,7 +871,7 @@ impl ByteWriter {
     write_fn!(write_f64_le, f64, put_f64_le, 8);
 
     pub fn write_var_u64(&mut self, num: u64) -> Result<(), Error> {
-        let mut x = (num) & u64::MAX;
+        let mut x = num;
         for _ in (0..70).step_by(7) {
             if x >> 7 == 0 {
                 self.write_u8(x as u8)?;
@@ -1183,6 +1179,12 @@ impl ByteWriter {
 
     pub fn clear(&mut self) {
         self.buf.clear();
+    }
+}
+
+impl Default for ByteWriter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

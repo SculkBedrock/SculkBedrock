@@ -250,7 +250,7 @@ pub(crate) fn append_overworld_features(
                     state: blk("minecraft:emerald_ore"),
                 },
                 OreReplaceTarget {
-                    replace_targets: deep_rep.clone(),
+                    replace_targets: deep_rep,
                     state: blk("minecraft:deepslate_emerald_ore"),
                 },
             ],

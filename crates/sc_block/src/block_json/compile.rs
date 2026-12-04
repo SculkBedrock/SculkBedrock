@@ -17,6 +17,8 @@ use sc_packloader::macros::ComponentKey;
 use sc_packloader::loot_tables::Loot;
 use crate::mining_drops::{compile_drops_from_loot, compile_mining};
 use crate::workstation::{compile_chest, compile_crafting_table, compile_furnace};
+use super::hazard::compile_hazard;
+use super::plant::compile_plant;
 use super::portal::compile_portal;
 
 /// 把合并后的组件映射编译为固定列（逐状态）。
@@ -38,10 +40,13 @@ use super::portal::compile_portal;
 /// - `budgets`: bundle 预算
 /// - `item_exists`: 物品存在性判定
 /// - `warnings`: 告警收集器
+#[allow(clippy::too_many_arguments)]
 fn compile_state_columns(
     snapshot: &mut BlockJsonSnapshot,
     merged: &BTreeMap<String, serde_json::Value>,
     loot_tables: &BTreeMap<String, serde_json::Value>,
+    file_properties: &[sc_packloader::block::PropertyDef],
+    state_props: &[(String, PropValue)],
     pack_id: &str,
     file: &str,
     key: &str,
@@ -207,6 +212,23 @@ fn compile_state_columns(
     let furnace = compile_furnace(merged, pack_id, file, key, budgets)?;
     let crafting_table = compile_crafting_table(merged, pack_id, file, key)?;
     let portal = compile_portal(merged, pack_id, file, key)?;
+    let hazard = compile_hazard(merged, pack_id, file, key)?;
+    let (plant, plant_double_role) = compile_plant(
+        merged,
+        can_contain_liquid,
+        file_properties,
+        state_props,
+        pack_id,
+        file,
+        key,
+    )?;
+    // 声明了 sc:plant 但未显式写 sc:block_tick 时，默认按 delay=1 参与邻格检查。
+    let block_tick = block_tick.or_else(|| {
+        plant.as_ref().map(|_| crate::fluid::BlockTickCompiled {
+            delay: 1,
+            priority: 0,
+        })
+    });
 
     let mut plugin = Vec::new();
     for (name, value) in merged.iter() {
@@ -235,6 +257,9 @@ fn compile_state_columns(
     snapshot.furnaces.push(furnace);
     snapshot.crafting_tables.push(crafting_table);
     snapshot.portals.push(portal);
+    snapshot.plants.push(plant);
+    snapshot.hazards.push(hazard);
+    snapshot.plant_double_roles.push(plant_double_role);
     snapshot.plugin_components.push(plugin);
     Ok(())
 }
@@ -448,7 +473,7 @@ pub fn compile_bundle(
                 return Err(BlockJsonError::new(
                     pack_id,
                     &file.zip_path,
-                    &format!("$.minecraft:block.permutations[{j}].condition"),
+                    format!("$.minecraft:block.permutations[{j}].condition"),
                     "条件不匹配任何合法状态",
                 ));
             }
@@ -460,7 +485,7 @@ pub fn compile_bundle(
                         return Err(BlockJsonError::new(
                             pack_id,
                             &file.zip_path,
-                            &format!("$.minecraft:block.permutations[{j}]"),
+                            format!("$.minecraft:block.permutations[{j}]"),
                             format!(
                                 "状态 {key:?} 的组件 {name:?} 已被规则 {prev} 覆盖（不依赖数组顺序，重叠即失败）"
                             ),
@@ -541,6 +566,9 @@ pub fn compile_bundle(
         furnaces: Vec::with_capacity(total_states),
         crafting_tables: Vec::with_capacity(total_states),
         portals: Vec::with_capacity(total_states),
+        plants: Vec::with_capacity(total_states),
+        hazards: Vec::with_capacity(total_states),
+        plant_double_roles: Vec::with_capacity(total_states),
         plugin_components: Vec::with_capacity(total_states),
     };
 
@@ -557,6 +585,8 @@ pub fn compile_bundle(
             &mut snapshot,
             &merged,
             &bundle.loot_tables,
+            &file.properties,
+            &st.props,
             pack_id,
             &file.zip_path,
             &st.key,

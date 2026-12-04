@@ -163,17 +163,17 @@ impl BedrockNetworkNbt {
             // TAG_Double: fixed 8 bytes LE
             NbtValue::Double(x) => writer.write_f64_le(*x)?,
             // TAG_Byte_Array
-            NbtValue::ByteArray(x) => Self::write_i8_array(writer, &x)?,
+            NbtValue::ByteArray(x) => Self::write_i8_array(writer, x)?,
             // TAG_Int_Array
-            NbtValue::IntArray(x) => Self::write_i32_array(writer, &x)?,
+            NbtValue::IntArray(x) => Self::write_i32_array(writer, x)?,
             // TAG_Long_Array
-            NbtValue::LongArray(x) => Self::write_i64_array(writer, &x)?,
+            NbtValue::LongArray(x) => Self::write_i64_array(writer, x)?,
             // TAG_String: writeUTF (unsigned varint length + UTF-8 bytes)
-            NbtValue::String(x) => Self::write_string(writer, &x)?,
+            NbtValue::String(x) => Self::write_string(writer, x)?,
             // TAG_List
-            NbtValue::List(x) => Self::write_list(writer, &x)?,
+            NbtValue::List(x) => Self::write_list(writer, x)?,
             // TAG_Compound: content only (entries + end marker); the parent writes the name
-            NbtValue::Compound(data) => Self::write_compound_content(writer, &data)?,
+            NbtValue::Compound(data) => Self::write_compound_content(writer, data)?,
         }
         Ok(())
     }
@@ -321,7 +321,7 @@ impl NbtWriteTrait for BedrockNetworkNbt {
                 Self::write_any(writer, value)
             }
             _ => {
-                return Err(io::Error::new(
+                Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Root NBT must be Compound or List",
                 ))

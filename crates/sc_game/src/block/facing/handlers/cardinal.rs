@@ -6,22 +6,21 @@
 //!
 //! Applies to furnaces, chests, cartography tables, stonecutters, doors, etc.
 
-use crate::block::facing::context::PlacementContext;
-use crate::block::facing::modifier::BlockStateModifier;
+use super::facing_rule;
 use sc_block::state::BlockPropertyValue;
 
-/// 尝试应用方位朝向：正面朝向玩家（视线反面）。
-///
-/// Applies the cardinal facing: the front faces the player (opposite of the look
-/// direction).
-pub fn try_apply(m: &mut BlockStateModifier, ctx: &PlacementContext) -> bool {
-    if !m.has_property("minecraft:cardinal_direction") {
-        return false;
+facing_rule!(
+    /// 尝试应用方位朝向：正面朝向玩家（视线反面）。
+    ///
+    /// Applies the cardinal facing: the front faces the player (opposite of the look
+    /// direction).
+    try_apply,
+    "minecraft:cardinal_direction",
+    |m, ctx| {
+        let facing = ctx.look_face().opposite();
+        m.set_property(
+            "minecraft:cardinal_direction",
+            BlockPropertyValue::Enum(facing.as_cardinal_str().into()),
+        );
     }
-    let facing = ctx.look_face().opposite();
-    m.set_property(
-        "minecraft:cardinal_direction",
-        BlockPropertyValue::Enum(facing.as_cardinal_str().into()),
-    );
-    true
-}
+);

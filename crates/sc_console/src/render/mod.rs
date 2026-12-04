@@ -922,7 +922,7 @@ mod tests {
         let s = String::from_utf8(buf).expect("utf8");
         let rows: Vec<String> = s
             .split("\r\n")
-            .map(|r| crate::ansi::plain_text(r))
+            .map(crate::ansi::plain_text)
             .collect();
         (rows, s)
     }
@@ -1599,7 +1599,7 @@ mod tests {
         let s = String::from_utf8(buf).expect("utf8");
         let rows: Vec<String> = s
             .split("\r\n")
-            .map(|r| crate::ansi::plain_text(r))
+            .map(crate::ansi::plain_text)
             .collect();
         (rows, s)
     }
@@ -1660,7 +1660,7 @@ mod tests {
         let s = String::from_utf8(buf).expect("utf8");
         let rows: Vec<String> = s
             .split("\r\n")
-            .map(|r| crate::ansi::plain_text(r))
+            .map(crate::ansi::plain_text)
             .collect();
         (rows, s)
     }

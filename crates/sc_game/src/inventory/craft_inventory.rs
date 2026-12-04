@@ -1505,7 +1505,7 @@ mod tests {
             entity,
             recipe_network_id: 0,
             requested_count: 0,
-            operation_id: (id as i32) as u64,
+            operation_id: id as u64,
             actions,
         };
         assert!(execute(
@@ -1584,7 +1584,7 @@ mod tests {
             entity,
             recipe_network_id: 0,
             requested_count: 0,
-            operation_id: (id as i32) as u64,
+            operation_id: id as u64,
             actions,
         };
         use CraftContainer as C;
@@ -1699,7 +1699,7 @@ mod tests {
             entity,
             recipe_network_id: 0,
             requested_count: 0,
-            operation_id: (id as i32) as u64,
+            operation_id: id as u64,
             actions,
         };
         use CraftContainer as C;

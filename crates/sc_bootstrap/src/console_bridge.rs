@@ -455,7 +455,7 @@ fn maybe_start_hitokoto(choice: Option<WelcomeChoice>) {
     let first =
         fetch_hitokoto(std::time::Duration::from_secs(1)).unwrap_or_else(|| pick_fallback_hitokoto().to_string());
     handle.set_subtitle(&first);
-    let hitokoto_handle = handle.clone();
+    let hitokoto_handle = handle;
     let _ = std::thread::Builder::new()
         .name("sc-hitokoto".into())
         .spawn(move || {

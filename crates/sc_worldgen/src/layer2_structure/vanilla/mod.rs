@@ -850,7 +850,7 @@ pub fn is_full_solid_cube(rid: BlockRuntimeId) -> bool {
         return false;
     };
     let n = entry.name.as_str();
-    if matches!(
+    !(matches!(
         n,
         "" | "minecraft:air"
             | "minecraft:cave_air"
@@ -892,12 +892,7 @@ pub fn is_full_solid_cube(rid: BlockRuntimeId) -> bool {
         || n.ends_with("_wall")
         || n.ends_with("_stairs")
         || n.ends_with("_slab")
-        || n.ends_with("_bars")
-        || n.ends_with("_carpet")
-    {
-        return false;
-    }
-    true
+        || n.ends_with("_bars") || n.ends_with("_carpet"))
 }
 
 // ---------------------------------------------------------------------------

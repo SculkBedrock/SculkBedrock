@@ -343,11 +343,10 @@ impl ChunkGenerationRecord {
             .saturating_add(declared_fragments);
         // Both stages sealed => the dependency wait is over, whether or not
         // any fragments exist.
-        if self.structure_seals.is_complete() && self.decoration_seals.is_complete() {
-            if self.state == GenerationControlState::DependenciesPending {
+        if self.structure_seals.is_complete() && self.decoration_seals.is_complete()
+            && self.state == GenerationControlState::DependenciesPending {
                 self.state = GenerationControlState::PlansSealed;
             }
-        }
         Ok(())
     }
 
@@ -593,7 +592,7 @@ mod tests {
             record.apply_seal(GenerationStage::Decoration, cell(1, 0), 5, 3),
             Err(GenerationContractError::UnexpectedSeal { .. })
         ));
-        assert!(record.state.is_retryable() == false || record.state == GenerationControlState::Queued);
+        assert!(!record.state.is_retryable() || record.state == GenerationControlState::Queued);
     }
 
     #[test]

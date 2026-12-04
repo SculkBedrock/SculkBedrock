@@ -13,23 +13,14 @@ use sc_world::storage::ChunkColumn;
 
 use super::palette::{PortalBlockAxis, PortalPalette};
 
-/// Vanilla Nether portal interior bounds.
-pub const MIN_PORTAL_INNER_WIDTH: i32 = 2;
-pub const MAX_PORTAL_INNER_WIDTH: i32 = 21;
-pub const MIN_PORTAL_INNER_HEIGHT: i32 = 3;
-pub const MAX_PORTAL_INNER_HEIGHT: i32 = 21;
-
-/// Maximum portal panes inspected in one cascading break BFS.
-pub const MAX_PORTAL_BFS: usize = 512;
-
-/// Vanilla Nether/Overworld portal search radii (horizontal blocks).
-pub const NETHER_ENTRY_SEARCH_RADIUS: i32 = 16;
-pub const OVERWORLD_ENTRY_SEARCH_RADIUS: i32 = 128;
-
-/// Preload chunk half-width around the ideal Nether/Overworld arrival chunk.
-/// `1` -> 3x3 chunks (+/-24..=16 blocks around center); `2` -> 5x5 chunks.
-pub const NETHER_PRELOAD_CHUNK_RADIUS: i32 = 1;
-pub const OVERWORLD_PRELOAD_CHUNK_RADIUS: i32 = 2;
+// 下界门调参集中在 `crate::config::portal`；原路径通过 `pub use` 保留。
+// Nether-portal tuning lives in `crate::config::portal`; the old paths are
+// preserved through `pub use`.
+pub use crate::config::portal::{
+    MAX_PORTAL_BFS, MAX_PORTAL_INNER_HEIGHT, MAX_PORTAL_INNER_WIDTH, MIN_PORTAL_INNER_HEIGHT,
+    MIN_PORTAL_INNER_WIDTH, NETHER_ENTRY_SEARCH_RADIUS, NETHER_PRELOAD_CHUNK_RADIUS,
+    OVERWORLD_ENTRY_SEARCH_RADIUS, OVERWORLD_PRELOAD_CHUNK_RADIUS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NetherPortalAxis {

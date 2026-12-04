@@ -9,14 +9,10 @@
 //! 水 > 黏液块（玩家且未潜行）> 游戏模式/飞行/游戏规则免疫。
 //! water > slime (player, not sneaking) > gamemode/flight/gamerule immunity.
 
-/// 摔落偏移：前 3.255 格内不受伤害。
-///
-/// Fall-damage offset: no damage within the first 3.255 blocks.
-pub const FALL_DAMAGE_OFFSET: f32 = 3.255;
-/// 低于该结算距离只产生方块副作用，绝不造成伤害。
-///
-/// Below this settled distance only block side effects apply, never damage.
-pub const FALL_LANDING_THRESHOLD: f32 = 0.75;
+// 摔落调参集中在 `crate::config::vitals`；原路径通过 `pub use` 保留。
+// Fall tuning lives in `crate::config::vitals`; the old paths are preserved
+// through `pub use`.
+pub use crate::config::vitals::{FALL_DAMAGE_OFFSET, FALL_LANDING_THRESHOLD};
 
 /// 结算位置的落地材料分类。
 ///

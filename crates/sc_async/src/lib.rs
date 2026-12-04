@@ -38,6 +38,12 @@ impl SCAsyncManager {
     }
 }
 
+impl Default for SCAsyncManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn global_runtime() -> &'static Runtime {
     ASYNC_RUNTIME.get_or_init(|| {
         Runtime::new().unwrap_or_else(|error| panic!("failed to create async runtime: {error}"))

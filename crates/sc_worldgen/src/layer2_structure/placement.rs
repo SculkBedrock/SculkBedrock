@@ -183,6 +183,8 @@ pub struct StructurePlanner {
     sets: Vec<StructureSetEntry>,
     stronghold_rings: Vec<ChunkPosition>,
     chunk_cache: Mutex<BoundedChunkStartCache>,
+    /// 规划配置指纹：线程本地前置缓存用它隔离不同种子/维度/结构集的规划器实例。
+    cache_nonce: u64,
 }
 
 #[derive(Debug)]
@@ -215,6 +217,15 @@ impl BoundedChunkStartCache {
         self.fifo.push_back(key);
         self.map.insert(key, val);
     }
+}
+
+const TL_START_CACHE_LIMIT: usize = 4096;
+
+thread_local! {
+    /// 线程本地结构起点前置缓存（键含规划器指纹，容量有界）。
+    static TL_START_CACHE: std::cell::RefCell<
+        ahash::AHashMap<(u64, i32, i32), Arc<Vec<PlannedStructureStart>>>,
+    > = std::cell::RefCell::new(ahash::AHashMap::new());
 }
 
 impl StructurePlanner {
@@ -255,17 +266,51 @@ impl StructurePlanner {
             }
         }
 
+        let mut nonce = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            nonce ^= v;
+            nonce = nonce.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(seed as u64);
+        mix(dimension.numeric_id() as u64);
+        for s in &sets {
+            for b in s.id.as_bytes() {
+                mix(u64::from(*b));
+            }
+            mix(s.candidates.len() as u64);
+        }
         Self {
             seed,
             dimension,
             sets,
             stronghold_rings,
             chunk_cache: Mutex::new(BoundedChunkStartCache::new()),
+            cache_nonce: nonce,
         }
     }
 
     /// 获取恰好以区块 `(cx, cz)` 为起始锚点的结构清单（O(1) 命中缓存）。
+    ///
+    /// 前置一层线程本地缓存：每个目标区块的 `structure_origins_in_halo` 与 `Beardifier`
+    /// 过滤会各自扫描 5×5 区块，等于每区块 50 次同键查询；共享分片锁在 11 Worker 下
+    /// 会退化成缓存行乒乓。规划结果对给定规划器完全确定，可安全按线程复用。
     pub fn starts_at_chunk(&self, cx: i32, cz: i32) -> Arc<Vec<PlannedStructureStart>> {
+        let key = (self.cache_nonce, cx, cz);
+        if let Some(hit) = TL_START_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            return hit;
+        }
+        let val = self.starts_at_chunk_cached(cx, cz);
+        TL_START_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= TL_START_CACHE_LIMIT {
+                c.clear();
+            }
+            c.insert(key, Arc::clone(&val));
+        });
+        val
+    }
+
+    fn starts_at_chunk_cached(&self, cx: i32, cz: i32) -> Arc<Vec<PlannedStructureStart>> {
         if let Some(cached) = self.chunk_cache.lock().get((cx, cz)) {
             return cached;
         }

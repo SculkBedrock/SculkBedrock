@@ -13,7 +13,10 @@
 pub mod drop;
 pub mod use_item;
 
-pub use drop::{item_drop_tick, item_pickup_tick, DropHandle, ItemDrop, ItemDropStore, RegionItemDropStore};
+pub use drop::{
+    item_drop_tick, item_drop_tick_in_region, item_pickup_tick, item_pickup_tick_in_region,
+    DropHandle, DropRegionKey, ItemDrop, ItemDropStore, RegionItemDropStore,
+};
 pub use use_item::{
     cancel_item_use, handle_item_bite, handle_release_item_use, handle_start_item_use,
     ItemBiteEvent, ReleaseItemUseRequest, StartItemUseRequest, UsingItemState,

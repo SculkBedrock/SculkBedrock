@@ -22,7 +22,11 @@ use sc_recipe::StationKind;
 use sc_world::manager::MinecraftWorldId;
 
 /// Player inventory window id (always 0).
-pub const PLAYER_INVENTORY_WINDOW_ID: u8 = 0;
+///
+/// 集中在 `config::inventory`；原路径通过 `pub use` 保留。
+/// Centralized in `config::inventory`; the old path is preserved through
+/// `pub use`.
+pub use crate::config::inventory::PLAYER_INVENTORY_WINDOW_ID;
 
 /// 玩家当前打开的容器种类。
 ///

@@ -485,8 +485,8 @@ impl ZippedResourcePack {
             let manifest_json: ResourcePackManifestJson =
                 serde_json::from_reader(BudgetReader::new(StripComments::new(str.as_bytes())))
                     .ok()?;
-            let result = manifest_json.to_manifest().ok();
-            result
+            
+            manifest_json.to_manifest().ok()
         } else {
             None
         }
@@ -506,14 +506,11 @@ impl ZippedResourcePack {
             );
             if let Ok(types) = result {
                 let types = types.get();
-                match types {
-                    MinecraftJson::MinecraftEntitySpawner(content) => {
-                        let description = content.clone().description.map(|x| x.identifier.clone());
-                        if let Some(description) = description {
-                            map.insert(description, content);
-                        }
+                if let MinecraftJson::MinecraftEntitySpawner(content) = types {
+                    let description = content.clone().description.map(|x| x.identifier);
+                    if let Some(description) = description {
+                        map.insert(description, content);
                     }
-                    _ => {}
                 }
             } else if let Err(error) = result {
                 let reason = error.to_string();
@@ -546,14 +543,11 @@ impl ZippedResourcePack {
             );
             if let Ok(types) = result {
                 let types = types.get();
-                match types {
-                    MinecraftJson::MinecraftItemSpawner(content) => {
-                        let description = content.clone().description.map(|x| x.identifier.clone());
-                        if let Some(description) = description {
-                            map.insert(description, content);
-                        }
+                if let MinecraftJson::MinecraftItemSpawner(content) = types {
+                    let description = content.clone().description.map(|x| x.identifier);
+                    if let Some(description) = description {
+                        map.insert(description, content);
                     }
-                    _ => {}
                 }
             } else if let Err(error) = result {
                 let reason = error.to_string();

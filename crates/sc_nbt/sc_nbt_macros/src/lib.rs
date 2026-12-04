@@ -15,7 +15,7 @@ fn get_path(crate_name: &str, span: Span) -> Path {
 
 #[proc_macro_derive(NbtWrite)]
 pub fn nbt_write_drive(input: TokenStream) -> TokenStream {
-    let input = input.clone();
+    let input = input;
     let input = parse_macro_input!(input as DeriveInput);
 
     let name = &input.ident;

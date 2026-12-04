@@ -395,12 +395,14 @@ fn real_chunks_have_no_land_grass_in_water_and_generate_seagrass() {
             for lz in 0..16u8 {
                 for y in 40..120 {
                     let n = block_name(chunk.block_at(lx, y, lz).unwrap_or(air));
-                    if n == "minecraft:seagrass" {
-                        seagrass_count += 1;
+                    if n == "minecraft:seagrass" || n == "minecraft:kelp" || n == "minecraft:kelp_plant" {
+                        if n == "minecraft:seagrass" {
+                            seagrass_count += 1;
+                        }
                         assert_eq!(
                             block_name(chunk.block_at_layer(1, lx, y, lz).unwrap_or(air)),
                             "minecraft:water",
-                            "generated seagrass at ({},{y},{}) must be waterlogged on Bedrock Layer 1",
+                            "generated {n} at ({},{y},{}) must be waterlogged on Bedrock Layer 1",
                             cx * 16 + lx as i32,
                             cz * 16 + lz as i32
                         );

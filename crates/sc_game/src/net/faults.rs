@@ -40,7 +40,7 @@ pub struct ConnectionFault {
 }
 
 impl PendingConnectionFaults {
-    pub const DEFAULT_MAX_PENDING: usize = 1024;
+    pub const DEFAULT_MAX_PENDING: usize = crate::config::net::CONNECTION_FAULTS_MAX_PENDING;
 
     pub fn with_limits(max_pending: usize) -> Self {
         Self {

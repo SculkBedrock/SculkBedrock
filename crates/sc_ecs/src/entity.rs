@@ -129,7 +129,7 @@ impl EntityManager {
         let index = entity.0 as u32;
         let slot = self.slots.get(index as usize)?;
         ((entity.0 >> 32) as u32 == slot.generation)
-            .then(|| slot.location)
+            .then_some(slot.location)
             .flatten()
     }
 
