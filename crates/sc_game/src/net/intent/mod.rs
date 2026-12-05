@@ -59,9 +59,10 @@ pub use item::{
     DespawnItemEntity, MoveItemEntity, SpawnItemEntity, TakeItemEntity, UpdateItemStackSize,
 };
 pub use player::{
-    MoveEntityAbsolute, MovePlayer, PlayerMoveMode, RemoveEntity, RespawnPlayer, SetEntityMotion,
-    SyncAirSupply, SyncFreezing, SyncGamemode, SyncOnFire, SyncPlayerSwimming, SyncSpawnAndTime,
-    BeginDimensionTransition, AbortDimensionTransition, FinishDimensionTransition,
+    AbortDimensionTransition, BeginDimensionTransition, CorrectMovePrediction,
+    FinishDimensionTransition, MoveEntityAbsolute, MovePlayer, MovePredictionType, PlayerMoveMode,
+    RemoveEntity, RespawnPlayer, SetEntityMotion, SyncAirSupply, SyncFreezing, SyncGamemode,
+    SyncOnFire, SyncPlayerSwimming, SyncSpawnAndTime,
 };
 
 
@@ -122,6 +123,10 @@ pub enum NetworkIntent {
     ///
     /// Player position/rotation sync (targets other player entities).
     MovePlayer(MovePlayer),
+    /// Rewind 客户端移动预测纠偏（仅发给做预测的玩家自身）。
+    ///
+    /// Rewind client movement prediction correction (sent only to the predicting player).
+    CorrectMovePrediction(CorrectMovePrediction),
     /// 实体位置/旋转同步（字节编码由网络侧负责）。
     ///
     /// Entity position/rotation sync (network side owns byte encoding).

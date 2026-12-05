@@ -188,6 +188,30 @@ pub(super) fn break_block(
         .map(|s| s.damage)
         .unwrap_or(0);
     let air = BlockRuntimeId(sc_world::block_dictionary::air_runtime_id());
+    // 逐级破坏：`break_behavior = decrement_one`（海龟蛋）在非创造模式下只掉一级，
+    // 最后一级才变空气。其它策略一律直接变空气。
+    //
+    // Per-layer breaking: `decrement_one` (turtle eggs) drops one layer per hit in
+    // survival and only the last layer turns into air.
+    let decremented = if creative {
+        None
+    } else {
+        world
+            .get_resource::<BlockStateRegistry>()
+            .zip(world.get_resource::<BlockJsonRegistry>())
+            .and_then(|(reg, jreg)| {
+                let snapshot = jreg.get()?;
+                let dense = reg.by_runtime_id(target.state)?;
+                let slot = snapshot.stackable_of(dense.0)?;
+                if slot.rule.break_behavior
+                    != sc_packloader::block::StackBreakBehavior::DecrementOne
+                {
+                    return None;
+                }
+                sc_block::stackable::stackable_step(&reg, &snapshot, target.state, -1)
+            })
+    };
+    let broken_result = decremented.unwrap_or(air);
     let l1_fluid = world
         .get_resource::<MinecraftWorldManager>()
         .and_then(|manager| block_snapshot_layer(&manager, &world_id, &request.position, 1))
@@ -234,7 +258,7 @@ pub(super) fn break_block(
                 world_id: world_id.as_ref().clone(),
                 position: request.position,
                 layer: 0,
-                state: air,
+                state: broken_result,
                 cause: BlockChangeCause::Player(request.entity),
                 flags: update_flags::DEFAULT,
             },

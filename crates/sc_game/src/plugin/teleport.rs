@@ -205,6 +205,9 @@ pub(super) fn complete_teleports(world: World, mut outbox: ResMut<NetworkOutbox>
             state.input_buffer.clear();
             state.first_move = true;
             state.last_position = Some(target);
+            // 传送后推演状态从新位置重新起步（否则下一 tick 会用旧位置推演）。
+            // Reseed the simulation from the teleport target.
+            state.authoritative = None;
         }
         if let Some(client) = world.get_component::<MinecraftClient>(&entity) {
             client.data.write().position = MinecraftPosition::new(target.x, target.y, target.z);

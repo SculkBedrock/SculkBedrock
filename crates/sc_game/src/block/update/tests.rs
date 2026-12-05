@@ -275,6 +275,96 @@ fn compile_fluid_test_bundle() -> (
         }"#,
     );
 
+    // 火焰族：火焰方块、可燃方块、火焰地基。
+    // 测试用参数刻意放大（bound=1、base_bonus=10000），让随机判定可确定地命中。
+    let fire = (
+        "blocks/minecraft/fire.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:fire",
+                    "default_states": {"age": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}
+                },
+                "components": {
+                    "sc:replaceable": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                    "sc:fire": {
+                        "tick_delay": {"base": 1, "jitter": 0},
+                        "neighbor_delay": 1,
+                        "age_max": 15,
+                        "age_step_max": 2,
+                        "spreads": true,
+                        "sustain_on_flammable_neighbor": true,
+                        "catch_bound": {"horizontal": 1, "vertical": 1},
+                        "spread_volume": {"radius": 1, "y_min": -1, "y_max": 1, "vertical_penalty": 0},
+                        "chance": {"base_bonus": 10000, "age_offset": 30}
+                    }
+                },
+                "sc:protocol_runtime_ids": [600,601,602,603,604,605,606,607,608,609,610,611,612,613,614,615]
+            }
+        }"#,
+    );
+    let soul_fire = (
+        "blocks/minecraft/soul_fire.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "minecraft:soul_fire",
+                    "default_states": {"age": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}
+                },
+                "components": {
+                    "sc:replaceable": true,
+                    "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                    "sc:fire": {"spreads": false, "sustain_on_flammable_neighbor": false}
+                },
+                "sc:protocol_runtime_ids": [620,621,622,623,624,625,626,627,628,629,630,631,632,633,634,635]
+            }
+        }"#,
+    );
+    let planks = (
+        "blocks/minecraft/oak_planks.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:oak_planks", "states": {}},
+                "components": {
+                    "minecraft:collision_box": {"origin": [-8, 0, -8], "size": [16, 16, 16]},
+                    "sc:flammable": {"ignite_odds": 5, "burn_odds": 100}
+                },
+                "sc:protocol_runtime_ids": [640]
+            }
+        }"#,
+    );
+    let netherrack = (
+        "blocks/minecraft/netherrack.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:netherrack", "states": {}},
+                "components": {
+                    "minecraft:collision_box": {"origin": [-8, 0, -8], "size": [16, 16, 16]},
+                    "sc:fire_base": {"eternal": true}
+                },
+                "sc:protocol_runtime_ids": [641]
+            }
+        }"#,
+    );
+    let soul_soil = (
+        "blocks/minecraft/soul_soil.json",
+        r#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {"identifier": "minecraft:soul_soil", "states": {}},
+                "components": {
+                    "minecraft:collision_box": {"origin": [-8, 0, -8], "size": [16, 16, 16]},
+                    "sc:fire_base": {"eternal": true, "fire": "minecraft:soul_fire"}
+                },
+                "sc:protocol_runtime_ids": [642]
+            }
+        }"#,
+    );
     // 数据驱动"可被流体冲毁"：下界传送门（不掉落）与火把（按掉落表结算）。
     let portal = (
         "blocks/minecraft/portal.json",
@@ -575,6 +665,11 @@ fn compile_fluid_test_bundle() -> (
         tallgrass,
         portal,
         torch,
+        fire,
+        soul_fire,
+        planks,
+        netherrack,
+        soul_soil,
         oak_stairs,
         oak_slab,
         seagrass,
@@ -2712,4 +2807,227 @@ fn sc_plant_component_drives_reeds_dripleafs_and_downward_vines() {
     h.step_ticks(4);
     assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(6, 69, 6), 0), air);
     assert_eq!(get_block(&h.world, &h.world_id, BlockPosition::new(6, 68, 6), 0), air);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 火焰：纯函数金标（不经过 ECS 调度，直接驱动 FireEnv）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 火焰测试用的最小世界视图：一张坐标到状态的表，未列出的格子是空气。
+struct TestFireView {
+    cells: std::collections::HashMap<BlockPosition, BlockRuntimeId>,
+    air: BlockRuntimeId,
+    min_y: i32,
+    max_y: i32,
+}
+
+impl TestFireView {
+    fn new(air: BlockRuntimeId) -> Self {
+        Self {
+            cells: std::collections::HashMap::new(),
+            air,
+            min_y: -64,
+            max_y: 319,
+        }
+    }
+
+    fn set(&mut self, pos: BlockPosition, state: BlockRuntimeId) {
+        self.cells.insert(pos, state);
+    }
+
+    fn cell(&self, pos: BlockPosition) -> CachedCell {
+        CachedCell {
+            layer0: *self.cells.get(&pos).unwrap_or(&self.air),
+            layer1: self.air,
+            incarnation: 1,
+            generation: 1,
+        }
+    }
+}
+
+impl FluidWorldView for TestFireView {
+    fn vertical_bounds(&self) -> (i32, i32) {
+        (self.min_y, self.max_y)
+    }
+
+    fn dimension(&self) -> i32 {
+        0
+    }
+
+    fn air_runtime_id(&self) -> BlockRuntimeId {
+        self.air
+    }
+
+    fn cached_cell(&self, pos: BlockPosition) -> Option<CachedCell> {
+        if pos.y < self.min_y || pos.y > self.max_y {
+            return None;
+        }
+        Some(self.cell(pos))
+    }
+}
+
+fn fire_hash(registry: &BlockStateRegistry, age: i32) -> u32 {
+    registry
+        .runtime_id(
+            registry
+                .state_of(
+                    "minecraft:fire",
+                    &[("age", BlockPropertyValue::Int(age))],
+                )
+                .unwrap_or_else(|| panic!("missing fire[age={age}]")),
+        )
+        .unwrap()
+        .0
+}
+
+fn fire_age(registry: &BlockStateRegistry, snapshot: &sc_block::block_json::BlockJsonSnapshot, state: u32) -> i32 {
+    let dense = registry.by_runtime_id(BlockRuntimeId(state)).unwrap();
+    snapshot
+        .state(dense.0)
+        .and_then(|st| {
+            st.props.iter().find(|(k, _)| k == "age").map(|(_, v)| match v {
+                sc_packloader::block::PropValue::Int(v) => *v,
+                sc_packloader::block::PropValue::Byte(v) => i32::from(*v),
+                _ => -1,
+            })
+        })
+        .unwrap_or(-1)
+}
+
+#[test]
+fn fire_neighbor_update_only_checks_footing() {
+    let (json_reg, reg, flags, _, _) = compile_fluid_test_bundle();
+    let snapshot = json_reg.get().unwrap();
+    let air = block_hash(&reg, "minecraft:air");
+    let fire0 = fire_hash(&reg, 0);
+    let stone = block_hash(&reg, "minecraft:stone");
+    let netherrack = block_hash(&reg, "minecraft:netherrack");
+    let world_id = MinecraftWorldId::random();
+    let pos = BlockPosition::new(0, 65, 0);
+
+    // 下方是石头、邻格无可燃：邻格通知应立即熄灭，且不推进 age。
+    let mut view = TestFireView::new(BlockRuntimeId(air));
+    view.set(pos, BlockRuntimeId(fire0));
+    view.set(BlockPosition::new(0, 64, 0), BlockRuntimeId(stone));
+    let env = FireEnv::new(&world_id, &view, &reg, &snapshot, &flags, 7);
+    let plan = env.step(pos, view.cell(pos), BlockUpdateKind::Neighbor);
+    assert_eq!(plan.writes.len(), 1, "失去立足点的火必须在邻格通知里熄灭");
+    assert_eq!(plan.writes[0].change.state, BlockRuntimeId(air));
+    assert!(plan.reschedule.is_none(), "邻格通知不得重排");
+
+    // 下方是永燃地基：邻格通知不产生任何写入。
+    let mut view = TestFireView::new(BlockRuntimeId(air));
+    view.set(pos, BlockRuntimeId(fire0));
+    view.set(BlockPosition::new(0, 64, 0), BlockRuntimeId(netherrack));
+    let env = FireEnv::new(&world_id, &view, &reg, &snapshot, &flags, 7);
+    let plan = env.step(pos, view.cell(pos), BlockUpdateKind::Neighbor);
+    assert!(plan.writes.is_empty(), "永燃地基上的火不得被邻格通知熄灭");
+    assert!(plan.reschedule.is_none());
+}
+
+#[test]
+fn fire_scheduled_step_advances_age_and_reschedules() {
+    let (json_reg, reg, flags, _, _) = compile_fluid_test_bundle();
+    let snapshot = json_reg.get().unwrap();
+    let air = block_hash(&reg, "minecraft:air");
+    let fire0 = fire_hash(&reg, 0);
+    let netherrack = block_hash(&reg, "minecraft:netherrack");
+    let world_id = MinecraftWorldId::random();
+    let pos = BlockPosition::new(0, 65, 0);
+
+    let mut view = TestFireView::new(BlockRuntimeId(air));
+    view.set(pos, BlockRuntimeId(fire0));
+    view.set(BlockPosition::new(0, 64, 0), BlockRuntimeId(netherrack));
+
+    let mut advanced = false;
+    for tick in 0..24u64 {
+        let env = FireEnv::new(&world_id, &view, &reg, &snapshot, &flags, tick);
+        let plan = env.step(pos, view.cell(pos), BlockUpdateKind::Scheduled);
+        assert!(plan.reschedule.is_some(), "计划刻步进必须重排自己");
+        for write in &plan.writes {
+            if write.change.position == pos && fire_age(&reg, &snapshot, write.change.state.0) > 0 {
+                advanced = true;
+            }
+        }
+    }
+    assert!(advanced, "age_step_max=2 时 24 个 tick 内必须出现 age 推进");
+}
+
+#[test]
+fn fire_burns_and_spreads_with_saturated_odds() {
+    let (json_reg, reg, flags, _, _) = compile_fluid_test_bundle();
+    let snapshot = json_reg.get().unwrap();
+    let air = block_hash(&reg, "minecraft:air");
+    let fire0 = fire_hash(&reg, 0);
+    let planks = block_hash(&reg, "minecraft:oak_planks");
+    let netherrack = block_hash(&reg, "minecraft:netherrack");
+    let world_id = MinecraftWorldId::random();
+    let pos = BlockPosition::new(0, 65, 0);
+    let neighbor = BlockPosition::new(1, 65, 0);
+    let air_cell = BlockPosition::new(0, 66, 0);
+
+    let mut view = TestFireView::new(BlockRuntimeId(air));
+    view.set(pos, BlockRuntimeId(fire0));
+    view.set(BlockPosition::new(0, 64, 0), BlockRuntimeId(netherrack));
+    view.set(neighbor, BlockRuntimeId(planks));
+    // air_cell 的六邻里含木板（ignite_odds=5），且 chance 被放大到 100。
+    view.set(BlockPosition::new(1, 66, 0), BlockRuntimeId(planks));
+
+    let env = FireEnv::new(&world_id, &view, &reg, &snapshot, &flags, 3);
+    let plan = env.step(pos, view.cell(pos), BlockUpdateKind::Scheduled);
+
+    assert!(
+        plan.writes.iter().any(|w| w.change.position == neighbor),
+        "burn_odds=100 且分母=1 时必须烧到邻接可燃方块"
+    );
+    assert!(
+        plan.writes.iter().any(|w| w.change.position == air_cell),
+        "chance 饱和时体积蔓延必须点燃扫描体内的空气格"
+    );
+    // 烧毁必须进 burned 供玩法层消费（要么变火、要么烧成空气，二者都算烧到）。
+    assert!(
+        plan.burned.iter().any(|(p, _)| *p == neighbor) || plan
+            .writes
+            .iter()
+            .any(|w| w.change.position == neighbor && w.change.state != BlockRuntimeId(air)),
+        "邻接可燃方块必须被点燃或被烧毁"
+    );
+}
+
+#[test]
+fn plain_fire_on_soul_base_converts_to_soul_fire() {
+    let (json_reg, reg, flags, _, _) = compile_fluid_test_bundle();
+    let snapshot = json_reg.get().unwrap();
+    let air = block_hash(&reg, "minecraft:air");
+    let fire3 = fire_hash(&reg, 3);
+    let soul_soil = block_hash(&reg, "minecraft:soul_soil");
+    let soul_fire3 = reg
+        .runtime_id(
+            reg.state_of("minecraft:soul_fire", &[("age", BlockPropertyValue::Int(3))])
+                .unwrap(),
+        )
+        .unwrap()
+        .0;
+    let world_id = MinecraftWorldId::random();
+    let pos = BlockPosition::new(0, 65, 0);
+
+    let mut view = TestFireView::new(BlockRuntimeId(air));
+    view.set(pos, BlockRuntimeId(fire3));
+    view.set(BlockPosition::new(0, 64, 0), BlockRuntimeId(soul_soil));
+
+    let env = FireEnv::new(&world_id, &view, &reg, &snapshot, &flags, 11);
+    let plan = env.step(pos, view.cell(pos), BlockUpdateKind::Scheduled);
+    let converted = plan
+        .writes
+        .iter()
+        .find(|w| w.change.position == pos)
+        .expect("普通火落在灵魂地基上必须转换");
+    assert_eq!(converted.change.state.0, soul_fire3, "转换必须保留 age");
+}
+
+#[test]
+fn validate_block_updates_accepts_fire_fixture() {
+    let (json_reg, _, _, _, _) = compile_fluid_test_bundle();
+    let snapshot = json_reg.get().unwrap();
+    validate_block_updates(&snapshot).expect("火焰声明合法");
 }

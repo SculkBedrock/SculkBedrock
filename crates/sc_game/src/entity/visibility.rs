@@ -244,7 +244,7 @@ pub(crate) struct PlayerView {
     /// 玩家实体。
     ///
     /// Player entity.
-    entity: EntityId,
+    pub(crate) entity: EntityId,
     /// 玩家 runtime id（介绍/撤销事实的收件人标识）。
     ///
     /// Player runtime id: how intro/outro facts address them.
@@ -252,11 +252,11 @@ pub(crate) struct PlayerView {
     /// 所在世界。
     ///
     /// Owning world.
-    world_id: MinecraftWorldId,
+    pub(crate) world_id: MinecraftWorldId,
     /// 已送达区块。
     ///
     /// Delivered chunks.
-    delivered: HashSet<ChunkKey>,
+    pub(crate) delivered: HashSet<ChunkKey>,
 }
 
 /// 采集全部可参与可见集的玩家。

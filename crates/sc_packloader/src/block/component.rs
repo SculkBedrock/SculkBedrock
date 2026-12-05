@@ -150,6 +150,36 @@ pub struct DestructibleByMining {
 #[derive(Clone, Component, Deserialize, Debug)]
 pub struct Replaceable(pub bool);
 
+/// 方块表面滑度系数（`minecraft:friction`，范围 `0.0..=0.99`，默认方块等效 `0.6`）。
+///
+/// Surface friction factor (`minecraft:friction`, `0.0..=0.99`, default block equivalent `0.6`).
+#[derive(Clone, Component, Deserialize, Debug)]
+pub struct Friction(pub f32);
+
+fn default_movement_speed_multiplier() -> f32 {
+    1.0
+}
+
+/// 服务端移动修饰属性（`sc:movement_modifier`：减速、可攀爬、弹性、抑跳）。
+///
+/// Server-side movement modifier (`sc:movement_modifier`: slow factor, climbable, bounce, jump block).
+#[derive(Clone, Component, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct MovementModifier {
+    /// 水平移动速度乘子（默认 `1.0`，如蜂蜜块/灵魂沙/蜘蛛网为 `< 1.0`）。
+    #[serde(default = "default_movement_speed_multiplier")]
+    pub speed_multiplier: f32,
+    /// 是否可攀爬（梯子、藤蔓、脚手架等）。
+    #[serde(default)]
+    pub climbable: bool,
+    /// 落地垂直弹性系数（默认 `0.0`，如史莱姆块 `0.8`）。
+    #[serde(default)]
+    pub bounciness: f32,
+    /// 是否抑制主动跳跃（默认 `false`，如蜂蜜块）。
+    #[serde(default)]
+    pub blocks_jump: bool,
+}
+
 /// 液体种类（原版液体方块不可自定义）。
 ///
 /// Liquid kind (vanilla liquid blocks are not customizable).
@@ -279,8 +309,7 @@ fn default_fluid_reaction_drop_loot() -> bool {
     true
 }
 
-/// 流体反应声明（`sc:fluid_reaction`）。
-///
+/// 流体反应声明（`sc:fluid_reaction`）。///
 /// Fluid reaction declaration (`sc:fluid_reaction`).
 ///
 /// 表达"**不可被普通方块覆盖，但可被流体冲毁**"这一类通用能力
@@ -311,6 +340,456 @@ pub struct FluidReaction {
     /// Whether the destroy settles the loot table (Nether portal uses `false`).
     #[serde(default = "default_fluid_reaction_drop_loot")]
     pub drop_loot: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Fire family: `sc:flammable` / `sc:fire` / `sc:fire_base`
+// 火焰族：可燃方块、火焰方块、火焰地基。
+// ---------------------------------------------------------------------------
+
+/// 烧毁后的替换物（`sc:flammable.on_burn`）。
+///
+/// Replacement after burning (`sc:flammable.on_burn`).
+#[derive(Clone, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FlammableOnBurn {
+    /// 烧毁后变成的方块标识符；`None` 表示由执行器决定（空气或火）。
+    ///
+    /// Identifier of the block it becomes; `None` lets the executor decide (air or fire).
+    #[serde(default)]
+    pub replace_with: Option<String>,
+}
+
+/// 可燃声明（`sc:flammable`）：写在会被点燃/烧毁的方块上。
+///
+/// Flammability declaration (`sc:flammable`) on blocks that can catch fire or burn.
+///
+/// 两个赔率与 PocketNukkit 的 `getBurnChance` / `getBurnAbility` 对应，但命名按
+/// **实际语义**（PNX 的两个名字与用法相反）：
+/// - [`Self::ignite_odds`]：越大，紧邻它的空气格越容易生火（鼓励蔓延）；
+/// - [`Self::burn_odds`]：越大，它自己被邻火点燃或烧毁的概率越高。
+///
+/// The two odds correspond to PocketNukkit's `getBurnChance` / `getBurnAbility`, but
+/// are named by **actual semantics** (PNX's names are inverted against their usage).
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Flammable {
+    /// 鼓励邻格生火的权重（0 = 不鼓励蔓延）。
+    ///
+    /// Weight encouraging adjacent air to ignite (0 = never encourages spread).
+    #[serde(default)]
+    pub ignite_odds: u8,
+    /// 自身被点燃/烧毁的权重（0 = 不可被点燃）。
+    ///
+    /// Weight of catching fire / burning away (0 = cannot be ignited).
+    #[serde(default)]
+    pub burn_odds: u8,
+    /// 烧毁后的替换规则。
+    ///
+    /// Replacement rule after burning.
+    #[serde(default)]
+    pub on_burn: FlammableOnBurn,
+}
+
+/// 火焰计划刻的延迟分布：`base + rand(0..jitter)`。
+///
+/// Scheduled-tick delay distribution: `base + rand(0..jitter)`.
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FireTickDelay {
+    /// 基础延迟（tick，至少 1）。
+    ///
+    /// Base delay in ticks (at least 1).
+    #[serde(default = "default_fire_tick_base")]
+    pub base: u32,
+    /// 抖动上限（tick，`0` = 固定延迟）。
+    ///
+    /// Jitter upper bound in ticks (`0` = fixed delay).
+    #[serde(default = "default_fire_tick_jitter")]
+    pub jitter: u32,
+}
+
+fn default_fire_tick_base() -> u32 {
+    30
+}
+
+fn default_fire_tick_jitter() -> u32 {
+    10
+}
+
+impl Default for FireTickDelay {
+    fn default() -> Self {
+        Self {
+            base: default_fire_tick_base(),
+            jitter: default_fire_tick_jitter(),
+        }
+    }
+}
+
+/// 邻格通知延迟（`sc:fire.neighbor_delay`）。
+///
+/// Neighbor-notification delay (`sc:fire.neighbor_delay`).
+fn default_fire_neighbor_delay() -> u32 {
+    2
+}
+
+fn default_fire_age_max() -> u8 {
+    15
+}
+
+fn default_fire_age_step_max() -> u8 {
+    2
+}
+
+/// 点燃判定的两个界（`sc:fire.catch_bound`）。
+///
+/// The two bounds of the ignite roll (`sc:fire.catch_bound`).
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FireCatchBound {
+    /// 水平六邻的判定分母。
+    ///
+    /// Denominator for horizontal neighbours.
+    #[serde(default = "default_catch_horizontal")]
+    pub horizontal: u32,
+    /// 垂直六邻的判定分母（更大 = 更难）。
+    ///
+    /// Denominator for vertical neighbours (larger = harder).
+    #[serde(default = "default_catch_vertical")]
+    pub vertical: u32,
+}
+
+fn default_catch_horizontal() -> u32 {
+    300
+}
+
+fn default_catch_vertical() -> u32 {
+    250
+}
+
+impl Default for FireCatchBound {
+    fn default() -> Self {
+        Self {
+            horizontal: default_catch_horizontal(),
+            vertical: default_catch_vertical(),
+        }
+    }
+}
+
+/// 蔓延扫描体（`sc:fire.spread_volume`）。
+///
+/// Spread scan volume (`sc:fire.spread_volume`).
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FireSpreadVolume {
+    /// 水平半径（格）。
+    ///
+    /// Horizontal radius in blocks.
+    #[serde(default = "default_spread_radius")]
+    pub radius: u8,
+    /// 相对火焰的最低 y 偏移。
+    ///
+    /// Lowest y offset relative to the fire.
+    #[serde(default = "default_spread_y_min")]
+    pub y_min: i8,
+    /// 相对火焰的最高 y 偏移。
+    ///
+    /// Highest y offset relative to the fire.
+    #[serde(default = "default_spread_y_max")]
+    pub y_max: i8,
+    /// 每高一格额外增加的分母（越大 = 越难向上蔓延）。
+    ///
+    /// Extra denominator per block above (larger = harder to spread upward).
+    #[serde(default = "default_spread_vertical_penalty")]
+    pub vertical_penalty: u32,
+}
+
+fn default_spread_radius() -> u8 {
+    1
+}
+
+fn default_spread_y_min() -> i8 {
+    -1
+}
+
+fn default_spread_y_max() -> i8 {
+    4
+}
+
+fn default_spread_vertical_penalty() -> u32 {
+    100
+}
+
+impl Default for FireSpreadVolume {
+    fn default() -> Self {
+        Self {
+            radius: default_spread_radius(),
+            y_min: default_spread_y_min(),
+            y_max: default_spread_y_max(),
+            vertical_penalty: default_spread_vertical_penalty(),
+        }
+    }
+}
+
+/// 蔓延概率公式的两个常数：`(odds + base_bonus) / (age + age_offset)`。
+///
+/// The two constants of the spread formula.
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FireChance {
+    /// 分子常数。
+    ///
+    /// Numerator constant.
+    #[serde(default = "default_chance_base_bonus")]
+    pub base_bonus: u32,
+    /// 分母的 age 偏移（避免除零）。
+    ///
+    /// Age offset of the denominator (avoids division by zero).
+    #[serde(default = "default_chance_age_offset")]
+    pub age_offset: u32,
+}
+
+fn default_chance_base_bonus() -> u32 {
+    40
+}
+
+fn default_chance_age_offset() -> u32 {
+    30
+}
+
+impl Default for FireChance {
+    fn default() -> Self {
+        Self {
+            base_bonus: default_chance_base_bonus(),
+            age_offset: default_chance_age_offset(),
+        }
+    }
+}
+
+/// 火焰方块声明（`sc:fire`）：一张规则表，写在 `minecraft:fire` / `soul_fire` 上。
+///
+/// Fire-block declaration (`sc:fire`): one rule table, declared on
+/// `minecraft:fire` / `minecraft:soul_fire`.
+///
+/// 所有字段都有缺省值，因此 `"sc:fire": {}` 等价于普通火；灵魂火只需覆盖
+/// `spreads` / `sustain_on_flammable_neighbor` 并声明 `sc:fire_base.fire` 要求。
+///
+/// Every field has a default, so `"sc:fire": {}` is plain fire; soul fire only
+/// overrides `spreads` / `sustain_on_flammable_neighbor`.
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fire {
+    /// 计划刻延迟分布。
+    ///
+    /// Scheduled-tick delay distribution.
+    #[serde(default)]
+    pub tick_delay: FireTickDelay,
+    /// 邻格通知延迟（只做站位检查，不推进 age）。
+    ///
+    /// Neighbor-notification delay (standing check only, no age advance).
+    #[serde(default = "default_fire_neighbor_delay")]
+    pub neighbor_delay: u32,
+    /// age 上限（必须 <= 15 且被方块属性 `age` 覆盖）。
+    ///
+    /// Maximum age (must be <= 15 and covered by the `age` property).
+    #[serde(default = "default_fire_age_max")]
+    pub age_max: u8,
+    /// 每次步进 age 的最大增量。
+    ///
+    /// Maximum age increment per step.
+    #[serde(default = "default_fire_age_step_max")]
+    pub age_step_max: u8,
+    /// 是否主动蔓延（灵魂火为 `false`）。
+    ///
+    /// Whether it spreads (soul fire uses `false`).
+    #[serde(default = "default_true")]
+    pub spreads: bool,
+    /// 邻接可燃方块时是否保持不灭（灵魂火为 `false`）。
+    ///
+    /// Whether an adjacent flammable block keeps it alive (soul fire uses `false`).
+    #[serde(default = "default_true")]
+    pub sustain_on_flammable_neighbor: bool,
+    /// 点燃判定的两个界。
+    ///
+    /// The two ignite-roll bounds.
+    #[serde(default)]
+    pub catch_bound: FireCatchBound,
+    /// 蔓延扫描体。
+    ///
+    /// Spread scan volume.
+    #[serde(default)]
+    pub spread_volume: FireSpreadVolume,
+    /// 蔓延概率常数。
+    ///
+    /// Spread probability constants.
+    #[serde(default)]
+    pub chance: FireChance,
+    /// 是否会被雨浇灭（预留：当前无天气系统，恒不生效）。
+    ///
+    /// Whether rain extinguishes it (reserved: no weather system yet).
+    #[serde(default = "default_true")]
+    pub rain_extinguish: bool,
+}
+
+/// 堆叠层级值（JSON 里是整数或字符串）。
+///
+/// One stacking level value (an integer or a string in JSON).
+///
+/// 用有序序列而不是整数区间，是为了同时表达 `growth: 0..=3`（整数）与
+/// `turtle_egg_count: "one_egg".."four_egg"`（字符串枚举）。
+///
+/// An ordered sequence instead of an integer range so both `growth: 0..=3`
+/// (integers) and `turtle_egg_count: "one_egg".."four_egg"` (string enums) fit.
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum StackValue {
+    /// 整数值。
+    ///
+    /// Integer value.
+    Int(i32),
+    /// 字符串枚举值。
+    ///
+    /// String enum value.
+    String(String),
+    /// 布尔值（方块属性里的 bool 以 `Byte(0|1)` 存储）。
+    ///
+    /// Boolean value (block bool properties are stored as `Byte(0|1)`).
+    Bool(bool),
+}
+
+impl StackValue {
+    /// 转成解析期的带类型属性值。
+    ///
+    /// Converts into the parser's typed property value.
+    pub fn to_prop_value(&self) -> crate::block::PropValue {
+        match self {
+            StackValue::Int(v) => crate::block::PropValue::Int(*v),
+            StackValue::String(v) => crate::block::PropValue::String(v.clone()),
+            StackValue::Bool(v) => crate::block::PropValue::Byte(if *v { 1 } else { 0 }),
+        }
+    }
+}
+
+/// 手持方块匹配策略（`sc:stackable.item_match`）。
+///
+/// Held-block matching strategy (`sc:stackable.item_match`).
+#[derive(Clone, Copy, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StackItemMatch {
+    /// 仅同种方块可叠加。
+    ///
+    /// Only the same block stacks.
+    #[default]
+    SameBlock,
+    /// 仅 `match_blocks` 白名单里的方块可叠加。
+    ///
+    /// Only blocks listed in `match_blocks` stack.
+    BlockList,
+}
+
+/// 破坏策略（`sc:stackable.break_behavior`）。
+///
+/// Break behaviour (`sc:stackable.break_behavior`).
+#[derive(Clone, Copy, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StackBreakBehavior {
+    /// 整格破坏，并按层数倍率掉落（落叶/野花/蜡烛）。
+    ///
+    /// Breaks the whole cell and scales drops by the layer count.
+    #[default]
+    BreakAllScaleDrops,
+    /// 单次破坏降一级，最后一级才变空气（海龟蛋）。
+    ///
+    /// Breaks one layer per hit; only the last one turns into air (turtle egg).
+    DecrementOne,
+    /// 掉落完全交给 `permutations` 的 `minecraft:loot`。
+    ///
+    /// Drops are fully owned by the `permutations` `minecraft:loot`.
+    PerStateLoot,
+}
+
+/// 堆叠声明（`sc:stackable`）：写在支持"同格叠加"的方块上。
+///
+/// Stacking declaration (`sc:stackable`) on blocks that support in-place stacking.
+///
+/// 堆叠数量编码在方块自身的原版 `states` 里（`growth` / `candles` /
+/// `turtle_egg_count` / `height` ...），本组件只描述"哪个属性、按什么顺序推进、
+/// 什么条件下可叠、破坏时怎么算"。核心层不认识任何具体方块。
+///
+/// The layer count lives in the block's own vanilla `states`; this component only
+/// says which property carries it, in which order it advances, when stacking is
+/// allowed, and how breaking settles.
+#[derive(Clone, Component, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Stackable {
+    /// 表示堆叠数量的方块状态属性名。
+    ///
+    /// Block state property that carries the layer count.
+    pub property: String,
+    /// 有序堆叠层级值（至少 2 个；索引 `i` 对应逻辑份数 `i + 1`）。
+    ///
+    /// Ordered level values (at least 2; index `i` means `i + 1` layers).
+    pub values: Vec<StackValue>,
+    /// 手持方块匹配策略。
+    ///
+    /// Held-block matching strategy.
+    #[serde(default)]
+    pub item_match: StackItemMatch,
+    /// `item_match = "block_list"` 时的方块标识符白名单。
+    ///
+    /// Block identifier whitelist for `item_match = "block_list"`.
+    #[serde(default)]
+    pub match_blocks: Vec<String>,
+    /// 堆叠前置状态约束（如蜡烛要求 `lit: false`）。
+    ///
+    /// Pre-conditions on the block state (e.g. candles require `lit: false`).
+    #[serde(default)]
+    pub require_states: std::collections::BTreeMap<String, StackValue>,
+    /// 允许触发堆叠的点击面（`down`/`up`/`north`/`south`/`west`/`east`；空 = 全部）。
+    ///
+    /// Clicked faces that may trigger stacking (empty = all six).
+    #[serde(default)]
+    pub allowed_faces: Vec<String>,
+    /// 潜行右键时是否仍允许堆叠。
+    ///
+    /// Whether sneaking still allows stacking.
+    #[serde(default = "default_true")]
+    pub allow_when_sneaking: bool,
+    /// 被点击格无法堆叠时，是否继续探测点击面偏移后的相邻格。
+    ///
+    /// Whether to probe the face-offset neighbour when the clicked cell cannot stack.
+    #[serde(default = "default_true")]
+    pub check_target_adjacent: bool,
+    /// 满层后再次叠加时可转换成的方块（如雪层变雪块）。
+    ///
+    /// Block to convert into when stacking past the maximum (e.g. snow layer → snow block).
+    #[serde(default)]
+    pub on_max_overflow_block: Option<String>,
+    /// 破坏策略。
+    ///
+    /// Break behaviour.
+    #[serde(default)]
+    pub break_behavior: StackBreakBehavior,
+}
+
+/// 火焰地基声明（`sc:fire_base`）：写在下界岩、灵魂沙这类"可长期承火"的方块上。
+///
+/// Fire-base declaration (`sc:fire_base`) on blocks that sustain fire (netherrack,
+/// soul sand, ...).
+#[derive(Clone, Component, Deserialize, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FireBase {
+    /// 火焰在其上永不因缺燃料而熄灭。
+    ///
+    /// Fire on top never dies from lack of fuel.
+    #[serde(default)]
+    pub eternal: bool,
+    /// 普通火落上去时转换成的火焰标识符（如 `minecraft:soul_fire`）。
+    ///
+    /// Fire identifier that plain fire converts into on this base
+    /// (e.g. `minecraft:soul_fire`).
+    #[serde(default)]
+    pub fire: Option<String>,
 }
 
 /// 不可破坏（无原版自定义方块对应；与 mining 互斥，
@@ -1202,6 +1681,7 @@ mod tests {
             vec![
                 "minecraft:collision_box",
                 "minecraft:destructible_by_mining",
+                "minecraft:friction",
                 "minecraft:light_dampening",
                 "minecraft:light_emission",
                 "minecraft:loot",
@@ -1209,16 +1689,21 @@ mod tests {
                 "sc:can_contain_liquid",
                 "sc:chest",
                 "sc:crafting_table",
+                "sc:fire",
+                "sc:fire_base",
+                "sc:flammable",
                 "sc:fluid_reaction",
                 "sc:furnace",
                 "sc:hazard",
                 "sc:liquid",
                 "sc:mining",
+                "sc:movement_modifier",
                 "sc:needs_support",
                 "sc:plant",
                 "sc:portal",
                 "sc:random_tick",
                 "sc:replaceable",
+                "sc:stackable",
                 "sc:unbreakable",
             ]
         );

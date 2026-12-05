@@ -56,6 +56,9 @@ enum OutPacket {
     ItemStackResponse(crate::protocol::server::crafting_response::ItemStackResponse),
     MovePlayer(MovePlayer),
     MoveEntityAbsolute(MoveEntityAbsolute),
+    CorrectPlayerMovePrediction(
+        crate::protocol::server::movement::CorrectPlayerMovePrediction,
+    ),
     SetEntityMotion(SetEntityMotion),
     RemoveEntity(RemoveEntity),
     AddEntity(AddEntity),
@@ -405,6 +408,46 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                             }
                         }
                     }
+                }
+            }
+            NetworkIntent::CorrectMovePrediction(sc_game::net::CorrectMovePrediction {
+                entity_id,
+                prediction_type,
+                x,
+                y,
+                z,
+                delta_x,
+                delta_y,
+                delta_z,
+                on_ground,
+                tick,
+            }) => {
+                // Rewind prediction correction only targets the predicting player itself.
+                if let Some(player) = runtime_entity(&runtime_routes, entity_id) {
+                    use crate::protocol::server::movement::{
+                        CorrectPlayerMovePrediction, PredictionType,
+                    };
+                    let prediction_type = match prediction_type {
+                        sc_game::net::MovePredictionType::Player => PredictionType::Player,
+                        sc_game::net::MovePredictionType::Vehicle => PredictionType::Vehicle,
+                    };
+                    sends.push((
+                        player,
+                        OutPacket::CorrectPlayerMovePrediction(CorrectPlayerMovePrediction {
+                            prediction_type,
+                            x,
+                            y,
+                            z,
+                            delta_x,
+                            delta_y,
+                            delta_z,
+                            vehicle_rotation_x: 0.0,
+                            vehicle_rotation_z: 0.0,
+                            vehicle_angular_velocity: None,
+                            on_ground,
+                            tick,
+                        }),
+                    ));
                 }
             }
             NetworkIntent::MoveEntityAbsolute(sc_game::net::MoveEntityAbsolute {
@@ -1623,6 +1666,7 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
             OutPacket::ItemStackResponse(p) => connection.send_packet(p, true).await,
             OutPacket::MovePlayer(p) => connection.send_packet(p, true).await,
             OutPacket::MoveEntityAbsolute(p) => connection.send_packet(p, true).await,
+            OutPacket::CorrectPlayerMovePrediction(p) => connection.send_packet(p, true).await,
             OutPacket::SetEntityMotion(p) => connection.send_packet(p, true).await,
             OutPacket::RemoveEntity(p) => connection.send_packet(p, true).await,
             OutPacket::AddEntity(p) => connection.send_packet(p, true).await,
@@ -1833,6 +1877,10 @@ fn runtime_route_id(intent: &NetworkIntent) -> Option<u64> {
             ..
         }) => Some(*runtime_id),
         NetworkIntent::MovePlayer(sc_game::net::MovePlayer { entity_id, .. })
+        | NetworkIntent::CorrectMovePrediction(sc_game::net::CorrectMovePrediction {
+            entity_id,
+            ..
+        })
         | NetworkIntent::MoveEntityAbsolute(sc_game::net::MoveEntityAbsolute {
             entity_id, ..
         })
@@ -2277,6 +2325,10 @@ fn particle_event_id(cue: ParticleCue) -> u32 {
     match cue {
         ParticleCue::BlockBreak => 2_001,
         ParticleCue::Fizz => 2_029,
+        // 火焰烧毁用的烟：复用蒸发烟（2_029）的通用烟柱资源，避免猜未验证的粒子 id。
+        // Smoke for burning: reuse the generic evaporation smoke id instead of
+        // guessing an unverified particle id.
+        ParticleCue::Smoke => 2_029,
     }
 }
 
@@ -2584,5 +2636,42 @@ mod tests {
             });
         assert_eq!(freeze_val, Some(0.75));
         assert_eq!(EntityKeys::FREEZING_EFFECT_STRENGTH, 120);
+    }
+
+    #[test]
+    fn correct_move_prediction_routes_solely_to_predicting_player() {
+        let world = World::new();
+        let predictor = world.spawn(sc_utils::components::DisplayName("predictor".to_string()));
+        let observer = world.spawn(sc_utils::components::DisplayName("observer".to_string()));
+        let mut routes = HashMap::new();
+        routes.insert(
+            55u64,
+            RuntimeEntityRoute {
+                entity: predictor,
+                world_id: None,
+            },
+        );
+        routes.insert(
+            66u64,
+            RuntimeEntityRoute {
+                entity: observer,
+                world_id: None,
+            },
+        );
+        let intent = NetworkIntent::CorrectMovePrediction(sc_game::net::CorrectMovePrediction {
+            entity_id: 55,
+            prediction_type: sc_game::net::MovePredictionType::Player,
+            x: 1.0,
+            y: 65.62,
+            z: 2.0,
+            delta_x: 0.0,
+            delta_y: -0.08,
+            delta_z: 0.0,
+            on_ground: false,
+            tick: 12,
+        });
+        assert_eq!(runtime_route_id(&intent), Some(55));
+        assert_eq!(runtime_entity(&routes, 55), Some(predictor));
+        assert_ne!(runtime_entity(&routes, 55), Some(observer));
     }
 }

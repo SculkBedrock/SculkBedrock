@@ -7,7 +7,6 @@
 //! Re-exported from [`super`] so existing paths keep compiling.
 
 use super::*;
-use std::collections::HashMap;
 use std::sync::Arc;
 use sc_nbt::compound::CompoundNbt;
 use sc_nbt::NbtValue;
@@ -21,6 +20,14 @@ use super::portal::PortalCompiled;
 // ---------------------------------------------------------------------------
 // Immutable registry snapshot (the sole atomically published product).
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovementModifierCompiled {
+    pub speed_multiplier: f32,
+    pub climbable: bool,
+    pub bounciness: f32,
+    pub blocks_jump: bool,
+}
 
 /// 一个方块类型的编译视图（快照中按标识符排序）。
 ///
@@ -71,142 +78,11 @@ pub struct SnapState {
     pub props: Vec<(String, PropValue)>,
 }
 
-/// 私有构建器通过全部检查后原子发布的不可变快照。
-///
-/// Immutable snapshot atomically published after the private builder passes all checks.
-///
-/// 调用方共享 `Arc` 只读引用，无需按 Region 深拷贝；热路径只读
-/// 本快照及由它派生的稠密表。
-///
-/// Callers share an `Arc` read-only reference without per-Region deep copies; hot paths only read
-/// this snapshot and the dense tables derived from it.
-#[derive(Clone, Debug, Default)]
-pub struct BlockJsonSnapshot {
-    pub schema_version: u32,
-    pub network_id_mode: String,
-    /// 内容指纹（packloader 按排序后的路径+字节+模式计算）：任何文件变化
-    /// 都会改变它，适合用作生成器描述符。
-    ///
-    /// Content fingerprint (packloader computes it over sorted path+bytes+mode): any file change
-    /// alters it, suitable for the generator descriptor.
-    pub fingerprint: u64,
-    pub types: Vec<SnapType>,
-    pub states: Vec<SnapState>,
-    pub by_hash: HashMap<u32, u32>,
-    pub by_network_id: HashMap<u32, u32>,
-    pub by_typed: HashMap<(Box<str>, Box<str>), u32>,
-    pub defaults: HashMap<Box<str>, u32>,
-    // ---- Fixed dense capability columns (fixed component set plus plugin verbatim columns; all indexed
-    // by state, same length as `states`; hot paths only do array indexing) ----
-    /// `minecraft:collision_box` 碰撞盒（每个 `[ox,oy,oz,sx,sy,sz]`，以 1/16 为单位；
-    /// `enabled:false` 表示空列表 = 无碰撞；None = 未声明）。
-    ///
-    /// `minecraft:collision_box` boxes (each `[ox,oy,oz,sx,sy,sz]` in 16ths;
-    /// `enabled:false` means empty list = no collision; None = undeclared).
-    pub collision: Vec<Option<Vec<[f32; 6]>>>,
-    /// `minecraft:destructible_by_mining` 秒数（None = 未声明）。
-    ///
-    /// `minecraft:destructible_by_mining` seconds (None = undeclared).
-    pub mining_seconds: Vec<Option<f32>>,
-    /// `sc:unbreakable`（与 destructible_by_mining 互斥；解析期逐层 + 合并后检查）。
-    ///
-    /// `sc:unbreakable` (mutually exclusive with destructible_by_mining; checked at parse time per layer plus post-merge).
-    pub unbreakable: Vec<bool>,
-    /// `minecraft:light_emission`（0..15）。
-    ///
-    /// `minecraft:light_emission`(0..15).
-    pub light_emission: Vec<Option<u8>>,
-    /// `minecraft:light_dampening`（0..15）。
-    ///
-    /// `minecraft:light_dampening`(0..15).
-    pub light_dampening: Vec<Option<u8>>,
-    /// `minecraft:loot` 表路径（完整表在独立数据域，此处仅引用）。
-    ///
-    /// `minecraft:loot` table path (full table lives in a separate data domain, referenced here).
-    pub loot: Vec<Option<Box<str>>>,
-    /// `sc:replaceable`。
-    ///
-    /// `sc:replaceable`.
-    pub replaceable: Vec<Option<bool>>,
-    /// `sc:liquid` 类型。
-    ///
-    /// `sc:liquid` kind.
-    pub liquid: Vec<Option<Box<str>>>,
-    /// 编译后的 `sc:liquid` 流体配置（与 `states` 等长）。
-    ///
-    /// Compiled `sc:liquid` fluid configuration (same length as `states`).
-    pub fluids: Vec<Option<crate::fluid::FluidCompiled>>,
-    /// 编译后的 `sc:block_tick` 固定延迟调度配置（与 `states` 等长）。
-    ///
-    /// Compiled `sc:block_tick` scheduled tick configuration (same length as `states`).
-    pub block_ticks: Vec<Option<crate::fluid::BlockTickCompiled>>,
-    /// 是否对邻接或自身调度变更作出反应（`fluids[i].is_some() || block_ticks[i].is_some()`）。
-    ///
-    /// Whether this block state schedules or reacts to neighbor/block ticks.
-    pub reacts_to_neighbor: Vec<bool>,
-    /// `sc:random_tick`。
-    ///
-    /// `sc:random_tick`.
-    pub random_tick: Vec<Option<bool>>,
-    /// `sc:needs_support` 条件。
-    ///
-    /// `sc:needs_support` condition.
-    pub needs_support: Vec<Option<Box<str>>>,
-    /// `sc:can_contain_liquid`。
-    ///
-    /// `sc:can_contain_liquid`.
-    pub can_contain_liquid: Vec<Option<bool>>,
-    /// 编译后的 `sc:fluid_reaction`（`None` 表示该状态不被流体冲毁；
-    /// 与 `states` 等长）。
-    ///
-    /// Compiled `sc:fluid_reaction` (`None` means fluids cannot destroy this state;
-    /// same length as `states`).
-    pub fluid_reactions: Vec<Option<crate::fluid::FluidReactionCompiled>>,
-    /// 编译后的 `sc:mining` profile（`None` 表示本状态无挖掘配置，走旧路径；
-    /// 以 `BlockStateId` 稠密寻址，与 `states` 等长）。
-    ///
-    /// Compiled `sc:mining` profile (`None` means no mining for this state, legacy path applies;
-    /// densely addressed by `BlockStateId`, same length as `states`).
-    pub mining: Vec<Option<MiningCompiled>>,
-    /// 从引用战利品表编译的掉落 profile（`None` 表示无掉落，不做猜测；
-    /// `Some(enabled=false)` 表示显式无掉落；与 `states` 等长）。
-    ///
-    /// Compiled drops profile from the referenced loot table (`None` means no drops, nothing guessed;
-    /// `Some(enabled=false)` means explicitly drop-free; same length as `states`).
-    pub drops: Vec<Option<DropCompiled>>,
-    /// 编译后的 `sc:chest` 声明（`None` 表示无箱子容器；与 `states` 等长）。
-    ///
-    /// Compiled `sc:chest` declaration (`None` means no chest container; same length as `states`).
-    pub chests: Vec<Option<ChestDecl>>,
-    /// 编译后的 `sc:furnace` 声明（`None` 表示无熔炉处理；与 `states` 等长）。
-    ///
-    /// Compiled `sc:furnace` declaration (`None` means no furnace processor; same length as `states`).
-    pub furnaces: Vec<Option<FurnaceDecl>>,
-    /// 编译后的 `sc:crafting_table` 声明（`None` 表示无合成台；与 `states` 等长）。
-    ///
-    /// Compiled `sc:crafting_table` declaration (`None` means no crafting table; same length as `states`).
-    pub crafting_tables: Vec<Option<CraftingTableDecl>>,
-    /// 编译后的 `sc:portal` 声明（`None` 表示非传送门；与 `states` 等长）。
-    ///
-    /// Compiled `sc:portal` declaration (`None` means not a portal; same length as `states`).
-    pub portals: Vec<Option<Arc<PortalCompiled>>>,
-    /// 编译后的 `sc:plant` 声明（`None` 表示非植物组件方块；与 `states` 等长）。
-    ///
-    /// Compiled `sc:plant` declaration (`None` means no plant component; same length as `states`).
-    pub plants: Vec<Option<Arc<PlantCompiled>>>,
-    /// 编译后的 `sc:hazard` 声明（`None` 表示无危害/灭火/冰冻组件；与 `states` 等长）。
-    ///
-    /// Compiled `sc:hazard` declaration (`None` means no hazard component; same length as `states`).
-    pub hazards: Vec<Option<Arc<HazardCompiled>>>,
-    /// 逐状态预解的 `sc:plant.double_part` 角色（与 `states` 等长）。
-    ///
-    /// Per-state pre-resolved `sc:plant.double_part` role (same length as `states`).
-    pub plant_double_roles: Vec<PlantDoubleRole>,
-    /// 非固定组件的原样值（名到值；schema 由插件注册校验，冷路径）。
-    ///
-    /// Non-fixed component verbatim values (name to value; schema validated by plugin registration, cold path).
-    pub plugin_components: Vec<Vec<(Box<str>, serde_json::Value)>>,
-}
+// `BlockJsonSnapshot` 的字段与全部稠密列由 `block_json::columns` 的
+// `define_block_columns!` 生成（唯一来源），此处只保留只读查询方法。
+//
+// The struct and every dense column are generated by `define_block_columns!`
+// in `block_json::columns` (single source of truth); only queries live here.
 
 
 // ---------------------------------------------------------------------------
@@ -459,6 +335,27 @@ impl BlockJsonSnapshot {
         {
             bits |= flags::FLUID_BREAKABLE;
         }
+        if self.flammables.get(idx).is_some_and(Option::is_some) {
+            bits |= flags::FLAMMABLE;
+        }
+        if self.fires.get(idx).is_some_and(Option::is_some) {
+            bits |= flags::FIRE;
+        }
+        if self.fire_bases.get(idx).is_some_and(Option::is_some) {
+            bits |= flags::FIRE_BASE;
+        }
+        if self.stackables.get(idx).is_some_and(Option::is_some) {
+            bits |= flags::STACKABLE;
+        }
+        if self
+            .movement_modifiers
+            .get(idx)
+            .copied()
+            .flatten()
+            .is_some_and(|m| m.climbable)
+        {
+            bits |= flags::CLIMBABLE;
+        }
         let light_dampening = self.light_dampening_of(index);
 
         if is_air || is_unknown || is_liquid || is_no_collision || is_replaceable {
@@ -500,6 +397,16 @@ impl BlockJsonSnapshot {
     /// - `index`: 状态稠密下标
     pub fn mining_seconds_of(&self, index: u32) -> Option<f32> {
         self.mining_seconds.get(index as usize).copied().flatten()
+    }
+
+    /// 表面滑度系数（`minecraft:friction`；`None` = 未声明，默认按 0.6 处理）。
+    pub fn friction_of(&self, index: u32) -> Option<f32> {
+        self.friction.get(index as usize).copied().flatten()
+    }
+
+    /// 服务端移动修饰属性（`sc:movement_modifier`；`None` = 默认常规移动）。
+    pub fn movement_modifier_of(&self, index: u32) -> Option<MovementModifierCompiled> {
+        self.movement_modifiers.get(index as usize).copied().flatten()
     }
 
     /// 是否不可破坏。
@@ -620,6 +527,15 @@ impl BlockJsonSnapshot {
             .get(index as usize)
             .copied()
             .flatten()
+    }
+
+    /// 编译后的 `sc:stackable`（`None` 表示该状态不可原地堆叠）。
+    ///
+    /// Compiled `sc:stackable` (`None` = the state cannot stack in place).
+    ///
+    /// - `index`: 状态稠密下标
+    pub fn stackable_of(&self, index: u32) -> Option<&crate::stackable::StackableCompiled> {
+        self.stackables.get(index as usize)?.as_ref()
     }
 
     /// 编译后的 `sc:fluid_reaction`（热路径只读；`None` 表示不被流体冲毁）。

@@ -194,6 +194,7 @@ pub enum MinecraftPackets {
     NetworkChunkPublisherUpdate(NetworkChunkPublisherUpdate) = 0x79,
     SyncActorProperty(SyncActorProperty) = 0xa5,
     PlayerFog(PlayerFog) = 0xa0,
+    CorrectPlayerMovePrediction(CorrectPlayerMovePrediction) = 0xa1,
     CameraPresets(CameraPresets) = 0xc6,
     TrimData(TrimData) = 0x12e,
     CameraAimAssistPresets(CameraAimAssistPresets) = 0x140,

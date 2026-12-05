@@ -33,6 +33,15 @@
 //!
 //! This module never guesses gameplay data: undeclared components compile to `None` (undeclared)
 //! instead of inheriting stone-like defaults.
+//!
+//! 新增方块组件时只需在 [`columns`] 的 `define_block_columns!` 里加一行（派生列再加
+//! 一个 `mark_handled!`）；`BlockJsonSnapshot` 的字段、预分配、`push_row`、列长断言与
+//! 独立列解码全部由该宏生成，漏声明会在 `assert_all_components_compiled!` 处直接编译失败。
+//!
+//! Adding a block component costs one line in `define_block_columns!` (plus
+//! `mark_handled!` for derived columns): the snapshot fields, capacity, `push_row`,
+//! length assertions and independent-column decoding are all generated there, and a
+//! missing declaration fails to compile at `assert_all_components_compiled!`.
 
 use sc_nbt::compound::CompoundNbt;
 use sc_nbt::NbtValue;
@@ -40,6 +49,7 @@ use sc_packloader::block::PropValue;
 #[cfg(test)]
 use sc_packloader::block::{BlockBundleBudgets, BlockJsonBundle};
 
+pub mod columns;
 pub mod compile;
 pub mod hazard;
 pub mod legacy;
@@ -47,6 +57,10 @@ pub mod plant;
 pub mod portal;
 pub mod snapshot;
 
+pub use columns::{
+    BlockColumnSpec, BlockJsonSnapshot, IndependentColumns, StateCompileCtx, StateCompiledRow,
+    compile_independent_columns,
+};
 pub use compile::compile_bundle;
 pub use hazard::{
     HazardCompiled, HazardDamageCompiled, HazardFreezeCompiled, HazardIgniteCompiled,
@@ -63,7 +77,7 @@ pub use portal::{
     PortalArrivalCompiled, PortalCompiled, PortalDestinationCompiled, PortalEntityPolicyCompiled,
     PortalLinkBuildCompiled,
 };
-pub use snapshot::{BlockJsonSnapshot, SnapState, SnapType};
+pub use snapshot::{MovementModifierCompiled, SnapState, SnapType};
 
 // ---------------------------------------------------------------------------
 // Typed canonical state keys (unambiguous identity for the new compile path; replaces the old
@@ -1564,6 +1578,208 @@ mod tests {
     }
 
     #[test]
+    fn sc_stackable_compiles_levels_and_resolves_transitions() {
+        let candle = (
+            "blocks/test/candle.json".to_string(),
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {
+                        "identifier": "test:candle",
+                        "states": {"candles": [0, 1, 2, 3], "lit": [false, true]}
+                    },
+                    "components": {
+                        "sc:stackable": {
+                            "property": "candles",
+                            "values": [0, 1, 2, 3],
+                            "require_states": {"lit": false}
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [900, 901, 902, 903, 904, 905, 906, 907]
+                }
+            }"#.as_bytes().to_vec(),
+        );
+        let bundle = bundle_of(&[raw_air(), candle], "hashed");
+        let (snap, _) = compile_bundle(
+            &bundle,
+            PACK,
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("sc:stackable snapshot should compile");
+
+        let ty = snap.type_by_identifier("test:candle").unwrap();
+        let state_of = |candles: i32, lit: bool| {
+            let props = vec![
+                ("candles".to_string(), PropValue::Int(candles)),
+                (
+                    "lit".to_string(),
+                    PropValue::Byte(if lit { 1 } else { 0 }),
+                ),
+            ];
+            let typed = typed_state_key("test:candle", &props);
+            *snap
+                .by_typed
+                .get(&(Box::from("test:candle"), typed))
+                .expect("state present")
+        };
+
+        let unlit = state_of(0, false);
+        let slot = snap.stackable_of(unlit).expect("unlit candle stacks");
+        assert_eq!(slot.count, 1);
+        assert_eq!(slot.max_count, 4);
+        assert!(slot.can_accept);
+        assert_ne!(
+            snap.flag_bits(unlit) & crate::state::flags::STACKABLE,
+            0,
+            "stackable state must carry the STACKABLE bit"
+        );
+
+        // `require_states { lit: false }`：点燃的蜡烛不参与堆叠。
+        let lit = state_of(0, true);
+        assert!(snap.stackable_of(lit).is_none(), "lit candle must not stack");
+        assert_eq!(
+            snap.flag_bits(lit) & crate::state::flags::STACKABLE,
+            0
+        );
+
+        // 推进一级：candles 0 -> 1，且保留 lit=false。
+        let registry = crate::registry::BlockStateRegistry::from_block_snapshot(&snap);
+        let runtime_of =
+            |idx: u32| sc_world::chunk::BlockRuntimeId(snap.state(idx).unwrap().hash);
+        let next = crate::stackable::stackable_step(
+            &registry,
+            &snap,
+            runtime_of(unlit),
+            1,
+        )
+        .expect("advance one level");
+        let next_dense = registry.by_runtime_id(next).unwrap();
+        assert_eq!(snap.stackable_of(next_dense.0).unwrap().count, 2);
+        let next_props = &snap.state(next_dense.0).unwrap().props;
+        assert_eq!(
+            next_props
+                .iter()
+                .find(|(k, _)| k == "lit")
+                .map(|(_, v)| v.clone()),
+            Some(PropValue::Byte(0)),
+            "advancing must preserve the orthogonal lit property"
+        );
+
+        // 回退一级：第一级没有前驱。
+        assert!(
+            crate::stackable::stackable_step(&registry, &snap, runtime_of(unlit), -1).is_none()
+        );
+        // 满级无溢出目标：再叠加返回 None。
+        let full = state_of(3, false);
+        assert!(
+            crate::stackable::stackable_step(&registry, &snap, runtime_of(full), 1).is_none(),
+            "full stack without an overflow block cannot advance"
+        );
+    }
+
+    #[test]
+    fn sc_stackable_rejects_values_outside_the_property_domain() {
+        let bad = (
+            "blocks/test/bad_stack.json".to_string(),
+            r#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {
+                        "identifier": "test:bad_stack",
+                        "states": {"level": [0, 1, 2, 3]}
+                    },
+                    "components": {
+                        "sc:stackable": {"property": "level", "values": [0, 9]}
+                    },
+                    "sc:protocol_runtime_ids": [910, 911, 912, 913]
+                }
+            }"#.as_bytes().to_vec(),
+        );
+        let bundle = bundle_of(&[raw_air(), bad], "hashed");
+        let err = compile_bundle(
+            &bundle,
+            PACK,
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect_err("层级值越界必须拒绝");
+        assert!(
+            err.to_string().contains("不在属性"),
+            "实际错误：{err}"
+        );
+    }
+
+    #[test]
+    fn vanilla_fluids_compile_without_collision_and_are_never_solid() {
+        // 水与岩浆在版本包里都必须是无碰撞箱、非 SOLID、LIQUID 置位的状态；
+        // 一旦有人给它们补上碰撞盒，这条会直接失败。
+        //
+        // Water and lava must compile to no-collision, non-SOLID, LIQUID states;
+        // this fails loudly if anyone gives them a collision box.
+        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
+        let files = [
+            "air.json",
+            "water.json",
+            "flowing_water.json",
+            "lava.json",
+            "flowing_lava.json",
+        ];
+        let entries: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|name| {
+                (
+                    format!("blocks/{name}"),
+                    std::fs::read(vanilla_blocks.join(name)).expect("vanilla block file"),
+                )
+            })
+            .collect();
+        let bundle = bundle_of(&entries, "hashed");
+        let (snap, _) = compile_bundle(
+            &bundle,
+            "Vanilla-1.26.40",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("vanilla fluid bundle compiles");
+
+        for ident in [
+            "minecraft:water",
+            "minecraft:flowing_water",
+            "minecraft:lava",
+            "minecraft:flowing_lava",
+        ] {
+            let ty = snap.type_by_identifier(ident).expect("fluid type");
+            for &sid in &ty.state_ids {
+                let bits = snap.flag_bits(sid);
+                assert_ne!(
+                    bits & crate::state::flags::LIQUID,
+                    0,
+                    "{ident} must be LIQUID"
+                );
+                assert_ne!(
+                    bits & crate::state::flags::NO_COLLISION,
+                    0,
+                    "{ident} must have NO_COLLISION (no collision box)"
+                );
+                assert_eq!(
+                    bits & crate::state::flags::SOLID,
+                    0,
+                    "{ident} must NOT be SOLID"
+                );
+                assert!(
+                    snap.collision_of(sid).is_some_and(|boxes| boxes.is_empty()),
+                    "{ident} must compile an empty collision box list"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sc_plant_compiles_vanilla_blocks_and_rejects_invalid_declarations() {
         let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
@@ -1818,5 +2034,127 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn friction_and_movement_modifier_compile_and_validate() {
+        let entries = vec![
+            (
+                "blocks/air.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {"identifier": "minecraft:air", "states": {}},
+                        "components": {},
+                        "sc:protocol_runtime_ids": [0]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/ice.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {"identifier": "minecraft:ice", "states": {}},
+                        "components": {
+                            "minecraft:friction": 0.98
+                        },
+                        "sc:protocol_runtime_ids": [10]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/honey.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {"identifier": "minecraft:honey_block", "states": {}},
+                        "components": {
+                            "minecraft:friction": 0.8,
+                            "sc:movement_modifier": {
+                                "speed_multiplier": 0.4,
+                                "bounciness": 0.0,
+                                "blocks_jump": true
+                            }
+                        },
+                        "sc:protocol_runtime_ids": [11]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/ladder.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {"identifier": "minecraft:ladder", "states": {}},
+                        "components": {
+                            "minecraft:collision_box": {"enabled": false, "origin": [-8, 0, -8], "size": [16, 16, 16]},
+                            "sc:movement_modifier": {
+                                "climbable": true
+                            }
+                        },
+                        "sc:protocol_runtime_ids": [12]
+                    }
+                }"#
+                .to_vec(),
+            ),
+        ];
+
+        let snap = compile_bundle(
+            &bundle_of(&entries, "hashed"),
+            "test",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect("friction + movement_modifier should compile")
+        .0;
+
+        let ice_idx = snap.type_by_identifier("minecraft:ice").unwrap().default_state;
+        assert_eq!(snap.friction_of(ice_idx), Some(0.98));
+        assert_eq!(snap.movement_modifier_of(ice_idx), None);
+
+        let honey_idx = snap
+            .type_by_identifier("minecraft:honey_block")
+            .unwrap()
+            .default_state;
+        assert_eq!(snap.friction_of(honey_idx), Some(0.8));
+        let honey = snap.movement_modifier_of(honey_idx).unwrap();
+        assert_eq!(honey.speed_multiplier, 0.4);
+        assert!(honey.blocks_jump);
+        assert!(!honey.climbable);
+
+        let ladder_idx = snap.type_by_identifier("minecraft:ladder").unwrap().default_state;
+        assert_ne!(
+            snap.flag_bits(ladder_idx) & crate::state::flags::CLIMBABLE,
+            0,
+            "climbable must set flags::CLIMBABLE"
+        );
+        assert!(snap.movement_modifier_of(ladder_idx).unwrap().climbable);
+
+        let bad = (
+            "blocks/bad_friction.json".to_string(),
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "custom:bad_friction", "states": {}},
+                    "components": {"minecraft:friction": 1.2},
+                    "sc:protocol_runtime_ids": [13]
+                }
+            }"#
+            .to_vec(),
+        );
+        let err = compile_bundle(
+            &bundle_of(&[entries[0].clone(), bad], "hashed"),
+            "test",
+            &BlockBundleBudgets::default(),
+            NO_PREEXISTING,
+            ALLOW_ALL_ITEMS,
+        )
+        .expect_err("friction > 0.99 must fail");
+        assert!(err.message.contains("friction"), "got {}", err.message);
     }
 }

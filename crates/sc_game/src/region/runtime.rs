@@ -568,6 +568,7 @@ pub fn region_game_tick(world: &World, region: RegionId) {
 
     {
         let mut publisher = IntentPublisher::new(&mut local_outbox).with_world(world);
+        crate::movement::movement_input_drain_in_region(world, Some(region), &mut publisher);
         crate::movement::movement_physics_in_region(world, Some(region), &mut publisher);
         crate::item::item_drop_tick_in_region(world, Some(region), &mut publisher);
         crate::item::item_pickup_tick_in_region(world, Some(region), &mut publisher);

@@ -195,6 +195,10 @@ pub struct StartGame {
     /// Server-authoritative movement mode (removed from the wire format;
     /// field retained).
     pub server_authoritative_movement: Option<i32>,
+    /// 客户端移动预测 Rewind 历史窗口大小（tick 数，写进 `StartGame.rewindHistorySize`）。
+    ///
+    /// Client movement-prediction rewind history window size (ticks, serialized into `StartGame`).
+    pub rewind_history_size: i32,
     /// 移动是否服务端权威。
     ///
     /// Whether movement is server-authoritative.
@@ -454,7 +458,7 @@ impl Writer for StartGame {
         // Movement settings: rewindHistorySize (varint) +
         // serverAuthoritativeBlockBreaking (bool). The movement mode field
         // is gone from the wire format (clients assume server-authoritative).
-        buf.write_var_i32(0)?; // RewindHistorySize
+        buf.write_var_i32(self.rewind_history_size)?; // RewindHistorySize
         buf.write_bool(true)?; // isServerAuthoritativeBlockBreaking
         buf.write_i64_le(self.current_tick)?; // currentTick (LLong)
         buf.write_var_i32(self.enchantment_seed)?; // enchantmentSeed
@@ -531,6 +535,7 @@ impl Default for StartGame {
             level_id: "".to_string(),
             premium_world_template_id: "".to_string(),
             server_authoritative_movement: None,
+            rewind_history_size: 40,
             is_movement_server_authoritative: false,
             current_tick: 0,
             enchantment_seed: 0,
@@ -632,5 +637,11 @@ mod tests {
                 1,
             ]
         );
+    }
+
+    #[test]
+    fn start_game_defaults_rewind_history_size() {
+        let packet = StartGame::default();
+        assert_eq!(packet.rewind_history_size, 40);
     }
 }

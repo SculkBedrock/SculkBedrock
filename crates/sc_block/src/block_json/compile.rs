@@ -14,12 +14,8 @@ use sc_packloader::block::{
 };
 use sc_packloader::block::BlockComponents;
 use sc_packloader::macros::ComponentKey;
-use sc_packloader::loot_tables::Loot;
 use crate::mining_drops::{compile_drops_from_loot, compile_mining};
-use crate::workstation::{compile_chest, compile_crafting_table, compile_furnace};
-use super::hazard::compile_hazard;
 use super::plant::compile_plant;
-use super::portal::compile_portal;
 
 /// 把合并后的组件映射编译为固定列（逐状态）。
 ///
@@ -33,204 +29,84 @@ use super::portal::compile_portal;
 /// (exclusion, inheritance, existence) and compiles densely, rejecting the whole pack on failure
 /// (no partial snapshot, no fallback).
 ///
-/// - `snapshot`: 目标快照（列追加写入）
-/// - `merged`: 合并后的组件映射
-/// - `loot_tables`: 包内战利品表
-/// - `pack_id` / `file` / `key`: 定位用的包 id、文件名与状态键
-/// - `budgets`: bundle 预算
-/// - `item_exists`: 物品存在性判定
+/// - `snapshot`: 目标快照（整行追加写入）
+/// - `ctx`: 单状态只读编译上下文（合并组件、战利品表、定位信息、预算、物品探测）
 /// - `warnings`: 告警收集器
-#[allow(clippy::too_many_arguments)]
 fn compile_state_columns(
     snapshot: &mut BlockJsonSnapshot,
-    merged: &BTreeMap<String, serde_json::Value>,
-    loot_tables: &BTreeMap<String, serde_json::Value>,
-    file_properties: &[sc_packloader::block::PropertyDef],
-    state_props: &[(String, PropValue)],
-    pack_id: &str,
-    file: &str,
-    key: &str,
-    budgets: &sc_packloader::block::BlockBundleBudgets,
-    item_exists: &dyn Fn(&str) -> bool,
+    ctx: &StateCompileCtx<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(), BlockJsonError> {
     use sc_packloader::block::component::*;
-    let field = |name: &str| format!("$.minecraft:block.components.{name}（状态 {key:?}）");
-    let bad = |name: &str, detail: String| BlockJsonError::new(pack_id, file, field(name), detail);
-    let get = |name: &str| merged.get(name).cloned();
 
-    let collision: Option<Vec<[f32; 6]>> = match get(CollisionBoxes::NAME) {
-        None => None,
-        Some(v) => {
-            let boxes = collision_boxes_of(&v)
-                .map_err(|e| bad(CollisionBoxes::NAME, format!("内部不一致：{e}")))?;
-            let mut out = Vec::new();
-            for b in boxes {
-                if !b.enabled {
-                    // No collision expressed as an empty list.
-                    out.clear();
-                    break;
-                }
-                out.push([
-                    b.origin[0],
-                    b.origin[1],
-                    b.origin[2],
-                    b.size[0],
-                    b.size[1],
-                    b.size[2],
-                ]);
-            }
-            Some(out)
-        }
-    };
-    let mining_seconds: Option<f32> = match get(DestructibleByMining::NAME) {
-        None => None,
-        Some(v) => {
-            let d: DestructibleByMining = serde_json::from_value(v)
-                .map_err(|e| bad(DestructibleByMining::NAME, format!("内部不一致：{e}")))?;
-            Some(d.value)
-        }
-    };
-    let unbreakable = merged.contains_key(Unbreakable::NAME);
-    let light_emission: Option<u8> = match get(LightEmission::NAME) {
-        None => None,
-        Some(v) => {
-            let l: LightEmission = serde_json::from_value(v)
-                .map_err(|e| bad(LightEmission::NAME, format!("内部不一致：{e}")))?;
-            Some(l.0)
-        }
-    };
-    let light_dampening: Option<u8> = match get(LightDampening::NAME) {
-        None => None,
-        Some(v) => {
-            let l: LightDampening = serde_json::from_value(v)
-                .map_err(|e| bad(LightDampening::NAME, format!("内部不一致：{e}")))?;
-            Some(l.0)
-        }
-    };
-    let loot: Option<Box<str>> = match get(Loot::NAME) {
-        None => None,
-        Some(v) => {
-            let l: Loot = serde_json::from_value(v)
-                .map_err(|e| bad(Loot::NAME, format!("内部不一致：{e}")))?;
-            Some(l.0)
-        }
-    };
-    let replaceable: Option<bool> = match get(Replaceable::NAME) {
-        None => None,
-        Some(v) => {
-            let r: Replaceable = serde_json::from_value(v)
-                .map_err(|e| bad(Replaceable::NAME, format!("内部不一致：{e}")))?;
-            Some(r.0)
-        }
-    };
-    let (liquid, fluid): (Option<Box<str>>, Option<crate::fluid::FluidCompiled>) =
-        match get(Liquid::NAME) {
-            None => (None, None),
-            Some(v) => {
-                let l: Liquid = serde_json::from_value(v)
-                    .map_err(|e| bad(Liquid::NAME, format!("内部不一致：{e}")))?;
-                let compiled = crate::fluid::FluidCompiled::from_component(&l);
-                (Some(Box::from(l.kind.as_str())), Some(compiled))
-            }
-        };
-    let block_tick: Option<crate::fluid::BlockTickCompiled> =
-        match get(sc_packloader::block::BlockTick::NAME) {
-            None => None,
-            Some(v) => {
-                let bt: sc_packloader::block::BlockTick = serde_json::from_value(v)
-                    .map_err(|e| bad(sc_packloader::block::BlockTick::NAME, format!("内部不一致：{e}")))?;
-                Some(crate::fluid::BlockTickCompiled::from_component(&bt))
-            }
-        };
-    let random_tick: Option<bool> = match get(RandomTick::NAME) {
-        None => None,
-        Some(v) => {
-            let r: RandomTick = serde_json::from_value(v)
-                .map_err(|e| bad(RandomTick::NAME, format!("内部不一致：{e}")))?;
-            Some(r.0)
-        }
-    };
-    let needs_support: Option<Box<str>> = match get(NeedsSupport::NAME) {
-        None => None,
-        Some(v) => {
-            let n: NeedsSupport = serde_json::from_value(v)
-                .map_err(|e| bad(NeedsSupport::NAME, format!("内部不一致：{e}")))?;
-            Some(Box::from(n.condition.as_str()))
-        }
-    };
-    let can_contain_liquid: Option<bool> = match get(CanContainLiquid::NAME) {
-        None => None,
-        Some(v) => {
-            let c: CanContainLiquid = serde_json::from_value(v)
-                .map_err(|e| bad(CanContainLiquid::NAME, format!("内部不一致：{e}")))?;
-            Some(c.0)
-        }
-    };
-    // `sc:fluid_reaction`：只有 `action: destroy` 才占位；`block` 与未声明等价。
-    let fluid_reaction: Option<crate::fluid::FluidReactionCompiled> =
-        match get(sc_packloader::block::FluidReaction::NAME) {
-            None => None,
-            Some(v) => {
-                let r: sc_packloader::block::FluidReaction = serde_json::from_value(v).map_err(
-                    |e| bad(sc_packloader::block::FluidReaction::NAME, format!("内部不一致：{e}")),
-                )?;
-                crate::fluid::FluidReactionCompiled::from_component(&r)
-            }
-        };
-    // ---- Post-merge semantic checks (cross-layer conflicts; single layers already rejected in packloader, final state rechecked here) ----
-    // destructible plus unbreakable (different keys; permutations may each carry one).
+    let merged = ctx.merged;
+    let key = ctx.key;
+    let field = |name: &str| format!("$.minecraft:block.components.{name}（状态 {key:?}）");
+
+    // ---- 跨组件语义检查（手写：互斥关系不是"列"，塞进列宏只会更难读）----
+    // Post-merge semantic checks (cross-layer conflicts; single layers already rejected in packloader).
     if merged.contains_key(DestructibleByMining::NAME) && merged.contains_key(Unbreakable::NAME) {
         return Err(BlockJsonError::new(
-            pack_id,
-            file,
+            ctx.pack_id,
+            ctx.file,
             field("minecraft:destructible_by_mining"),
             format!(
                 "状态 {key:?} 同时存在 minecraft:destructible_by_mining 与 sc:unbreakable（互斥）"
             ),
         ));
     }
-    // unbreakable plus mining (different keys; whole-replace semantics may still merge both).
     if merged.contains_key(Unbreakable::NAME) && merged.contains_key(Mining::NAME) {
         return Err(BlockJsonError::new(
-            pack_id,
-            file,
+            ctx.pack_id,
+            ctx.file,
             field("sc:mining"),
             format!("状态 {key:?} 同时存在 sc:unbreakable 与 sc:mining（互斥）"),
         ));
     }
-    // mining / drops compile (inheritance, existence, budgets; warnings collected).
+
+    // ---- 只依赖自身组件的列（字段/解码/错误包装由 `define_block_columns!` 生成）----
+    let indep = compile_independent_columns(ctx)?;
+
+    // ---- 派生列（跨组件或一拆多，编译逻辑保持手写）----
+    let (liquid, fluids): (Option<Box<str>>, Option<crate::fluid::FluidCompiled>) =
+        match ctx.decode::<Liquid>()? {
+            None => (None, None),
+            Some(l) => (
+                Some(Box::from(l.kind.as_str())),
+                Some(crate::fluid::FluidCompiled::from_component(&l)),
+            ),
+        };
+    let block_tick: Option<crate::fluid::BlockTickCompiled> = match ctx.decode::<BlockTick>()? {
+        None => None,
+        Some(bt) => Some(crate::fluid::BlockTickCompiled::from_component(&bt)),
+    };
+    // mining / drops 编译（继承、存在性、预算；告警只收集不拒绝）。
     let mining = compile_mining(
         merged,
-        mining_seconds,
-        pack_id,
-        file,
+        indep.mining_seconds,
+        ctx.pack_id,
+        ctx.file,
         key,
-        budgets,
-        item_exists,
+        ctx.budgets,
+        ctx.item_exists,
         warnings,
     )?;
     let drops = compile_drops_from_loot(
-        loot.as_deref(),
-        loot_tables,
-        pack_id,
-        file,
+        indep.loot.as_deref(),
+        ctx.loot_tables,
+        ctx.pack_id,
+        ctx.file,
         key,
-        budgets,
-        item_exists,
+        ctx.budgets,
+        ctx.item_exists,
     )?;
-    let chest = compile_chest(merged, pack_id, file, key, budgets)?;
-    let furnace = compile_furnace(merged, pack_id, file, key, budgets)?;
-    let crafting_table = compile_crafting_table(merged, pack_id, file, key)?;
-    let portal = compile_portal(merged, pack_id, file, key)?;
-    let hazard = compile_hazard(merged, pack_id, file, key)?;
     let (plant, plant_double_role) = compile_plant(
         merged,
-        can_contain_liquid,
-        file_properties,
-        state_props,
-        pack_id,
-        file,
+        indep.can_contain_liquid,
+        ctx.file_properties,
+        ctx.state_props,
+        ctx.pack_id,
+        ctx.file,
         key,
     )?;
     // 声明了 sc:plant 但未显式写 sc:block_tick 时，默认按 delay=1 参与邻格检查。
@@ -247,32 +123,21 @@ fn compile_state_columns(
             plugin.push((Box::from(name.as_str()), value.clone()));
         }
     }
-    let reacts = fluid.is_some() || block_tick.is_some();
-    snapshot.collision.push(collision);
-    snapshot.mining_seconds.push(mining_seconds);
-    snapshot.unbreakable.push(unbreakable);
-    snapshot.light_emission.push(light_emission);
-    snapshot.light_dampening.push(light_dampening);
-    snapshot.loot.push(loot);
-    snapshot.replaceable.push(replaceable);
-    snapshot.liquid.push(liquid);
-    snapshot.fluids.push(fluid);
-    snapshot.block_ticks.push(block_tick);
-    snapshot.reacts_to_neighbor.push(reacts);
-    snapshot.random_tick.push(random_tick);
-    snapshot.needs_support.push(needs_support);
-    snapshot.can_contain_liquid.push(can_contain_liquid);
-    snapshot.fluid_reactions.push(fluid_reaction);
-    snapshot.mining.push(mining);
-    snapshot.drops.push(drops);
-    snapshot.chests.push(chest);
-    snapshot.furnaces.push(furnace);
-    snapshot.crafting_tables.push(crafting_table);
-    snapshot.portals.push(portal);
-    snapshot.plants.push(plant);
-    snapshot.hazards.push(hazard);
-    snapshot.plant_double_roles.push(plant_double_role);
-    snapshot.plugin_components.push(plugin);
+    let reacts = fluids.is_some() || block_tick.is_some();
+
+    // 一次压入整行：漏填任何一列都是编译错误，列间也不可能错位。
+    snapshot.push_row(StateCompiledRow {
+        indep,
+        liquid,
+        fluids,
+        block_ticks: block_tick,
+        reacts_to_neighbor: reacts,
+        mining,
+        drops,
+        plants: plant,
+        plant_double_roles: plant_double_role,
+        plugin_components: plugin,
+    });
     Ok(())
 }
 
@@ -548,42 +413,11 @@ pub fn compile_bundle(
         }
     }
 
-    let mut snapshot = BlockJsonSnapshot {
-        schema_version: bundle.schema_version,
-        network_id_mode: bundle.network_id_mode.clone(),
-        fingerprint: bundle.fingerprint,
-        types: Vec::with_capacity(ordered.len()),
-        states: Vec::with_capacity(total_states),
-        by_hash: HashMap::with_capacity(total_states),
-        by_network_id: HashMap::with_capacity(total_states),
-        by_typed: HashMap::with_capacity(total_states),
-        defaults: HashMap::with_capacity(ordered.len()),
-        collision: Vec::with_capacity(total_states),
-        mining_seconds: Vec::with_capacity(total_states),
-        unbreakable: Vec::with_capacity(total_states),
-        light_emission: Vec::with_capacity(total_states),
-        light_dampening: Vec::with_capacity(total_states),
-        loot: Vec::with_capacity(total_states),
-        replaceable: Vec::with_capacity(total_states),
-        liquid: Vec::with_capacity(total_states),
-        fluids: Vec::with_capacity(total_states),
-        block_ticks: Vec::with_capacity(total_states),
-        reacts_to_neighbor: Vec::with_capacity(total_states),
-        random_tick: Vec::with_capacity(total_states),
-        needs_support: Vec::with_capacity(total_states),
-        can_contain_liquid: Vec::with_capacity(total_states),
-        fluid_reactions: Vec::with_capacity(total_states),
-        mining: Vec::with_capacity(total_states),
-        drops: Vec::with_capacity(total_states),
-        chests: Vec::with_capacity(total_states),
-        furnaces: Vec::with_capacity(total_states),
-        crafting_tables: Vec::with_capacity(total_states),
-        portals: Vec::with_capacity(total_states),
-        plants: Vec::with_capacity(total_states),
-        hazards: Vec::with_capacity(total_states),
-        plant_double_roles: Vec::with_capacity(total_states),
-        plugin_components: Vec::with_capacity(total_states),
-    };
+    // 元信息容器与全部稠密列由列宏统一预分配（列清单只有 `define_block_columns!` 一处）。
+    let mut snapshot = BlockJsonSnapshot::with_capacity(total_states, ordered.len());
+    snapshot.schema_version = bundle.schema_version;
+    snapshot.network_id_mode = bundle.network_id_mode.clone();
+    snapshot.fingerprint = bundle.fingerprint;
 
     let mut index_of: HashMap<(usize, usize), u32> = HashMap::with_capacity(total_states);
     for (idx, (fi, si)) in state_order.iter().enumerate() {
@@ -594,19 +428,18 @@ pub fn compile_bundle(
         let file = &ordered[*fi];
         let st = &rich[*fi][*si];
         let merged = merged_maps.remove(&(*fi, *si)).expect("merged maps");
-        compile_state_columns(
-            &mut snapshot,
-            &merged,
-            &bundle.loot_tables,
-            &file.properties,
-            &st.props,
+        let state_ctx = StateCompileCtx {
+            merged: &merged,
+            loot_tables: &bundle.loot_tables,
+            file_properties: &file.properties,
+            state_props: &st.props,
             pack_id,
-            &file.zip_path,
-            &st.key,
+            file: &file.zip_path,
+            key: &st.key,
             budgets,
             item_exists,
-            &mut warnings,
-        )?;
+        };
+        compile_state_columns(&mut snapshot, &state_ctx, &mut warnings)?;
         snapshot.by_hash.insert(st.hash, idx as u32);
         snapshot.by_network_id.insert(st.network_id, idx as u32);
         snapshot.by_typed.insert(
@@ -647,9 +480,8 @@ pub fn compile_bundle(
         });
     }
 
-    // Column-length invariant (fixed dense columns, including mining/drops).
-    debug_assert_eq!(snapshot.mining.len(), snapshot.state_count());
-    debug_assert_eq!(snapshot.drops.len(), snapshot.state_count());
+    // Column-length invariant: every generated dense column must match `states`.
+    snapshot.debug_assert_column_lengths();
 
     Ok((snapshot, warnings))
 }

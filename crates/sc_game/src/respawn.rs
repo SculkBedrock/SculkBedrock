@@ -250,7 +250,12 @@ pub fn execute_respawn(
         tf.broadcasted_velocity = Velocity::new(0.0, 0.0, 0.0);
     }
     if let Some(movement) = world.get_component::<crate::movement::PlayerMovement>(entity) {
-        movement.state.write().force_position = Some(feet);
+        let mut state = movement.state.write();
+        state.force_position = Some(feet);
+        // 重生后推演状态从新位置重新起步（否则下一 tick 会用旧位置推演）。
+        // Reseed the authoritative simulation from the respawn point.
+        state.authoritative = None;
+        state.last_position = Some(feet);
     }
 
     publisher.publish(MovePlayer {

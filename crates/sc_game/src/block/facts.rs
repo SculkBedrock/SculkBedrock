@@ -547,6 +547,27 @@ fn settle_single_block_changed(
         &change,
     )
     .unwrap_or_default();
+    // 堆叠方块按层数结算掉落：4 层落叶/野花/蜡烛整格破坏时掉 4 份。
+    // `decrement_one`（海龟蛋）不放大——那一级本来就只该掉 1 份。
+    //
+    // Stackable blocks scale their drops by the layer count; `decrement_one`
+    // (turtle eggs) is excluded because that layer drops exactly one item.
+    if let Some(snapshot) = json_registry.get() {
+        if let Some(dense) = block_registry.by_runtime_id(change.previous) {
+            if let Some(slot) = snapshot.stackable_of(dense.0) {
+                if slot.rule.break_behavior
+                    == sc_packloader::block::StackBreakBehavior::BreakAllScaleDrops
+                    && slot.count > 1
+                    && !stacks.is_empty()
+                {
+                    let base = stacks.clone();
+                    for _ in 1..slot.count {
+                        stacks.extend(base.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
     // Container contents are not block drops (they roll no table), but they
     // share the pending/backpressure path below.
     stacks.extend(process_contents);

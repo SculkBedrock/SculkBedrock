@@ -405,15 +405,9 @@ fn handle_player_action_swimming(
             yaw: rot.yaw,
             pitch: rot.pitch,
             head_yaw: rot.head_yaw,
-            move_x: 0.0,
-            move_z: 0.0,
-            sneaking: false,
-            jumping: false,
-            sprinting: false,
-            flying: false,
             start_swimming: is_start,
             stop_swimming: is_stop,
-            tick: 0,
+            ..PlayerInput::default()
         };
         let mut state = movement.state.write();
         if state.input_buffer.len() < MAX_PENDING_INPUT {

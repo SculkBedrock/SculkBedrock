@@ -35,11 +35,13 @@
 pub mod access;
 pub mod block_json;
 pub mod commands;
+pub mod fire;
 pub mod fluid;
 pub mod item_wear;
 pub mod mining_drops;
 pub mod position;
 pub mod registry;
+pub mod stackable;
 pub mod state;
 pub mod update;
 pub mod workstation;

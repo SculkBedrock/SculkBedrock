@@ -97,6 +97,39 @@ pub struct RemoveEntity {
     pub entity_id: u64,
 }
 
+/// Rewind prediction correction target kind (game-side semantics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MovePredictionType {
+    /// Player movement prediction correction.
+    #[default]
+    Player,
+    /// Vehicle movement prediction correction.
+    Vehicle,
+}
+
+/// Client movement prediction rewind correction (only sent to the predicting player).
+#[derive(Clone, Debug, GameIntent)]
+#[intent(reliability = "state", entity = "entity_id")]
+pub struct CorrectMovePrediction {
+    pub entity_id: u64,
+    pub prediction_type: MovePredictionType,
+    /// Corrected eye-level X coordinate.
+    pub x: f32,
+    /// Corrected eye-level Y coordinate (`feet.y + physics.base_offset`).
+    pub y: f32,
+    /// Corrected eye-level Z coordinate.
+    pub z: f32,
+    /// Corrected velocity/delta X component.
+    pub delta_x: f32,
+    /// Corrected velocity/delta Y component.
+    pub delta_y: f32,
+    /// Corrected velocity/delta Z component.
+    pub delta_z: f32,
+    pub on_ground: bool,
+    /// Client input tick that triggered this rewind frame.
+    pub tick: u64,
+}
+
 /// 关闭死亡界面并重载出生区域（可靠事实）。
 ///
 /// Dismiss the death screen and reload the spawn area (reliable fact).

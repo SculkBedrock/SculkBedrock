@@ -133,6 +133,10 @@ pub enum ParticleCue {
     ///
     /// Fizz smoke particles when lava meets water or water evaporates in Nether.
     Fizz,
+    /// 方块被火焰烧毁时的烟（复用蒸发烟的资源 id）。
+    ///
+    /// Smoke when fire burns a block away (reuses the evaporation smoke id).
+    Smoke,
 }
 
 /// 方块破坏进度提示阶段。

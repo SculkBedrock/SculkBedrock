@@ -2,12 +2,15 @@
 //!
 //! Block update tick scheduler, pack startup validator, and non-recursive step executor.
 
+pub mod fire;
 pub mod fluid;
 pub mod plant;
 
 use crate::net::{IntentPublisher, NetworkOutbox, PlayParticle, PlaySound};
+use fire::{BlockBurned, FireEnv};
 use fluid::{
     effective_fluid_at, fluid_step_decision, liquid_props_of, CachedCell, FluidWorldView,
+    PlannedEffect,
 };
 use plant::{plant_of, PlantEnv};
 use sc_block::block_json::{BlockJsonRegistry, BlockJsonSnapshot};
@@ -20,9 +23,9 @@ use sc_block::update::{
 use sc_block::write::{update_flags, BlockChangeQueue, BlockChanged};
 use sc_ecs::params::resource::ResMut;
 use sc_ecs::world::World;
-use sc_world::chunk::BlockRuntimeId;
+use sc_world::chunk::{BlockRuntimeId, ChunkPosition};
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
-use sc_world::storage::ChunkKey;
+use sc_world::storage::{ChunkColumn, ChunkKey};
 use sc_world::world::MinecraftWorld;
 
 /// Read-only view backed by one [`MinecraftWorld`]. Only inspects already-cached chunks.
@@ -78,6 +81,68 @@ impl FluidWorldView for CachedMinecraftWorldView<'_> {
             incarnation: column.incarnation(),
             generation: column.generation(),
         })
+    }
+
+    fn read_window(
+        &self,
+        min: BlockPosition,
+        size: [usize; 3],
+    ) -> Vec<Option<CachedCell>> {
+        let total = size[0] * size[1] * size[2];
+        let mut out = vec![None; total];
+        let (min_y, max_y) = self.world.vertical_bounds();
+        let dim = self.world.leveldb_dimension_id();
+        // 窗口至多覆盖 2×2 个区块列：每列只取一次读锁，再填该列覆盖的所有格子。
+        let mut columns: Vec<(ChunkPosition, std::sync::Arc<ChunkColumn>)> = Vec::new();
+        for ix in 0..size[0] {
+            for iz in 0..size[2] {
+                let cp = BlockPosition::new(min.x + ix as i32, 0, min.z + iz as i32).chunk_position();
+                if columns.iter().any(|(key, _)| *key == cp) {
+                    continue;
+                }
+                if let Some(column) = self
+                    .world
+                    .chunk_provider
+                    .cached_chunk(ChunkKey::new(dim, cp))
+                {
+                    columns.push((cp, column));
+                }
+            }
+        }
+        for (cp, column) in &columns {
+            let chunk = column.read();
+            let incarnation = column.incarnation();
+            let generation = column.generation();
+            for ix in 0..size[0] {
+                for iy in 0..size[1] {
+                    for iz in 0..size[2] {
+                        let pos = BlockPosition::new(
+                            min.x + ix as i32,
+                            min.y + iy as i32,
+                            min.z + iz as i32,
+                        );
+                        if pos.chunk_position() != *cp || pos.y < min_y || pos.y > max_y {
+                            continue;
+                        }
+                        let Some(layer0) =
+                            chunk.block_at_layer(0, pos.local_x(), pos.y, pos.local_z())
+                        else {
+                            continue;
+                        };
+                        let layer1 = chunk
+                            .block_at_layer(1, pos.local_x(), pos.y, pos.local_z())
+                            .unwrap_or(self.air);
+                        out[(ix * size[1] + iy) * size[2] + iz] = Some(CachedCell {
+                            layer0,
+                            layer1,
+                            incarnation,
+                            generation,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -164,7 +229,94 @@ pub fn validate_block_updates(snapshot: &BlockJsonSnapshot) -> Result<(), String
         }
     }
 
+    // ---- 火焰族（sc:flammable / sc:fire / sc:fire_base）----
+    // 赔率是 0..=100 的百分比权重；火焰的延迟必须 >= 1，age 上限 <= 15 且被
+    // 方块自带的整型 `age` 属性覆盖（否则执行器无处存 age）。
+    for (idx, flam) in snapshot.flammables.iter().enumerate() {
+        let Some(flam) = flam.as_ref() else {
+            continue;
+        };
+        let ident = state_ident(snapshot, idx);
+        if flam.ignite_odds > 100 {
+            return Err(format!(
+                "{ident}: sc:flammable.ignite_odds ({}) 必须在 0..=100 之间",
+                flam.ignite_odds
+            ));
+        }
+        if flam.burn_odds > 100 {
+            return Err(format!(
+                "{ident}: sc:flammable.burn_odds ({}) 必须在 0..=100 之间",
+                flam.burn_odds
+            ));
+        }
+    }
+
+    for (idx, fire) in snapshot.fires.iter().enumerate() {
+        let Some(fire) = fire.as_ref() else {
+            continue;
+        };
+        let ident = state_ident(snapshot, idx);
+        if fire.tick_base == 0 {
+            return Err(format!("{ident}: sc:fire.tick_delay.base 必须 >= 1"));
+        }
+        if fire.neighbor_delay == 0 {
+            return Err(format!("{ident}: sc:fire.neighbor_delay 必须 >= 1"));
+        }
+        if fire.age_max > 15 {
+            return Err(format!(
+                "{ident}: sc:fire.age_max ({}) 必须 <= 15（受方块属性 age 值域限制）",
+                fire.age_max
+            ));
+        }
+        if fire.spreads && (fire.catch_horizontal == 0 || fire.catch_vertical == 0) {
+            return Err(format!(
+                "{ident}: sc:fire.catch_bound 的分母必须 >= 1（horizontal={}, vertical={}）",
+                fire.catch_horizontal, fire.catch_vertical
+            ));
+        }
+        // `age` 属性必须存在且值域覆盖 `0..=age_max`，否则 age 推进无处落地。
+        let age_domain = snapshot
+            .state(idx as u32)
+            .and_then(|st| snapshot.block_type(st.type_id))
+            .and_then(|bt| bt.properties.iter().find(|p| p.name == "age"))
+            .and_then(|p| {
+                let mut min = i32::MAX;
+                let mut max = i32::MIN;
+                for value in &p.values {
+                    let v = match value {
+                        sc_packloader::block::PropValue::Int(v) => *v,
+                        sc_packloader::block::PropValue::Byte(v) => i32::from(*v),
+                        sc_packloader::block::PropValue::String(_) => return None,
+                    };
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+                (min != i32::MAX).then_some((min, max))
+            });
+        let Some((min, max)) = age_domain else {
+            return Err(format!(
+                "{ident}: 声明了 sc:fire 但缺少整型属性 age（0..={}）",
+                fire.age_max
+            ));
+        };
+        if min > 0 || max < i32::from(fire.age_max) {
+            return Err(format!(
+                "{ident}: 属性 age 的值域 {min}..={max} 未覆盖 sc:fire.age_max 要求的 0..={}",
+                fire.age_max
+            ));
+        }
+    }
+
     Ok(())
+}
+
+/// 取状态对应的方块标识符（错误信息用）。
+fn state_ident(snapshot: &BlockJsonSnapshot, idx: usize) -> &str {
+    snapshot
+        .state(idx as u32)
+        .and_then(|st| snapshot.block_type(st.type_id))
+        .map(|t| t.identifier.as_ref())
+        .unwrap_or("<unknown>")
 }
 
 /// Computes the scheduling `(delay, priority)` for a runtime block state in a given dimension.
@@ -173,11 +325,20 @@ fn update_delay_for_runtime(
     snapshot: &BlockJsonSnapshot,
     runtime_id: BlockRuntimeId,
     fast_lava: bool,
+    kind: BlockUpdateKind,
 ) -> Option<(u64, i8)> {
     let dense = registry.by_runtime_id(runtime_id)?;
     if let Some(fluid) = snapshot.fluid_of(dense.0) {
         let (rate, _) = fluid.effective_flow_params(fast_lava);
         return Some((u64::from(rate.max(1)), 0));
+    }
+    // 火焰：自身计划刻用 `tick_delay`，邻格通知用更短的 `neighbor_delay`。
+    // 两种 kind 的键不同（不会互相去重），所以必须让 Neighbor 走便宜路径。
+    if let Some(fire) = snapshot.fires.get(dense.0 as usize).and_then(Option::as_ref) {
+        return Some(match kind {
+            BlockUpdateKind::Scheduled => (u64::from(fire.tick_base.max(1)), 0),
+            BlockUpdateKind::Neighbor => (u64::from(fire.neighbor_delay.max(1)), 0),
+        });
     }
     if let Some(bt) = snapshot.block_tick_of(dense.0) {
         return Some((u64::from(bt.delay.max(1)), bt.priority));
@@ -213,7 +374,13 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
     // 1. Self reschedule when new block reacts, and also keep active Layer 1 waterlogging scheduled.
     if change.layer == 0 {
         if let Some((delay, prio)) =
-            update_delay_for_runtime(&registry, &snapshot, change.current, fast_lava)
+            update_delay_for_runtime(
+                &registry,
+                &snapshot,
+                change.current,
+                fast_lava,
+                BlockUpdateKind::Scheduled,
+            )
         {
             pending_items.push((
                 change.position,
@@ -246,9 +413,13 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
         }
     } else if change.layer == 1 {
         if let Some(cell) = view.cached_cell(change.position) {
-            if let Some((delay, prio)) =
-                update_delay_for_runtime(&registry, &snapshot, cell.layer0, fast_lava)
-            {
+            if let Some((delay, prio)) = update_delay_for_runtime(
+                &registry,
+                &snapshot,
+                cell.layer0,
+                fast_lava,
+                BlockUpdateKind::Neighbor,
+            ) {
                 pending_items.push((
                     change.position,
                     0,
@@ -285,9 +456,13 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
         let Some(ncell) = view.cached_cell(npos) else {
             continue;
         };
-        if let Some((delay, prio)) =
-            update_delay_for_runtime(&registry, &snapshot, ncell.layer0, fast_lava)
-        {
+        if let Some((delay, prio)) = update_delay_for_runtime(
+            &registry,
+            &snapshot,
+            ncell.layer0,
+            fast_lava,
+            BlockUpdateKind::Neighbor,
+        ) {
             pending_items.push((npos, 0, delay, BlockUpdateKind::Neighbor, prio));
         }
         if let Some(ef) =
@@ -320,6 +495,7 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
                             &snapshot,
                             pcell.layer0,
                             fast_lava,
+                            BlockUpdateKind::Neighbor,
                         ) {
                             pending_items.push((
                                 ppos,
@@ -392,6 +568,25 @@ pub fn schedule_updates_from_fact(world: &World, change: &BlockChanged) {
     }
 }
 
+/// 一次步进产出的自重排请求（由调用方在持锁/持队列句柄时投递）。
+///
+/// A self-reschedule request produced by one step; the caller pushes it while it
+/// still holds the queue handle / shard lock.
+#[derive(Clone, Debug)]
+struct RescheduleRequest {
+    world_id: MinecraftWorldId,
+    position: BlockPosition,
+    layer: u8,
+    delay: u64,
+    kind: BlockUpdateKind,
+    priority: i8,
+}
+
+/// 单次步进最多投递的自重排条数（火焰软上限，防止森林大火把队列打满）。
+///
+/// Upper bound of reschedules pushed by one step (fire soft cap).
+const MAX_RESCHEDULES_PER_STEP: usize = 1_024;
+
 /// 供 `BoundedRegionScheduler` 使用的区域分片计划刻执行器：
 /// 只锁定并步进 `region` 独占的 [`RegionUpdateShard`]，派生编辑全部写入调用方提供的局部 [`BlockChangeQueue`]。
 pub fn block_tick_in_region(
@@ -431,7 +626,8 @@ pub fn block_tick_in_region(
         return;
     };
 
-    let skipped = execute_due_updates(
+    let (skipped, reschedules) = execute_due_updates(
+        world,
         due,
         current_tick,
         &manager,
@@ -441,12 +637,37 @@ pub fn block_tick_in_region(
         change_queue,
         publisher,
     );
-    if skipped > 0 {
+    if skipped > 0 || !reschedules.is_empty() {
         let mut guard = shard.lock();
-        guard.stats.skipped_stale_or_unloaded = guard
-            .stats
-            .skipped_stale_or_unloaded
-            .saturating_add(skipped);
+        if skipped > 0 {
+            guard.stats.skipped_stale_or_unloaded = guard
+                .stats
+                .skipped_stale_or_unloaded
+                .saturating_add(skipped);
+        }
+        if !reschedules.is_empty() {
+            let now = guard.current_tick;
+            let mut stats = std::mem::take(&mut guard.stats);
+            for req in reschedules {
+                let outcome = guard.queue.enqueue_delay(
+                    req.world_id,
+                    req.position,
+                    req.layer,
+                    req.delay,
+                    req.kind,
+                    req.priority,
+                    now,
+                    &mut stats,
+                );
+                if !outcome.accepted() {
+                    log::warn!(
+                        "[block-tick] fire reschedule rejected ({outcome:?}) at {:?}",
+                        req.position
+                    );
+                }
+            }
+            guard.stats = stats;
+        }
     }
 }
 
@@ -497,7 +718,8 @@ pub fn block_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
     };
 
     let mut publisher = IntentPublisher::new(&mut outbox).with_world(&world);
-    let skipped = execute_due_updates(
+    let (skipped, reschedules) = execute_due_updates(
+        &world,
         due,
         current_tick,
         &manager,
@@ -511,10 +733,33 @@ pub fn block_tick(world: World, mut outbox: ResMut<NetworkOutbox>) {
         stats.skipped_stale_or_unloaded =
             stats.skipped_stale_or_unloaded.saturating_add(skipped);
     }
+    if !reschedules.is_empty() {
+        if let Some(mut queue) = world.get_resource_mut::<BlockUpdateQueue>() {
+            for req in reschedules {
+                let outcome = queue.enqueue_delay(
+                    req.world_id,
+                    req.position,
+                    req.layer,
+                    req.delay,
+                    req.kind,
+                    req.priority,
+                    current_tick,
+                    &mut stats,
+                );
+                if !outcome.accepted() {
+                    log::warn!(
+                        "[block-tick] fire reschedule rejected ({outcome:?}) at {:?}",
+                        req.position
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_due_updates(
+    world: &World,
     due: Vec<sc_block::update::BlockUpdate>,
     current_tick: u64,
     manager: &MinecraftWorldManager,
@@ -523,8 +768,9 @@ fn execute_due_updates(
     flags_table: &BlockComponentFlags,
     change_queue: &mut BlockChangeQueue,
     publisher: &mut IntentPublisher<'_>,
-) -> u64 {
+) -> (u64, Vec<RescheduleRequest>) {
     let mut skipped = 0u64;
+    let mut reschedules: Vec<RescheduleRequest> = Vec::new();
     for item in due {
         let Some(mc_world) = manager.get_world(&item.world_id) else {
             skipped = skipped.saturating_add(1);
@@ -535,6 +781,51 @@ fn execute_due_updates(
             skipped = skipped.saturating_add(1);
             continue;
         };
+        // 火焰：自己的计划刻推进 age / 烧毁 / 蔓延；邻格通知只做站位检查。
+        if item.layer == 0 {
+            let env = FireEnv::new(
+                &item.world_id,
+                &view,
+                registry,
+                snapshot,
+                flags_table,
+                current_tick,
+            );
+            if env.is_fire(cell.layer0) {
+                let plan = env.step(item.position, cell, item.kind);
+                for write in plan.writes {
+                    if change_queue
+                        .try_push_with_expectation(write.change, write.expectation)
+                        .is_none()
+                    {
+                        skipped = skipped.saturating_add(1);
+                        break;
+                    }
+                }
+                publish_effects(&plan.effects, &item.world_id, publisher);
+                for (pos, previous) in plan.burned {
+                    world.send_event(BlockBurned {
+                        world_id: item.world_id.clone(),
+                        position: pos,
+                        previous,
+                    });
+                }
+                if let Some(delay) = plan.reschedule {
+                    if reschedules.len() < MAX_RESCHEDULES_PER_STEP {
+                        reschedules.push(RescheduleRequest {
+                            world_id: item.world_id.clone(),
+                            position: item.position,
+                            layer: 0,
+                            delay,
+                            kind: BlockUpdateKind::Scheduled,
+                            priority: item.priority,
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
         if item.layer == 0
             && liquid_props_of(registry, snapshot, cell.layer0).is_none()
             && plant_of(registry, snapshot, cell.layer0).is_some()
@@ -589,33 +880,44 @@ fn execute_due_updates(
                 break;
             }
         }
-        for effect in plan.effects {
-            let x = effect.pos.x as f32 + 0.5;
-            let y = effect.pos.y as f32 + 0.5;
-            let z = effect.pos.z as f32 + 0.5;
-            if let Some(cue) = effect.sound {
-                publisher.publish(PlaySound {
-                    world_id: item.world_id.clone(),
-                    cue,
-                    data: 0,
-                    x,
-                    y,
-                    z,
-                });
-            }
-            if let Some(cue) = effect.particle {
-                publisher.publish(PlayParticle {
-                    world_id: item.world_id.clone(),
-                    cue,
-                    data: 0,
-                    x,
-                    y,
-                    z,
-                });
-            }
+        publish_effects(&plan.effects, &item.world_id, publisher);
+    }
+    (skipped, reschedules)
+}
+
+/// 发布一次步进的表现层提示（音效/粒子）。
+///
+/// Publishes the cosmetic cues of one step.
+fn publish_effects(
+    effects: &[PlannedEffect],
+    world_id: &MinecraftWorldId,
+    publisher: &mut IntentPublisher<'_>,
+) {
+    for effect in effects {
+        let x = effect.pos.x as f32 + 0.5;
+        let y = effect.pos.y as f32 + 0.5;
+        let z = effect.pos.z as f32 + 0.5;
+        if let Some(cue) = &effect.sound {
+            publisher.publish(PlaySound {
+                world_id: world_id.clone(),
+                cue: cue.clone(),
+                data: 0,
+                x,
+                y,
+                z,
+            });
+        }
+        if let Some(cue) = effect.particle {
+            publisher.publish(PlayParticle {
+                world_id: world_id.clone(),
+                cue,
+                data: 0,
+                x,
+                y,
+                z,
+            });
         }
     }
-    skipped
 }
 
 /// Immediately schedules a fluid neighbor check when a static source (like `/setblock`) lands
