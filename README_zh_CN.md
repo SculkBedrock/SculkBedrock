@@ -154,14 +154,16 @@ cargo build -p sc_bootstrap
 
 感谢以下开源项目在协议、存档、世界生成和服务端架构上的参考与启发 *（排名不分先后）*：
 
-- [Nukkit](https://github.com/CloudburstMC/Nukkit)
-- [PowerNukkit](https://github.com/PowerNukkit/PowerNukkit)
-- [PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX)
-- [PocketMine-MP](https://github.com/pmmp/PocketMine-MP)
-- [JSPrismarine](https://github.com/JSPrismarine/JSPrismarine)
-- [NetrexMC](https://github.com/NetrexMC) *（rak-rs & binary-utils）*
-- [PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin) *（world generator）*
-- [Bevy](https://github.com/bevyengine/bevy)
+| 参考项目 | 开源许可证 | 备注 |
+| :--- | :--- | :--- |
+| [CloudburstMC/Nukkit](https://github.com/CloudburstMC/Nukkit) | `GPL-3.0` | — |
+| [PowerNukkit/PowerNukkit](https://github.com/PowerNukkit/PowerNukkit) | `GPL-3.0` | — |
+| [PowerNukkitX/PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX) | `LGPL-3.0` | — |
+| [pmmp/PocketMine-MP](https://github.com/pmmp/PocketMine-MP) | `LGPL-3.0` | — |
+| [JSPrismarine/JSPrismarine](https://github.com/JSPrismarine/JSPrismarine) | `MPL-2.0` / `MIT` | — |
+| [NetrexMC](https://github.com/NetrexMC) | `Apache-2.0` | `rak-rs` & `binary-utils` |
+| [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) | `GPL-3.0` | 世界生成器（world generator） |
+| [bevyengine/bevy](https://github.com/bevyengine/bevy) | `MIT` / `Apache-2.0` | — |
 
 ---
 

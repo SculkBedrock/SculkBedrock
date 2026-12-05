@@ -469,3 +469,188 @@ impl Reader<RemoveEntity> for RemoveEntity {
         })
     }
 }
+
+/// 移动预测纠偏目标类型（`CorrectPlayerMovePredictionPacket` 第 1 字节）。
+///
+/// Target prediction type for `CorrectPlayerMovePredictionPacket` (`0xA1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PredictionType {
+    /// 玩家移动预测。
+    #[default]
+    Player = 0,
+    /// 载具移动预测。
+    Vehicle = 1,
+}
+
+impl PredictionType {
+    /// 从线上字节还原枚举值，未知值默认回退到 `Player`。
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Vehicle,
+            _ => Self::Player,
+        }
+    }
+}
+
+/// CorrectPlayerMovePredictionPacket (0xA1)，服务端 → 客户端：Rewind 移动预测纠偏。
+///
+/// CorrectPlayerMovePredictionPacket (0xA1), server -> client rewind prediction correction.
+#[derive(Clone, Debug, MinecraftPacket)]
+pub struct CorrectPlayerMovePrediction {
+    pub prediction_type: PredictionType,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub delta_x: f32,
+    pub delta_y: f32,
+    pub delta_z: f32,
+    pub vehicle_rotation_x: f32,
+    pub vehicle_rotation_z: f32,
+    pub vehicle_angular_velocity: Option<f32>,
+    pub on_ground: bool,
+    pub tick: u64,
+}
+
+impl CorrectPlayerMovePrediction {
+    /// 构造针对玩家本体的平滑 Rewind 纠偏包（`pos` 为眼高坐标）。
+    pub fn player(
+        x: f32,
+        y: f32,
+        z: f32,
+        delta_x: f32,
+        delta_y: f32,
+        delta_z: f32,
+        on_ground: bool,
+        tick: u64,
+    ) -> Self {
+        Self {
+            prediction_type: PredictionType::Player,
+            x,
+            y,
+            z,
+            delta_x,
+            delta_y,
+            delta_z,
+            vehicle_rotation_x: 0.0,
+            vehicle_rotation_z: 0.0,
+            vehicle_angular_velocity: None,
+            on_ground,
+            tick,
+        }
+    }
+}
+
+impl Writer for CorrectPlayerMovePrediction {
+    fn write(&self, buf: &mut ByteWriter) -> Result<(), Error> {
+        buf.write_u8(self.prediction_type as u8)?;
+        buf.write_f32_le(self.x)?;
+        buf.write_f32_le(self.y)?;
+        buf.write_f32_le(self.z)?;
+        buf.write_f32_le(self.delta_x)?;
+        buf.write_f32_le(self.delta_y)?;
+        buf.write_f32_le(self.delta_z)?;
+        if self.prediction_type == PredictionType::Vehicle {
+            buf.write_f32_le(self.vehicle_rotation_x)?;
+            buf.write_f32_le(self.vehicle_rotation_z)?;
+            buf.write_bool(self.vehicle_angular_velocity.is_some())?;
+            if let Some(av) = self.vehicle_angular_velocity {
+                buf.write_f32_le(av)?;
+            }
+        }
+        buf.write_bool(self.on_ground)?;
+        buf.write_var_u64(self.tick)
+    }
+}
+
+impl Reader<CorrectPlayerMovePrediction> for CorrectPlayerMovePrediction {
+    fn read(buf: &mut ByteReader) -> Result<Self, Error> {
+        let prediction_type = PredictionType::from_u8(buf.read_u8()?);
+        let x = buf.read_f32_le()?;
+        let y = buf.read_f32_le()?;
+        let z = buf.read_f32_le()?;
+        let delta_x = buf.read_f32_le()?;
+        let delta_y = buf.read_f32_le()?;
+        let delta_z = buf.read_f32_le()?;
+        let (vehicle_rotation_x, vehicle_rotation_z, vehicle_angular_velocity) =
+            if prediction_type == PredictionType::Vehicle {
+                let rx = buf.read_f32_le()?;
+                let rz = buf.read_f32_le()?;
+                let av = if buf.read_bool()? {
+                    Some(buf.read_f32_le()?)
+                } else {
+                    None
+                };
+                (rx, rz, av)
+            } else {
+                (0.0, 0.0, None)
+            };
+        let on_ground = buf.read_bool()?;
+        let tick = buf.read_var_u64()?;
+        Ok(Self {
+            prediction_type,
+            x,
+            y,
+            z,
+            delta_x,
+            delta_y,
+            delta_z,
+            vehicle_rotation_x,
+            vehicle_rotation_z,
+            vehicle_angular_velocity,
+            on_ground,
+            tick,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn correct_player_move_prediction_player_round_trip() {
+        let pk = CorrectPlayerMovePrediction::player(1.5, 65.62, -2.5, 0.1, -0.08, 0.2, true, 123);
+        let mut w = ByteWriter::new();
+        pk.write(&mut w).unwrap();
+        let mut r = ByteReader::from(w.as_slice());
+        let decoded = CorrectPlayerMovePrediction::read(&mut r).unwrap();
+        assert_eq!(decoded.prediction_type, PredictionType::Player);
+        assert_eq!(decoded.x, 1.5);
+        assert_eq!(decoded.y, 65.62);
+        assert_eq!(decoded.z, -2.5);
+        assert_eq!(decoded.delta_x, 0.1);
+        assert_eq!(decoded.delta_y, -0.08);
+        assert_eq!(decoded.delta_z, 0.2);
+        assert!(decoded.on_ground);
+        assert_eq!(decoded.tick, 123);
+    }
+
+    #[test]
+    fn correct_player_move_prediction_vehicle_round_trip() {
+        let pk = CorrectPlayerMovePrediction {
+            prediction_type: PredictionType::Vehicle,
+            x: 10.0,
+            y: 70.0,
+            z: 20.0,
+            delta_x: 0.5,
+            delta_y: 0.0,
+            delta_z: -0.5,
+            vehicle_rotation_x: 15.0,
+            vehicle_rotation_z: 90.0,
+            vehicle_angular_velocity: Some(1.25),
+            on_ground: false,
+            tick: 999,
+        };
+        let mut w = ByteWriter::new();
+        pk.write(&mut w).unwrap();
+        let mut r = ByteReader::from(w.as_slice());
+        let decoded = CorrectPlayerMovePrediction::read(&mut r).unwrap();
+        assert_eq!(decoded.prediction_type, PredictionType::Vehicle);
+        assert_eq!(decoded.vehicle_rotation_x, 15.0);
+        assert_eq!(decoded.vehicle_rotation_z, 90.0);
+        assert_eq!(decoded.vehicle_angular_velocity, Some(1.25));
+        assert!(!decoded.on_ground);
+        assert_eq!(decoded.tick, 999);
+    }
+}

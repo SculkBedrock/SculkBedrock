@@ -46,6 +46,7 @@ pub struct NetworkOutbox {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum CoalesceKey {
     MovePlayer(u64),
+    CorrectMovePrediction(u64),
     MoveEntity(u64),
     EntityMotion(u64),
     ItemMove(u128, u64),
@@ -403,6 +404,9 @@ fn coalesce_key(intent: &NetworkIntent) -> Option<CoalesceKey> {
     match intent {
         NetworkIntent::MovePlayer(payload) if payload.mode == PlayerMoveMode::Normal => {
             Some(CoalesceKey::MovePlayer(payload.entity_id))
+        }
+        NetworkIntent::CorrectMovePrediction(payload) => {
+            Some(CoalesceKey::CorrectMovePrediction(payload.entity_id))
         }
         NetworkIntent::MoveEntityAbsolute(payload) => {
             Some(CoalesceKey::MoveEntity(payload.entity_id))

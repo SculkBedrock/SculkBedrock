@@ -34,7 +34,7 @@ use crate::block::{
 };
 use crate::inventory::crafting::CraftRequestEvent;
 use crate::item::{ItemBiteEvent, ItemDropStore, ReleaseItemUseRequest, StartItemUseRequest};
-use crate::movement::{movement_broadcast, movement_input_drain};
+use crate::movement::movement_broadcast;
 use crate::net::{
     flush_pending_inventory_resync, IntentSendHooks, NetworkOutbox, PendingConnectionFaults,
     PendingInventoryResync,
@@ -149,6 +149,12 @@ impl Plugin for SCGamePlugin {
             .insert_resource(crate::transfer::TransferCoordinator::default())
             .insert_resource(crate::portal::PortalNeighborQueue::default())
             .insert_resource(crate::portal::PortalTransitCoordinator::default())
+            // 移动权威模式（默认服务端权威：由输入向量推演，客户端位置仅作参考）。
+            // Movement authority (server-authoritative by default).
+            .insert_resource(crate::movement::MovementAuthorityConfig::default())
+            // 火焰唤醒账本（区块重新可见时重扫，避免计划刻随卸载丢失后火焰冻住）。
+            // Fire wake ledger (rescan when a chunk becomes visible again).
+            .insert_resource(crate::block::update::fire::FireWakeLedger::default())
             // Item registry (item to block mapping; filled after version packs load).
             .insert_resource(ItemRegistry::default())
             // Recipe snapshot (compiled from behavior packs; empty when missing).
@@ -165,8 +171,7 @@ impl Plugin for SCGamePlugin {
                     spawn_dimensions,
                 ),
             )
-            // Game-side systems.
-            .add_systems(sc_utils::schedule::SCMovementInput, movement_input_drain)
+            // Game-side systems (per-player movement validation runs region-parallel inside region_game_tick).
             // Rejected inventory facts requeue here, ahead of this tick's producers.
             .add_systems(
                 sc_utils::schedule::SCMovementInput,
@@ -181,6 +186,12 @@ impl Plugin for SCGamePlugin {
             .add_systems(
                 sc_utils::schedule::SCMovementInput,
                 crate::entity::viewer_sync,
+            )
+            // 火焰唤醒：玩家视野里新出现的区块若含火焰则重新排期（有界、每 tick 16 块）。
+            // Fire wake: reschedule fire in chunks that just became visible (bounded).
+            .add_systems(
+                sc_utils::schedule::SCGameTick,
+                crate::block::update::fire::wake_fire_near_players,
             )
             // ── Root control-plane (non-blocking; region gameplay runs asynchronously in BoundedRegionScheduler) ──
             .add_systems(

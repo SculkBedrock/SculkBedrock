@@ -53,6 +53,156 @@ fn clicked_block_is_replaceable_cover(
         .unwrap_or(false)
 }
 
+/// 一次成功的堆叠合并：目标格与推进后的状态。
+///
+/// One successful stack merge: the target cell and the advanced state.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StackMerge {
+    /// 被叠加的格子。
+    ///
+    /// The cell that receives the extra layer.
+    pub position: BlockPosition,
+    /// 推进一级后的状态。
+    ///
+    /// The state after advancing one level.
+    pub state: BlockRuntimeId,
+}
+
+/// 探测能否把手持方块原地堆叠到已有点击格或相邻格。
+///
+/// Probes whether the held block can stack onto the clicked cell or its
+/// face-offset neighbour.
+///
+/// 顺序：先被点击格；未命中且该格规则允许时才探测偏移相邻格。全部判定来自
+/// `sc:stackable` 编译列，核心层不认识任何具体方块。
+///
+/// Order: clicked cell first, then the face-offset neighbour when the rule allows.
+/// Every decision comes from the compiled `sc:stackable` column.
+///
+/// - `clicked`: 被点击的格子
+/// - `offset`: 点击面偏移后的相邻格
+/// - `held_block`: 手持物品对应的方块运行时 id
+/// - `face`: 协议面 id（0=down … 5=east）
+/// - `sneaking`: 玩家是否潜行
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_stack_merge(
+    world: &World,
+    manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    clicked: &BlockPosition,
+    offset: &BlockPosition,
+    held_block: u32,
+    face: u8,
+    sneaking: bool,
+) -> Option<StackMerge> {
+    let registry = world.get_resource::<BlockStateRegistry>()?;
+    let json_registry = world.get_resource::<BlockJsonRegistry>()?;
+    let snapshot = json_registry.get()?;
+    let held_dense = registry.by_runtime_id(BlockRuntimeId(held_block))?;
+    let held_type = snapshot.state(held_dense.0)?.type_id;
+
+    let mut allow_adjacent = true;
+    for candidate in [clicked, offset] {
+        if !allow_adjacent {
+            break;
+        }
+        let state = block_at(manager, world_id, candidate)?;
+        let Some(dense) = registry.by_runtime_id(state) else {
+            continue;
+        };
+        let Some(slot) = snapshot.stackable_of(dense.0) else {
+            continue;
+        };
+        allow_adjacent = slot.rule.check_target_adjacent;
+        if !slot.can_accept || !slot.rule.allows_face(face) {
+            continue;
+        }
+        if sneaking && !slot.rule.allow_when_sneaking {
+            continue;
+        }
+        let type_id = snapshot.state(dense.0)?.type_id;
+        let matches = match slot.rule.item_match {
+            sc_packloader::block::StackItemMatch::SameBlock => type_id == held_type,
+            sc_packloader::block::StackItemMatch::BlockList => {
+                let Some(block_type) = snapshot.block_type(type_id) else {
+                    continue;
+                };
+                slot.rule
+                    .match_blocks
+                    .iter()
+                    .any(|allowed| allowed.as_ref() == block_type.identifier.as_ref())
+            }
+        };
+        if !matches {
+            continue;
+        }
+        let Some(next) =
+            sc_block::stackable::stackable_step(&registry, &snapshot, state, 1)
+        else {
+            continue;
+        };
+        return Some(StackMerge {
+            position: *candidate,
+            state: next,
+        });
+    }
+    None
+}
+
+/// 按目标状态的**实际碰撞盒**判定是否与玩家相交。
+///
+/// Tests the player AABB against the target state's **actual collision boxes**.
+///
+/// - 未声明碰撞盒 → 按整格（保守，保持旧行为）
+/// - 空列表（`enabled: false`）→ 不挡人
+/// - 有子碰撞盒 → 逐个相交
+///
+/// Undeclared → full cube (conservative, previous behaviour); empty list → never
+/// blocks; otherwise every sub-box is tested.
+pub(super) fn target_intersects_player_shaped(
+    world: &World,
+    entity: &EntityId,
+    target: &BlockPosition,
+    state: BlockRuntimeId,
+) -> bool {
+    let Some(transform) = world.get_component::<Transform>(entity) else {
+        return false;
+    };
+    let physics = world
+        .get_component::<PhysicsBody>(entity)
+        .map(|body| body.as_ref().clone())
+        .unwrap_or_else(PhysicsBody::player);
+    let pos = { transform.read().position };
+    let player_aabb = physics.aabb.at(pos.x, pos.y, pos.z);
+
+    let boxes = world
+        .get_resource::<BlockStateRegistry>()
+        .zip(world.get_resource::<BlockJsonRegistry>())
+        .and_then(|(registry, json_registry)| {
+            let snapshot = json_registry.get()?;
+            let dense = registry.by_runtime_id(state)?;
+            snapshot.collision_of(dense.0).map(|list| list.to_vec())
+        });
+
+    match boxes {
+        Some(list) if list.is_empty() => false,
+        Some(list) => list.iter().any(|b| {
+            // 碰撞盒以 1/16 为单位、相对方块中心（x/z）与底面（y）。
+            // Boxes are in 16ths, relative to the block centre in x/z and its base in y.
+            let block_aabb = sc_entity::motion::Aabb {
+                min_x: target.x as f32 + b[0] / 16.0,
+                min_y: target.y as f32 + b[1] / 16.0,
+                min_z: target.z as f32 + b[2] / 16.0,
+                max_x: target.x as f32 + (b[0] + b[3]) / 16.0,
+                max_y: target.y as f32 + (b[1] + b[4]) / 16.0,
+                max_z: target.z as f32 + (b[2] + b[5]) / 16.0,
+            };
+            player_aabb.intersects(&block_aabb)
+        }),
+        None => target_intersects_player(world, entity, target),
+    }
+}
+
 pub(super) fn target_intersects_player(world: &World, entity: &EntityId, target: &BlockPosition) -> bool {
     let Some(transform) = world.get_component::<Transform>(entity) else {
         return false;
@@ -219,15 +369,35 @@ pub fn handle_place_block(
             request_inventory_resync(&world, &mut outbox, &request.entity);
             continue;
         };
-        let target = if clicked_block_is_replaceable_cover(
+        // 堆叠合并探测：先被点击格，后点击面偏移的相邻格（`sc:stackable` 数据驱动）。
+        // 命中时本次放置不再走"可替换/新放"路径，而是把已存在的同种方块推进一级。
+        //
+        // Stack-merge probe: clicked cell first, then its face-offset neighbour.
+        // A hit advances the existing block one level instead of placing a new one.
+        let stack_merge = try_stack_merge(
             &world,
             &world_manager,
             &world_id,
             &request.position,
-        ) {
-            request.position
-        } else {
-            offset_target
+            &offset_target,
+            block_runtime_id,
+            request.face,
+            is_sneaking,
+        );
+        let target = match stack_merge {
+            Some(merge) => merge.position,
+            None => {
+                if clicked_block_is_replaceable_cover(
+                    &world,
+                    &world_manager,
+                    &world_id,
+                    &request.position,
+                ) {
+                    request.position
+                } else {
+                    offset_target
+                }
+            }
         };
 
         // Distance check (target cell).
@@ -240,22 +410,28 @@ pub fn handle_place_block(
             continue;
         }
 
-        if !target_is_replaceable(&world, &world_manager, &world_id, &target) {
-            warn!(
-                "[interaction] target block is not replaceable or not loaded; skipping place: target={}",
-                target
-            );
-            request_inventory_resync(&world, &mut outbox, &request.entity);
-            continue;
-        }
-        let placed_state = BlockRuntimeId(resolve_placement_state(
-            &world,
-            &request.entity,
-            block_runtime_id,
-            request.face,
-            request.click_y,
-            &target,
-        ));
+        let is_stack_merge = stack_merge.is_some();
+        let placed_state = match stack_merge {
+            Some(merge) => merge.state,
+            None => {
+                if !target_is_replaceable(&world, &world_manager, &world_id, &target) {
+                    warn!(
+                        "[interaction] target block is not replaceable or not loaded; skipping place: target={}",
+                        target
+                    );
+                    request_inventory_resync(&world, &mut outbox, &request.entity);
+                    continue;
+                }
+                BlockRuntimeId(resolve_placement_state(
+                    &world,
+                    &request.entity,
+                    block_runtime_id,
+                    request.face,
+                    request.click_y,
+                    &target,
+                ))
+            }
+        };
         let placed_has_no_collision = world
             .get_resource::<BlockStateRegistry>()
             .zip(world.get_resource::<sc_block::state::BlockComponentFlags>())
@@ -265,7 +441,15 @@ pub fn handle_place_block(
                         flags_table.has(d, sc_block::state::flags::NO_COLLISION)
                     })
             });
-        if !placed_has_no_collision && target_intersects_player(&world, &request.entity, &target) {
+        // 用**实际碰撞盒**判定，而不是固定整格：蜡烛/雪层/海龟蛋这类子碰撞盒
+        // 方块在玩家贴着站时不应被整格 AABB 误拦。
+        //
+        // Use the **actual collision boxes** instead of a fixed full cube so
+        // sub-box blocks (candles, snow layers, turtle eggs) are not falsely
+        // blocked when the player stands next to them.
+        if !placed_has_no_collision
+            && target_intersects_player_shaped(&world, &request.entity, &target, placed_state)
+        {
             warn!(
                 "[interaction] target block intersects player AABB; skipping place: target={}",
                 target
@@ -283,9 +467,13 @@ pub fn handle_place_block(
         let mut placed_state = placed_state;
         let mut plant_extra_writes: Vec<crate::block::update::plant::PlantWrite> = Vec::new();
         let mut plant_layer1_override: Option<Option<sc_block::write::CompanionLayerChange>> = None;
-        let plant_ctx = world
-            .get_resource::<BlockStateRegistry>()
-            .zip(world.get_resource::<BlockJsonRegistry>())
+        let plant_ctx = (!is_stack_merge)
+            .then(|| {
+                world
+                    .get_resource::<BlockStateRegistry>()
+                    .zip(world.get_resource::<BlockJsonRegistry>())
+            })
+            .flatten()
             .and_then(|(reg, jreg)| {
                 jreg.get().and_then(|snap| {
                     let has_plant =

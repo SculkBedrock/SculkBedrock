@@ -195,6 +195,11 @@ pub struct DimensionCapabilities {
     pub water_evaporates: bool,
     pub lava_fast_flow: bool,
     pub lava_flow_push_strength: f32,
+    /// 该维度里火焰是否永不熄灭（末地基岩的永燃属于维度能力，不是方块数据）。
+    ///
+    /// Whether fire never dies in this dimension (End bedrock's eternal fire is a
+    /// dimension capability, not block data).
+    pub eternal_fire: bool,
     pub natural: bool,
     pub bed_works: bool,
     pub respawn_anchor_works: bool,
@@ -211,6 +216,7 @@ impl Default for DimensionCapabilities {
             water_evaporates: false,
             lava_fast_flow: false,
             lava_flow_push_strength: 0.0023,
+            eternal_fire: false,
             natural: true,
             bed_works: true,
             respawn_anchor_works: false,
@@ -355,6 +361,7 @@ impl DimensionType {
                 water_evaporates: true,
                 lava_fast_flow: true,
                 lava_flow_push_strength: 0.007,
+                eternal_fire: false,
                 natural: false,
                 bed_works: false,
                 respawn_anchor_works: true,
@@ -398,6 +405,9 @@ impl DimensionType {
                 water_evaporates: false,
                 lava_fast_flow: false,
                 lava_flow_push_strength: 0.0023,
+                // 末地基岩上的火永不熄灭（原版行为）。
+                // Fire on End bedrock never dies (vanilla behaviour).
+                eternal_fire: true,
                 natural: false,
                 bed_works: false,
                 respawn_anchor_works: false,

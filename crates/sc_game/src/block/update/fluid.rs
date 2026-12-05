@@ -78,6 +78,129 @@ pub trait FluidWorldView {
     fn air_runtime_id(&self) -> BlockRuntimeId;
     /// Reads already-cached cell at `pos`; returns `None` when out of bounds or unloaded.
     fn cached_cell(&self, pos: BlockPosition) -> Option<CachedCell>;
+
+    /// 批量读一个长方体窗口（行主序：`x` 最慢、`z` 最快）。
+    ///
+    /// Batch-reads one box window (row-major: `x` slowest, `z` fastest).
+    ///
+    /// 默认实现逐格调用 [`Self::cached_cell`]；真实视图应覆盖它，把"每格一次列锁"
+    /// 降为"每列一次列锁"（火焰一次步进要读约 5×8×5 格，逐格加锁是主要开销）。
+    ///
+    /// The default implementation calls [`Self::cached_cell`] per cell; real views
+    /// should override it to pay one column lock per **column** instead of per cell.
+    fn read_window(
+        &self,
+        min: BlockPosition,
+        size: [usize; 3],
+    ) -> Vec<Option<CachedCell>> {
+        let mut out = Vec::with_capacity(size[0] * size[1] * size[2]);
+        for ix in 0..size[0] {
+            for iy in 0..size[1] {
+                for iz in 0..size[2] {
+                    out.push(self.cached_cell(BlockPosition::new(
+                        min.x + ix as i32,
+                        min.y + iy as i32,
+                        min.z + iz as i32,
+                    )));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 一个已批量读入的方块窗口（火焰步进用）。
+///
+/// A batch-read block window (used by the fire step).
+///
+/// 构建时每个区块列只取一次读锁；之后 [`Self::get`] 是纯数组寻址。
+///
+/// Building takes one read lock per chunk column; [`Self::get`] is then a pure
+/// array lookup.
+pub struct CellWindow {
+    min: BlockPosition,
+    size: [usize; 3],
+    cells: Vec<Option<CachedCell>>,
+}
+
+impl CellWindow {
+    /// 读入以 `min` 为最小角、`size` 为边长的窗口。
+    ///
+    /// Reads the window whose minimum corner is `min` and whose extents are `size`.
+    ///
+    /// - `view`: 世界只读视图
+    /// - `min`: 最小角坐标（含）
+    /// - `size`: `[x, y, z]` 边长（至少 1）
+    pub fn build<V: FluidWorldView + ?Sized>(
+        view: &V,
+        min: BlockPosition,
+        size: [usize; 3],
+    ) -> Self {
+        let size = [size[0].max(1), size[1].max(1), size[2].max(1)];
+        Self {
+            min,
+            size,
+            cells: view.read_window(min, size),
+        }
+    }
+
+    /// 窗口内取一格；越界返回 `None`。
+    ///
+    /// Reads one cell inside the window; out-of-range positions return `None`.
+    ///
+    /// - `pos`: 世界坐标
+    pub fn get(&self, pos: BlockPosition) -> Option<CachedCell> {
+        let dx = pos.x - self.min.x;
+        let dy = pos.y - self.min.y;
+        let dz = pos.z - self.min.z;
+        if dx < 0 || dy < 0 || dz < 0 {
+            return None;
+        }
+        let (dx, dy, dz) = (dx as usize, dy as usize, dz as usize);
+        if dx >= self.size[0] || dy >= self.size[1] || dz >= self.size[2] {
+            return None;
+        }
+        let idx = (dx * self.size[1] + dy) * self.size[2] + dz;
+        self.cells.get(idx).copied().flatten()
+    }
+
+    /// 窗口是否覆盖该坐标。
+    ///
+    /// Whether the window covers the position.
+    #[inline]
+    pub fn contains(&self, pos: BlockPosition) -> bool {
+        let dx = pos.x - self.min.x;
+        let dy = pos.y - self.min.y;
+        let dz = pos.z - self.min.z;
+        dx >= 0
+            && dy >= 0
+            && dz >= 0
+            && (dx as usize) < self.size[0]
+            && (dy as usize) < self.size[1]
+            && (dz as usize) < self.size[2]
+    }
+
+    /// 逐格迭代（行主序），用于体积扫描。
+    ///
+    /// Iterates every cell (row-major), used by volume scans.
+    pub fn iter(&self) -> impl Iterator<Item = (BlockPosition, Option<CachedCell>)> + '_ {
+        let min = self.min;
+        let size = self.size;
+        self.cells.iter().enumerate().map(move |(idx, cell)| {
+            let dz = idx % size[2];
+            let rest = idx / size[2];
+            let dy = rest % size[1];
+            let dx = rest / size[1];
+            (
+                BlockPosition::new(
+                    min.x + dx as i32,
+                    min.y + dy as i32,
+                    min.z + dz as i32,
+                ),
+                *cell,
+            )
+        })
+    }
 }
 
 /// Resolved fluid presence (from Layer 0 or waterlogged Layer 1).

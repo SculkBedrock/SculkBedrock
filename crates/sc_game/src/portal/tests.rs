@@ -2343,26 +2343,25 @@ fn vanilla_pack_portals_allow_player_movement_walk_in_and_trigger_transfer() {
     {
         let pm = world.get_component::<PlayerMovement>(&player_nether).unwrap();
         let mut s = pm.state.write();
-        s.push_input(
-            PlayerInput {
-                feet_x: 7.0,
-                feet_y: 64.0,
-                feet_z: 8.5,
-                tick: 1,
-                ..PlayerInput::default()
-            },
-            16,
-        );
-        s.push_input(
-            PlayerInput {
-                feet_x: 8.5,
-                feet_y: 64.0,
-                feet_z: 8.5,
-                tick: 2,
-                ..PlayerInput::default()
-            },
-            16,
-        );
+        // 服务端权威推演下，一步跨 1.5 格不再合法（那是瞬移）：按每 tick 0.5 格
+        // 的正常步行推进，最后一步踏进传送门。
+        //
+        // Under server-authoritative movement a 1.5-block step is no longer legal
+        // (that is a teleport): walk in at 0.5 blocks per tick instead.
+        for (i, x) in [7.0f32, 7.5, 8.0, 8.5].into_iter().enumerate() {
+            s.push_input(
+                PlayerInput {
+                    feet_x: x,
+                    feet_y: 64.0,
+                    feet_z: 8.5,
+                    yaw: 90.0,
+                    move_z: 1.0,
+                    tick: i as u64 + 1,
+                    ..PlayerInput::default()
+                },
+                16,
+            );
+        }
     }
     let mut drain_sys = movement_input_drain.into_system();
     drain_sys.run(&world);
@@ -2401,26 +2400,24 @@ fn vanilla_pack_portals_allow_player_movement_walk_in_and_trigger_transfer() {
     {
         let pm = world.get_component::<PlayerMovement>(&player_end).unwrap();
         let mut s = pm.state.write();
-        s.push_input(
-            PlayerInput {
-                feet_x: 11.0,
-                feet_y: 64.0,
-                feet_z: 8.5,
-                tick: 1,
-                ..PlayerInput::default()
-            },
-            16,
-        );
-        s.push_input(
-            PlayerInput {
-                feet_x: 12.5,
-                feet_y: 64.0,
-                feet_z: 8.5,
-                tick: 2,
-                ..PlayerInput::default()
-            },
-            16,
-        );
+        // 同上：按每 tick 0.5 格的步行推进，避免被服务端权威推演判为瞬移。
+        //
+        // Same as above: walk at 0.5 blocks per tick so the authoritative
+        // simulation does not classify the step as a teleport.
+        for (i, x) in [11.0f32, 11.5, 12.0, 12.5].into_iter().enumerate() {
+            s.push_input(
+                PlayerInput {
+                    feet_x: x,
+                    feet_y: 64.0,
+                    feet_z: 8.5,
+                    yaw: 90.0,
+                    move_z: 1.0,
+                    tick: i as u64 + 1,
+                    ..PlayerInput::default()
+                },
+                16,
+            );
+        }
     }
     drain_sys.run(&world);
 

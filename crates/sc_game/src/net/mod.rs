@@ -37,15 +37,15 @@ pub use input::PlayerInput;
 pub use intent::{
     AbortDimensionTransition, BeginDimensionTransition, BlockAnimationCue, BlockBreakProgress,
     BlockBreakProgressCue, BroadcastEntityFeed, ClosePlayerInventory, CompleteItemUse,
-    CorrectBlockPrediction, CraftResponse, DespawnItemEntity, FinishDimensionTransition,
-    HideEntityFromViewers, HurtEntity,
+    CorrectBlockPrediction, CorrectMovePrediction, CraftResponse, DespawnItemEntity,
+    FinishDimensionTransition, HideEntityFromViewers, HurtEntity,
     IntentPayload, IntentReliability, ItemUseMethodCue, MoveEntityAbsolute, MoveItemEntity,
-    MovePlayer, NetworkIntent, OpenContainerWindow, OpenCraftingStation, OpenPlayerInventory,
-    ParticleCue, PlayBlockAnimation, PlayParticle, PlaySound, PlayerMoveMode, RemoveEntity,
-    RespawnPlayer, ResyncInventory, SetEntityMotion, SoundCue, SpawnItemEntity, SpawnLivingEntity,
-    SyncAirSupply, SyncChestWindow, SyncFreezing, SyncFurnaceProgress, SyncFurnaceWindow,
-    SyncGamemode, SyncHealth, SyncHeldItem, SyncHunger, SyncOnFire, SyncPlayerSwimming,
-    SyncSpawnAndTime, SyncUsingItem,
+    MovePlayer, MovePredictionType, NetworkIntent, OpenContainerWindow, OpenCraftingStation,
+    OpenPlayerInventory, ParticleCue, PlayBlockAnimation, PlayParticle, PlaySound, PlayerMoveMode,
+    RemoveEntity, RespawnPlayer, ResyncInventory, SetEntityMotion, SoundCue, SpawnItemEntity,
+    SpawnLivingEntity, SyncAirSupply, SyncChestWindow, SyncFreezing, SyncFurnaceProgress,
+    SyncFurnaceWindow, SyncGamemode, SyncHealth, SyncHeldItem, SyncHunger, SyncOnFire,
+    SyncPlayerSwimming, SyncSpawnAndTime, SyncUsingItem,
     TakeItemEntity, UpdateBlock, UpdateInventorySlot, UpdateItemStackSize,
 };
 pub use outbox::{

@@ -399,6 +399,55 @@ impl PlayerAuthInput {
     pub fn stop_swimming(&self) -> bool {
         self.has_input(AuthInputAction::StopSwimming)
     }
+
+    pub fn start_flying(&self) -> bool {
+        self.has_input(AuthInputAction::StartFlying)
+    }
+
+    pub fn stop_flying(&self) -> bool {
+        self.has_input(AuthInputAction::StopFlying)
+    }
+
+    pub fn start_gliding(&self) -> bool {
+        self.has_input(AuthInputAction::StartGliding)
+    }
+
+    pub fn stop_gliding(&self) -> bool {
+        self.has_input(AuthInputAction::StopGliding)
+    }
+
+    pub fn want_up(&self) -> bool {
+        self.has_input(AuthInputAction::WantUp) || self.has_input(AuthInputAction::WantUpSlow)
+    }
+
+    pub fn want_down(&self) -> bool {
+        self.has_input(AuthInputAction::WantDown) || self.has_input(AuthInputAction::WantDownSlow)
+    }
+
+    pub fn ascend(&self) -> bool {
+        self.has_input(AuthInputAction::Ascend) || self.has_input(AuthInputAction::AscendScaffolding)
+    }
+
+    pub fn descend(&self) -> bool {
+        self.has_input(AuthInputAction::Descend)
+            || self.has_input(AuthInputAction::DescendScaffolding)
+    }
+
+    pub fn start_sprinting(&self) -> bool {
+        self.has_input(AuthInputAction::StartSprinting)
+    }
+
+    pub fn stop_sprinting(&self) -> bool {
+        self.has_input(AuthInputAction::StopSprinting)
+    }
+
+    pub fn start_sneaking(&self) -> bool {
+        self.has_input(AuthInputAction::StartSneaking)
+    }
+
+    pub fn stop_sneaking(&self) -> bool {
+        self.has_input(AuthInputAction::StopSneaking)
+    }
 }
 
 /// 读取旧版协议的可选字段对：首个布尔标志决定是否存在。

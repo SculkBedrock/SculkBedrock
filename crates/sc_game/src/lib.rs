@@ -69,15 +69,16 @@ pub use inventory::crafting::{
 };
 pub use item::{DropHandle, DropRegionKey, ItemDrop, ItemDropStore, RegionItemDropStore};
 pub use movement::{
-    get_or_create_swimming, is_player_sneaking, PlayerActionFlags, PlayerActionState, PlayerMovement,
-    PlayerMovementState, Swimming, SwimmingState,
+    get_or_create_swimming, is_player_sneaking, movement_input_drain,
+    movement_input_drain_in_region, record_player_impulse, PendingImpulse, PlayerActionFlags,
+    PlayerActionState, PlayerMovement, PlayerMovementState, Swimming, SwimmingState,
 };
 pub use net::{
     dispatch_intent_hooks, intent_fault_runtime_id, BlockAnimationCue, BlockBreakProgressCue,
-    HurtEntity, IntentReliability, IntentSendEvent, IntentSendHook, IntentSendHooks, NetworkIntent,
-    NetworkOutbox, OutboxAdmissionStats, OutboxPushError, ParticleCue, PlayBlockAnimation,
-    PlayerInput, PlayerMoveMode, SoundCue, SyncAirSupply, SyncFreezing, SyncHealth, SyncOnFire,
-    SyncPlayerSwimming,
+    CorrectMovePrediction, HurtEntity, IntentReliability, IntentSendEvent, IntentSendHook,
+    IntentSendHooks, MovePredictionType, NetworkIntent, NetworkOutbox, OutboxAdmissionStats,
+    OutboxPushError, ParticleCue, PlayBlockAnimation, PlayerInput, PlayerMoveMode, SoundCue,
+    SyncAirSupply, SyncFreezing, SyncHealth, SyncOnFire, SyncPlayerSwimming,
 };
 pub use net::{
     escalate_block_fact, escalate_inventory_fact, flush_pending_inventory_resync,

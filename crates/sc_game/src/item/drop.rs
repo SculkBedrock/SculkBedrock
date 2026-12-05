@@ -990,6 +990,19 @@ impl ItemDropStore {
                 }
 
                 if moved_visual {
+                    // 诊断：掉落物每 tick 都在"移动"时给出一次可定位的日志
+                    // （睡眠/流体/位置），便于判断是物理抖动还是真实位移。
+                    if next_age % 20 == 0 {
+                        log::debug!(
+                            "[item-drop] moving drop runtime={runtime_id} sleeping={sleeping}->{next_sleeping} flow={has_horizontal_flow} from=({:.3},{:.3},{:.3}) to=({:.3},{:.3},{:.3})",
+                            position.x,
+                            position.y,
+                            position.z,
+                            next_position.x,
+                            next_position.y,
+                            next_position.z
+                        );
+                    }
                     publisher.publish(MoveItemEntity {
                         world_id: world_id.clone(),
                         runtime_id,

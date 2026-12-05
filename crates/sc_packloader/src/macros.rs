@@ -22,6 +22,27 @@ pub trait ComponentKey {
 /// - `$name = $alias`: 组件类型名 = 注册键（如 `Food = "minecraft:food"`）
 #[macro_export]
 macro_rules! components_export {
+    // 带 X-Macro 导出的形式：额外生成 `$for_each!( $cb )`，把注册清单以
+    // `$cb!(Name = "alias", ...)` 的形式转交，供下游做编译期穷尽校验。
+    //
+    // Variant that additionally exports an X-macro: `$for_each!($cb)` forwards the
+    // registry as `$cb!(Name = "alias", ...)` for downstream compile-time checks.
+    ($struct_name:ident, for_each = $for_each:ident, $($name:ident = $alias:expr,)*) => {
+        $crate::components_export!($struct_name, $($name = $alias,)*);
+
+        /// 逐组件回调宏：与注册列表同源生成，永不需要手工同步。
+        ///
+        /// Per-component callback macro generated from the same list, so it can never
+        /// drift from the registry.
+        ///
+        /// - `$cb`: 回调宏路径，将以 `$cb!(Name = "alias", ...)` 形式调用
+        #[macro_export]
+        macro_rules! $for_each {
+            ($cb:path) => {
+                $cb!($($name = $alias,)*);
+            };
+        }
+    };
     ($struct_name:ident, $($name:ident = $alias:expr,)*) => {
         // Defines the primary struct.
         #[allow(non_snake_case)]

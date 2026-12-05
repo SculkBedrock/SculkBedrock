@@ -105,6 +105,26 @@ pub mod flags {
     ///
     /// This state is destroyed by fluids (`sc:fluid_reaction.action == destroy`).
     pub const FLUID_BREAKABLE: u64 = 1 << 14;
+    /// 该状态可参与火焰（`sc:flammable` 且语义非惰性）。
+    ///
+    /// This state participates in fire (`sc:flammable`, not inert).
+    pub const FLAMMABLE: u64 = 1 << 15;
+    /// 该状态是火焰方块（`sc:fire`）。
+    ///
+    /// This state is a fire block (`sc:fire`).
+    pub const FIRE: u64 = 1 << 16;
+    /// 该状态是火焰地基（`sc:fire_base` 且语义非惰性）。
+    ///
+    /// This state is a fire base (`sc:fire_base`, not inert).
+    pub const FIRE_BASE: u64 = 1 << 17;
+    /// 该状态可原地堆叠（`sc:stackable` 且当前值在层级序列中）。
+    ///
+    /// This state stacks in place (`sc:stackable`, current value in the level list).
+    pub const STACKABLE: u64 = 1 << 18;
+    /// 该状态可攀爬（`sc:movement_modifier.climbable == true`）。
+    ///
+    /// This state is climbable (`sc:movement_modifier.climbable == true`).
+    pub const CLIMBABLE: u64 = 1 << 19;
 }
 
 /// 以 [`BlockStateId`] 为下标的稠密能力位掩码表。
