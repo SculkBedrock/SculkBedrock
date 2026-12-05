@@ -550,13 +550,13 @@ impl Writer for CorrectPlayerMovePrediction {
         buf.write_f32_le(self.delta_x)?;
         buf.write_f32_le(self.delta_y)?;
         buf.write_f32_le(self.delta_z)?;
-        if self.prediction_type == PredictionType::Vehicle {
-            buf.write_f32_le(self.vehicle_rotation_x)?;
-            buf.write_f32_le(self.vehicle_rotation_z)?;
-            buf.write_bool(self.vehicle_angular_velocity.is_some())?;
-            if let Some(av) = self.vehicle_angular_velocity {
-                buf.write_f32_le(av)?;
-            }
+        // v827+ / PNX CorrectPlayerMovePredictionSerializer_v827 / Bedrock 1.21.100+:
+        // rotation (Vec2f) 和 vehicle_angular_velocity (Optional<f32>) 对 Player/Vehicle 均为无条件写入。
+        buf.write_f32_le(self.vehicle_rotation_x)?;
+        buf.write_f32_le(self.vehicle_rotation_z)?;
+        buf.write_bool(self.vehicle_angular_velocity.is_some())?;
+        if let Some(av) = self.vehicle_angular_velocity {
+            buf.write_f32_le(av)?;
         }
         buf.write_bool(self.on_ground)?;
         buf.write_var_u64(self.tick)
@@ -572,19 +572,13 @@ impl Reader<CorrectPlayerMovePrediction> for CorrectPlayerMovePrediction {
         let delta_x = buf.read_f32_le()?;
         let delta_y = buf.read_f32_le()?;
         let delta_z = buf.read_f32_le()?;
-        let (vehicle_rotation_x, vehicle_rotation_z, vehicle_angular_velocity) =
-            if prediction_type == PredictionType::Vehicle {
-                let rx = buf.read_f32_le()?;
-                let rz = buf.read_f32_le()?;
-                let av = if buf.read_bool()? {
-                    Some(buf.read_f32_le()?)
-                } else {
-                    None
-                };
-                (rx, rz, av)
-            } else {
-                (0.0, 0.0, None)
-            };
+        let vehicle_rotation_x = buf.read_f32_le()?;
+        let vehicle_rotation_z = buf.read_f32_le()?;
+        let vehicle_angular_velocity = if buf.read_bool()? {
+            Some(buf.read_f32_le()?)
+        } else {
+            None
+        };
         let on_ground = buf.read_bool()?;
         let tick = buf.read_var_u64()?;
         Ok(Self {
@@ -610,9 +604,21 @@ mod tests {
 
     #[test]
     fn correct_player_move_prediction_player_round_trip() {
-        let pk = CorrectPlayerMovePrediction::player(1.5, 65.62, -2.5, 0.1, -0.08, 0.2, true, 123);
+        let mut pk = CorrectPlayerMovePrediction::player(1.5, 65.62, -2.5, 0.1, -0.08, 0.2, true, 123);
+        pk.vehicle_rotation_x = -12.5;
+        pk.vehicle_rotation_z = 90.25;
         let mut w = ByteWriter::new();
         pk.write(&mut w).unwrap();
+        // 1 (type) + 12 (pos) + 12 (delta) + 8 (Vec2 rotation) + 1 (Optional=false) + 1 (on_ground) + 1 (var_u64(123)) = 36 bytes
+        assert_eq!(w.as_slice().len(), 36);
+        assert_eq!(w.as_slice()[0], 0);
+        // Offset 25..33 is Vec2(pitch, yaw), offset 33 is Optional<f32>=false, offset 34 is on_ground=true, offset 35 is tick=123
+        assert_eq!(&w.as_slice()[25..29], &(-12.5f32).to_le_bytes());
+        assert_eq!(&w.as_slice()[29..33], &(90.25f32).to_le_bytes());
+        assert_eq!(w.as_slice()[33], 0);
+        assert_eq!(w.as_slice()[34], 1);
+        assert_eq!(w.as_slice()[35], 123);
+
         let mut r = ByteReader::from(w.as_slice());
         let decoded = CorrectPlayerMovePrediction::read(&mut r).unwrap();
         assert_eq!(decoded.prediction_type, PredictionType::Player);
@@ -622,6 +628,9 @@ mod tests {
         assert_eq!(decoded.delta_x, 0.1);
         assert_eq!(decoded.delta_y, -0.08);
         assert_eq!(decoded.delta_z, 0.2);
+        assert_eq!(decoded.vehicle_rotation_x, -12.5);
+        assert_eq!(decoded.vehicle_rotation_z, 90.25);
+        assert_eq!(decoded.vehicle_angular_velocity, None);
         assert!(decoded.on_ground);
         assert_eq!(decoded.tick, 123);
     }

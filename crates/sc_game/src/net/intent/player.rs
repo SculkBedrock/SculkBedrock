@@ -125,6 +125,10 @@ pub struct CorrectMovePrediction {
     pub delta_y: f32,
     /// Corrected velocity/delta Z component.
     pub delta_z: f32,
+    /// Player pitch (`Vec2.x`) or vehicle X rotation.
+    pub rotation_x: f32,
+    /// Player yaw (`Vec2.y`) or vehicle Z rotation.
+    pub rotation_z: f32,
     pub on_ground: bool,
     /// Client input tick that triggered this rewind frame.
     pub tick: u64,

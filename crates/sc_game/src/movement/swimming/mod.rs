@@ -8,7 +8,8 @@
 pub mod immersion;
 
 pub use immersion::{
-    detect_immersion, has_headroom, is_water_block_at, is_water_fluid_name, ImmersionDepth,
+    detect_immersion, detect_liquid_immersion, has_headroom, is_swim_fluid_name,
+    is_water_block_at, is_water_fluid_name, ImmersionDepth,
 };
 
 use sc_ecs::component::Component;

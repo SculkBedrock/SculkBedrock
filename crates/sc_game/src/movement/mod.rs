@@ -88,8 +88,9 @@ pub fn is_player_sneaking(world: &World, entity: &EntityId) -> bool {
 
 pub mod swimming;
 pub use swimming::{
-    detect_immersion, evaluate_swimming_transition, get_or_create_swimming, has_headroom,
-    is_water_block_at, is_water_fluid_name, ImmersionDepth, Swimming, SwimmingState,
+    detect_immersion, detect_liquid_immersion, evaluate_swimming_transition, get_or_create_swimming,
+    has_headroom, is_swim_fluid_name, is_water_block_at, is_water_fluid_name, ImmersionDepth,
+    Swimming, SwimmingState,
 };
 
 
@@ -178,6 +179,14 @@ pub struct PlayerMovementState {
     ///
     /// Consecutive smooth rewind count; escalates to hard reset once exceeded.
     pub consecutive_rewinds: u8,
+    /// 非飞行/非流体滞空未下落连续 tick 数（PowerNukkitX 风格反悬停/反非法飞行）。
+    ///
+    /// Consecutive airborne ticks without downward motion (anti-hover check).
+    pub airborne_ticks: u16,
+    /// 最近一次下发平滑 Rewind 的客户端 tick（避免 1-RTT 在途包连环累加 `consecutive_rewinds`）。
+    ///
+    /// Client tick of the latest smooth rewind correction (2-tick RTT grace).
+    pub last_rewind_tick: Option<u64>,
 }
 
 impl Default for PlayerMovementState {
@@ -194,10 +203,12 @@ impl Default for PlayerMovementState {
             last_collision_reject: None,
             authoritative: None,
             last_client_tick: None,
-            tick_budget: 10.0,
+            tick_budget: 20.0,
             last_flying: false,
             pending_impulses: VecDeque::new(),
             consecutive_rewinds: 0,
+            airborne_ticks: 0,
+            last_rewind_tick: None,
         }
     }
 }
@@ -277,17 +288,16 @@ impl Default for MovementAuthorityConfig {
     }
 }
 
-/// 单帧静默接纳容差（平方，`0.75^2 = 0.5625` 格）：容差内且不穿墙时吸纳客户端坐标并重种推演状态。
+/// 单帧运动学偏移静默接纳容差（平方，`1.5^2 = 2.25` 格）：兼容步长/地形微差；越界时触发平滑 Rewind。
 ///
-/// Silent acceptance tolerance (squared, 0.75 blocks): within this band and without
-/// solid-block penetration, adopt the client coordinate and re-seed simulation.
-const ACCEPT_TOLERANCE_SQ: f32 = 0.5625;
+/// Kinematic divergence tolerance (squared, 1.5 blocks) before triggering smooth rewind.
+const ACCEPT_TOLERANCE_SQ: f32 = 2.25;
 
-/// 硬重置升级阈值（平方，3 格）：超出此阈值不再尝试平滑 Rewind，直接下发 `MovePlayer(Reset)`。
+/// 硬重置升级阈值（平方，4 格）：超出此阈值不再尝试平滑 Rewind，直接下发 `MovePlayer(Reset)`。
 ///
-/// Escalation threshold (squared, 3 blocks): beyond this drift, emit hard `MovePlayer(Reset)`
+/// Escalation threshold (squared, 4 blocks): beyond this drift, emit hard `MovePlayer(Reset)`
 /// instead of smooth rewind prediction correction.
-const REWIND_ESCALATION_SQ: f32 = 9.0;
+const REWIND_ESCALATION_SQ: f32 = 16.0;
 
 /// 连续平滑 Rewind 纠偏最大次数：若仍不收敛则升级为硬重置。
 ///
@@ -303,6 +313,11 @@ const RESET_GRACE_TICKS: u8 = 4;
 ///
 /// Squared tolerance for "the client is back at the target" after a reset.
 const RESET_TOLERANCE_SQ: f32 = 4.0;
+
+/// 躯干/头部穿墙检测的水平内缩量，避免贴墙角走动或踏上半砖/地毯边沿时因浮点误差误重置。
+const SOLID_PENETRATION_INSET: f32 = 0.12;
+/// 躯干穿墙检测的脚底抬升量，豁免 0.5 格半砖/台阶/雪片等迈步高度。
+const FOOT_STEP_CLEARANCE: f32 = 0.55;
 
 // Authoritative server validation.
 
@@ -354,11 +369,13 @@ pub fn movement_input_drain_in_region(
             .unwrap_or_else(PhysicsBody::player);
 
         let can_fly = player_can_fly(world, &entity, &client, &physics);
+        let initial_flying = player_initial_flying(world, &entity, &client, &physics);
+        let is_spectator = client.data.read().gamemode.is_spectator();
         let current_swimming = get_or_create_swimming(world, &entity).unwrap_or_default();
 
         let mut state = movement.state.write();
-        // Anti-Timer 令牌桶每服务端 tick 充能一次（+1.05，上限 20）。
-        state.tick_budget = (state.tick_budget + 1.05).min(20.0);
+        // Anti-Timer 令牌桶每服务端 tick 充能（+2.0，上限 40；容忍 UDP/区域调度抖动突发）。
+        state.tick_budget = (state.tick_budget + 2.0).min(40.0);
         // 老化尚未消费的服务端击退/速度冲击窗口。
         state.pending_impulses.retain_mut(|imp| {
             if imp.remaining_ticks == 0 {
@@ -431,9 +448,10 @@ pub fn movement_input_drain_in_region(
                 state.last_client_tick = Some(input.tick);
             }
 
-            // First-packet adoption: trust the client position.
+            // First-packet adoption: trust the client position and seed initial flight posture.
             if state.first_move {
                 state.first_move = false;
+                state.last_flying = initial_flying;
                 server_pos = client_feet;
                 rotation = Rotation::new(input.yaw, input.pitch, input.head_yaw);
                 apply_position(&client, server_pos);
@@ -466,10 +484,20 @@ pub fn movement_input_drain_in_region(
                 state.force_position = None;
             }
 
-            // 能力与姿态门控：追踪持续飞行边沿、校验飞行与疾跑权限。
+            // 能力与姿态门控：追踪持续飞行边沿、校验飞行与疾跑权限（着陆/重力下落自动收敛 StopFlying）。
+            let client_claimed_illegal_flight = !can_fly && (input.start_flying || input.flying);
             let mut next_flying = if input.start_flying {
                 true
             } else if input.stop_flying {
+                false
+            } else if state.last_flying
+                && !input.want_up
+                && !input.jumping
+                && !input.sneaking
+                && !input.want_down
+                && (client_feet.y - server_pos.y) < -0.35
+            {
+                // 客户端出现无下降指令的自由落体速度，说明已在客户端退出飞行态（避免 StopFlying 丢包导致服务端悬空回拉）。
                 false
             } else {
                 state.last_flying || input.flying
@@ -489,7 +517,7 @@ pub fn movement_input_drain_in_region(
                 );
             latest_action_flags = Some((allowed_sprinting, input.sneaking, next_flying));
 
-            // ── 服务端权威推演（Server 模式）──────────────────────────────
+            // ── 服务端权威推演（Server 模式，对齐 PowerNukkitX 运动学包络 + Rewind）──
             if authority.mode == MovementAuthority::Server {
                 // Anti-Timer 突发帧限流：超支时冻结本帧并下发平滑 Rewind，不让加速挂推进。
                 if input.tick > 0 {
@@ -503,6 +531,7 @@ pub fn movement_input_drain_in_region(
                             publisher,
                             entity_id.0,
                             &hold,
+                            Rotation::new(input.yaw, input.pitch, input.head_yaw),
                             &physics,
                             input.tick,
                         );
@@ -538,6 +567,7 @@ pub fn movement_input_drain_in_region(
                             publisher,
                             entity_id.0,
                             &hold,
+                            Rotation::new(input.yaw, input.pitch, input.head_yaw),
                             &physics,
                             input.tick,
                         );
@@ -600,7 +630,15 @@ pub fn movement_input_drain_in_region(
                         }
                     }
                 };
-                // 消费待确认的服务端冲击（击退等），将其并入推演起点以豁免 RTT 宽限期的误判纠偏。
+                // 若处于飞行着陆接触地面且无向上意念，自动退出飞行态。
+                if next_flying && !jumping_input && collides(&physics.aabb.at(client_feet.x, client_feet.y - 0.05, client_feet.z)) && (client_feet.y - server_pos.y) <= 0.0 {
+                    next_flying = false;
+                    state.last_flying = false;
+                }
+
+                // 消费待确认的服务端冲击（击退等），将其并入推演起点并计入运动学允许包络。
+                let mut impulse_horiz_grace = 0.0f32;
+                let mut impulse_up_grace = 0.0f32;
                 if let Some(imp) = state.pending_impulses.front() {
                     let obs_dx = client_feet.x - previous.position.x;
                     let obs_dy = client_feet.y - previous.position.y;
@@ -608,6 +646,8 @@ pub fn movement_input_drain_in_region(
                     let dot = obs_dx * imp.x + obs_dy * imp.y + obs_dz * imp.z;
                     if dot > 0.0 {
                         let imp = state.pending_impulses.pop_front().expect("checked front");
+                        impulse_horiz_grace = (imp.x * imp.x + imp.z * imp.z).sqrt() + 0.5;
+                        impulse_up_grace = imp.y.max(0.0) + 0.4;
                         previous.velocity.x += imp.x;
                         previous.velocity.y += imp.y;
                         previous.velocity.z += imp.z;
@@ -635,23 +675,100 @@ pub fn movement_input_drain_in_region(
                     &physics.aabb,
                     collides,
                 );
-                let drift2 = simulated.position.distance_squared(&client_feet);
-                let client_penetrated_solid = collides(&physics.aabb.at(
-                    client_feet.x,
-                    client_feet.y,
-                    client_feet.z,
-                )) && !collides(&physics.aabb.at(
-                    simulated.position.x,
-                    simulated.position.y,
-                    simulated.position.z,
-                ));
 
-                if !client_penetrated_solid && drift2 <= ACCEPT_TOLERANCE_SQ {
+                let obs_dx = client_feet.x - server_pos.x;
+                let obs_dy = client_feet.y - server_pos.y;
+                let obs_dz = client_feet.z - server_pos.z;
+                let obs_horiz = (obs_dx * obs_dx + obs_dz * obs_dz).sqrt();
+
+                let grounded_at_client =
+                    collides(&physics.aabb.at(client_feet.x, client_feet.y - 0.05, client_feet.z));
+                if grounded_at_client
+                    || env.in_liquid
+                    || env.on_climbable
+                    || next_flying
+                    || is_spectator
+                    || impulse_up_grace > 0.0
+                    || obs_dy < -0.05
+                {
+                    state.airborne_ticks = 0;
+                } else if obs_dy >= -0.02 {
+                    state.airborne_ticks = state.airborne_ticks.saturating_add(1);
+                }
+
+                // PowerNukkitX 对齐的合法单步物理包络：覆盖步行/疾跑/冰面/流体/攀爬/创造飞行，同时拦截飞天与加速。
+                let speed_scale = env.speed_multiplier.max(1.0);
+                let max_horiz_step = if next_flying {
+                    (if allowed_sprinting { 1.85 } else { 1.35 }) * speed_scale
+                } else if env.in_liquid {
+                    0.75 * speed_scale
+                } else if env.on_climbable {
+                    0.70 * speed_scale
+                } else {
+                    let ice_boost = if env.surface_friction.is_some_and(|f| f > 0.7) {
+                        1.45
+                    } else {
+                        1.0
+                    };
+                    0.85 * ice_boost * speed_scale
+                } + impulse_horiz_grace;
+
+                let max_up_dy = if next_flying {
+                    0.85
+                } else if env.in_liquid || env.on_climbable {
+                    0.70
+                } else {
+                    0.72
+                } + impulse_up_grace;
+
+                // 仅对躯干/头部内缩包围盒做穿墙判定（旁观者豁免；不因墙角擦边或半砖台阶误判）。
+                let torso_box = |p: Position| Aabb {
+                    min_x: p.x + physics.aabb.min_x + SOLID_PENETRATION_INSET,
+                    min_y: p.y + physics.aabb.min_y + FOOT_STEP_CLEARANCE,
+                    min_z: p.z + physics.aabb.min_z + SOLID_PENETRATION_INSET,
+                    max_x: p.x + physics.aabb.max_x - SOLID_PENETRATION_INSET,
+                    max_y: (p.y + physics.aabb.max_y - 0.1).max(p.y + physics.aabb.min_y + FOOT_STEP_CLEARANCE + 0.05),
+                    max_z: p.z + physics.aabb.max_z - SOLID_PENETRATION_INSET,
+                };
+                let client_penetrated_solid = !is_spectator
+                    && !next_flying
+                    && collides(&torso_box(client_feet))
+                    && !collides(&torso_box(server_pos));
+
+                let unauthorized_hover = !can_fly
+                    && !next_flying
+                    && !env.in_liquid
+                    && !env.on_climbable
+                    && state.airborne_ticks > 20
+                    && obs_dy >= -0.02;
+
+                let out_of_envelope = obs_horiz > max_horiz_step || obs_dy > max_up_dy;
+                let drift2 = simulated.position.distance_squared(&client_feet);
+                let sim_diverged = !next_flying
+                    && !env.in_liquid
+                    && impulse_horiz_grace == 0.0
+                    && impulse_up_grace == 0.0
+                    && drift2 > ACCEPT_TOLERANCE_SQ;
+
+                let has_violation = client_claimed_illegal_flight
+                    || client_penetrated_solid
+                    || unauthorized_hover
+                    || out_of_envelope
+                    || sim_diverged;
+
+                if !has_violation {
                     state.consecutive_rewinds = 0;
+                    let cap = authority.tuning.max_displacement;
+                    let landed_vel = sc_entity::motion::Velocity::new(
+                        obs_dx.clamp(-cap, cap),
+                        obs_dy.clamp(-authority.tuning.terminal_velocity, cap),
+                        obs_dz.clamp(-cap, cap),
+                    );
+                    let on_ground = simulated.on_ground || grounded_at_client;
                     state.authoritative = Some(authoritative::MoveState {
                         position: client_feet,
-                        velocity: simulated.velocity,
-                        on_ground: simulated.on_ground,
+                        velocity: landed_vel,
+                        on_ground,
                     });
                     server_pos = client_feet;
                     rotation = Rotation::new(input.yaw, input.pitch, input.head_yaw);
@@ -659,14 +776,12 @@ pub fn movement_input_drain_in_region(
                     state.last_rotation = rotation;
                     apply_position(&client, server_pos);
 
-                    let on_ground = simulated.on_ground
-                        || collides(&physics.aabb.at(server_pos.x, server_pos.y - 0.02, server_pos.z));
                     if let Some(transform) = world.get_component::<Transform>(&entity) {
                         let mut tf = transform.inner.write();
                         tf.position = server_pos;
                         tf.rotation = rotation;
                         tf.on_ground = on_ground;
-                        tf.velocity = simulated.velocity;
+                        tf.velocity = landed_vel;
                     }
                     settle_player_fall(
                         world,
@@ -684,11 +799,19 @@ pub fn movement_input_drain_in_region(
                     continue;
                 }
 
+                // 出现违规/穿墙/超包络时，优先发平滑 Rewind；2-tick RTT 窗口内不重复累加纠偏计数。
+                let in_rewind_rtt_grace = state
+                    .last_rewind_tick
+                    .is_some_and(|t| input.tick > 0 && input.tick <= t.saturating_add(2));
+                if !in_rewind_rtt_grace {
+                    state.consecutive_rewinds = state.consecutive_rewinds.saturating_add(1);
+                }
+
                 if !client_penetrated_solid
                     && drift2 <= REWIND_ESCALATION_SQ
-                    && state.consecutive_rewinds < MAX_CONSECUTIVE_REWINDS
+                    && state.consecutive_rewinds <= MAX_CONSECUTIVE_REWINDS
                 {
-                    state.consecutive_rewinds = state.consecutive_rewinds.saturating_add(1);
+                    state.last_rewind_tick = Some(input.tick);
                     state.authoritative = Some(simulated);
                     server_pos = simulated.position;
                     rotation = Rotation::new(input.yaw, input.pitch, input.head_yaw);
@@ -719,11 +842,12 @@ pub fn movement_input_drain_in_region(
                         publisher,
                         entity_id.0,
                         &simulated,
+                        rotation,
                         &physics,
                         input.tick,
                     );
                     log::debug!(
-                        "[movement] rewind correction: entity={} tick={} simulated=({:.2},{:.2},{:.2}) reported=({:.2},{:.2},{:.2}) drift2={:.3}",
+                        "[movement] rewind correction: entity={} tick={} simulated=({:.2},{:.2},{:.2}) reported=({:.2},{:.2},{:.2}) drift2={:.3} env=({}, {}) hover={} fly_illegal={}",
                         entity_id.0,
                         input.tick,
                         simulated.position.x,
@@ -732,13 +856,18 @@ pub fn movement_input_drain_in_region(
                         client_feet.x,
                         client_feet.y,
                         client_feet.z,
-                        drift2
+                        drift2,
+                        out_of_envelope,
+                        sim_diverged,
+                        unauthorized_hover,
+                        client_claimed_illegal_flight
                     );
                     continue;
                 }
 
-                // 严重偏离或穿墙或连续 Rewind 未收敛：升级为硬重置 MovePlayer(Reset)。
+                // 穿墙、严重偏离或连续 Rewind 仍不收敛：升级为硬重置 MovePlayer(Reset)。
                 state.consecutive_rewinds = 0;
+                state.last_rewind_tick = None;
                 state.authoritative = Some(simulated);
                 rotation = Rotation::new(input.yaw, input.pitch, input.head_yaw);
                 push_reset(
@@ -913,8 +1042,9 @@ pub fn movement_input_drain_in_region(
                 publisher,
             );
         }
-        // Swimming state machine and component resolution:
-        let immersion = detect_immersion(&world_manager, &world_id, &server_pos, physics.aabb.max_y);
+        // Swimming state machine and component resolution (supports both water and lava immersion):
+        let immersion =
+            detect_liquid_immersion(&world_manager, &world_id, &server_pos, physics.aabb.max_y);
         let req_start = inputs.iter().any(|i| i.start_swimming);
         let req_stop = inputs.iter().any(|i| i.stop_swimming);
         let can_stand = has_headroom(&world_manager, &world_id, &server_pos, |m, id, box_| {
@@ -980,6 +1110,7 @@ fn push_rewind_correction(
     publisher: &mut IntentPublisher<'_>,
     entity_id: u64,
     simulated: &authoritative::MoveState,
+    rotation: Rotation,
     physics: &PhysicsBody,
     tick: u64,
 ) {
@@ -992,6 +1123,8 @@ fn push_rewind_correction(
         delta_x: simulated.velocity.x,
         delta_y: simulated.velocity.y,
         delta_z: simulated.velocity.z,
+        rotation_x: rotation.pitch,
+        rotation_z: rotation.yaw,
         on_ground: simulated.on_ground,
         tick,
     });
@@ -1022,6 +1155,25 @@ fn player_can_fly(
         {
             return true;
         }
+    }
+    false
+}
+
+/// 查询玩家首帧时的初始飞行状态（旁观者恒飞；或已在 `AdventureSettingsType::Flying` / `PhysicsBody.flying`）。
+fn player_initial_flying(
+    world: &World,
+    entity: &EntityId,
+    client: &MinecraftClient,
+    physics: &PhysicsBody,
+) -> bool {
+    if physics.flying || client.data.read().gamemode.is_spectator() {
+        return true;
+    }
+    if let Some(settings) =
+        world.get_component::<sc_entity::player::adventure_settings::AdventureSettings>(entity)
+    {
+        use sc_entity::player::adventure_settings::AdventureSettingsType;
+        return settings.get(&AdventureSettingsType::Flying);
     }
     false
 }
@@ -2060,7 +2212,7 @@ mod tests {
                 },
                 32,
             );
-            // Tick 5 spends the 1.05 tick budget down to 0.05.
+            // Tick 5 and Tick 6 spend the 2.0 tick budget down to 0.0.
             st.push_input(
                 PlayerInput {
                     feet_x: 0.2,
@@ -2071,13 +2223,23 @@ mod tests {
                 },
                 32,
             );
-            // Excess burst tick 6 in the same tick exceeds budget and must be held back.
             st.push_input(
                 PlayerInput {
-                    feet_x: 0.6,
+                    feet_x: 0.4,
                     feet_y: 64.0,
                     feet_z: 0.0,
                     tick: 6,
+                    ..Default::default()
+                },
+                32,
+            );
+            // Excess burst tick 7 in the same tick exceeds budget and must be held back.
+            st.push_input(
+                PlayerInput {
+                    feet_x: 0.8,
+                    feet_y: 64.0,
+                    feet_z: 0.0,
+                    tick: 7,
                     ..Default::default()
                 },
                 32,
@@ -2095,11 +2257,11 @@ mod tests {
             .read()
             .last_position
             .unwrap();
-        assert_eq!(pos_after_rate_limit.x, 0.2, "rate-limited burst must not advance");
+        assert_eq!(pos_after_rate_limit.x, 0.4, "rate-limited burst must not advance");
         let intents = drain_test_intents(&world);
         assert!(intents.iter().any(|i| matches!(
             i,
-            crate::net::NetworkIntent::CorrectMovePrediction(p) if p.tick == 6
+            crate::net::NetworkIntent::CorrectMovePrediction(p) if p.tick == 7
         )));
 
         // Knockback pending impulse grace: client moves +0.8 in +X right after impulse.
@@ -2110,10 +2272,10 @@ mod tests {
             st.tick_budget = 10.0;
             st.push_input(
                 PlayerInput {
-                    feet_x: 1.0,
+                    feet_x: 1.2,
                     feet_y: 64.35,
                     feet_z: 0.0,
-                    tick: 7,
+                    tick: 8,
                     ..Default::default()
                 },
                 32,
@@ -2319,6 +2481,176 @@ mod tests {
                 crate::net::NetworkIntent::SetEntityMotion(m) if m.entity_id == 502
             )),
             "non-player entity velocity change should still broadcast SetEntityMotion"
+        );
+    }
+
+    #[test]
+    fn creative_flight_and_wall_graze_do_not_false_rewind_while_hover_does() {
+        use sc_world::chunk::BlockRuntimeId;
+
+        let (world, world_id) = setup_movement_test_world("mv_pnx");
+        // Seed chunk (0,0) with ground at y=63 and a solid wall at x=2, y=64..65, z=0.
+        {
+            let manager = world.get_resource::<MinecraftWorldManager>().unwrap();
+            let mc_world = manager.get_world(&world_id).unwrap();
+            let dim = mc_world.storage_dimension_id();
+            let key = ChunkKey::new(dim, ChunkPosition::new(0, 0));
+            let col = mc_world.chunk_provider.insert_empty_chunk(key, -64, 320).unwrap();
+            let mut guard = col.write();
+            for x in 0..16_u8 {
+                for z in 0..16_u8 {
+                    guard.set_block_at(0, x, 63, z, BlockRuntimeId(1));
+                }
+            }
+            guard.set_block_at(0, 2, 64, 0, BlockRuntimeId(1));
+            guard.set_block_at(0, 2, 65, 0, BlockRuntimeId(1));
+        }
+
+        // 1. Creative flying horizontal + sprint-flying must not trigger rewind/reset.
+        let flyer = spawn_movement_test_player(
+            &world,
+            &world_id,
+            601,
+            Position::new(0.5, 80.0, 0.5),
+            sc_utils::game::gamemode::Gamemode::Creative,
+        );
+        {
+            let pm = world.get_component::<PlayerMovement>(&flyer).unwrap();
+            let mut st = pm.state.write();
+            st.push_input(
+                PlayerInput {
+                    feet_x: 0.5,
+                    feet_y: 80.0,
+                    feet_z: 0.5,
+                    tick: 1,
+                    ..Default::default()
+                },
+                32,
+            );
+            for i in 1..=10u64 {
+                st.push_input(
+                    PlayerInput {
+                        feet_x: 0.5,
+                        feet_y: 80.0 + i as f32 * 0.42,
+                        feet_z: 0.5 + i as f32 * 0.95,
+                        move_z: 1.0,
+                        sprinting: true,
+                        start_flying: i == 1,
+                        flying: i == 1,
+                        want_up: true,
+                        tick: i + 1,
+                        ..Default::default()
+                    },
+                    32,
+                );
+            }
+        }
+        {
+            let mut outbox = world.get_resource_mut::<NetworkOutbox>().unwrap();
+            let mut pub_ = IntentPublisher::new(&mut outbox).with_world(&world);
+            movement_input_drain_in_region(&world, None, &mut pub_);
+        }
+        let intents = drain_test_intents(&world);
+        assert!(
+            !intents.iter().any(|i| matches!(
+                i,
+                crate::net::NetworkIntent::CorrectMovePrediction(_)
+                    | crate::net::NetworkIntent::MovePlayer(MovePlayer {
+                        mode: PlayerMoveMode::Reset,
+                        ..
+                    })
+            )),
+            "legitimate Creative flight must never trigger rewind or reset"
+        );
+
+        // 2. Survival player grazing within 0.05 blocks of wall corner at x=1.72 (aabb max_x=2.02)
+        // must not trigger torso-penetration reset.
+        let walker = spawn_movement_test_player(
+            &world,
+            &world_id,
+            602,
+            Position::new(1.65, 64.0, 0.5),
+            sc_utils::game::gamemode::Gamemode::Survival,
+        );
+        {
+            let pm = world.get_component::<PlayerMovement>(&walker).unwrap();
+            let mut st = pm.state.write();
+            st.push_input(
+                PlayerInput {
+                    feet_x: 1.65,
+                    feet_y: 64.0,
+                    feet_z: 0.5,
+                    tick: 1,
+                    ..Default::default()
+                },
+                16,
+            );
+            st.push_input(
+                PlayerInput {
+                    feet_x: 1.72,
+                    feet_y: 64.0,
+                    feet_z: 0.5,
+                    yaw: -90.0,
+                    move_z: 1.0,
+                    tick: 2,
+                    ..Default::default()
+                },
+                16,
+            );
+        }
+        {
+            let mut outbox = world.get_resource_mut::<NetworkOutbox>().unwrap();
+            let mut pub_ = IntentPublisher::new(&mut outbox).with_world(&world);
+            movement_input_drain_in_region(&world, None, &mut pub_);
+        }
+        let intents = drain_test_intents(&world);
+        assert!(
+            !intents.iter().any(|i| matches!(
+                i,
+                crate::net::NetworkIntent::MovePlayer(MovePlayer {
+                    mode: PlayerMoveMode::Reset,
+                    ..
+                })
+            )),
+            "minor wall grazing must not emit MovePlayer(Reset)"
+        );
+
+        // 3. Survival player hovering in mid-air for > 20 ticks without downward motion triggers Rewind.
+        let hoverer = spawn_movement_test_player(
+            &world,
+            &world_id,
+            603,
+            Position::new(8.0, 90.0, 8.0),
+            sc_utils::game::gamemode::Gamemode::Survival,
+        );
+        {
+            let pm = world.get_component::<PlayerMovement>(&hoverer).unwrap();
+            let mut st = pm.state.write();
+            for tick in 1..=23u64 {
+                st.push_input(
+                    PlayerInput {
+                        feet_x: 8.0,
+                        feet_y: 90.0,
+                        feet_z: 8.0,
+                        tick,
+                        ..Default::default()
+                    },
+                    32,
+                );
+            }
+        }
+        {
+            let mut outbox = world.get_resource_mut::<NetworkOutbox>().unwrap();
+            let mut pub_ = IntentPublisher::new(&mut outbox).with_world(&world);
+            movement_input_drain_in_region(&world, None, &mut pub_);
+        }
+        let intents = drain_test_intents(&world);
+        assert!(
+            intents.iter().any(|i| matches!(
+                i,
+                crate::net::NetworkIntent::CorrectMovePrediction(_)
+            )),
+            "sustained survival air-hover must trigger CorrectMovePrediction"
         );
     }
 }

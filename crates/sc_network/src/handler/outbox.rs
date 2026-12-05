@@ -419,6 +419,8 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                 delta_x,
                 delta_y,
                 delta_z,
+                rotation_x,
+                rotation_z,
                 on_ground,
                 tick,
             }) => {
@@ -441,8 +443,8 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
                             delta_x,
                             delta_y,
                             delta_z,
-                            vehicle_rotation_x: 0.0,
-                            vehicle_rotation_z: 0.0,
+                            vehicle_rotation_x: rotation_x,
+                            vehicle_rotation_z: rotation_z,
                             vehicle_angular_velocity: None,
                             on_ground,
                             tick,
@@ -2667,6 +2669,8 @@ mod tests {
             delta_x: 0.0,
             delta_y: -0.08,
             delta_z: 0.0,
+            rotation_x: -10.0,
+            rotation_z: 45.0,
             on_ground: false,
             tick: 12,
         });

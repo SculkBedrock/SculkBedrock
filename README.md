@@ -18,6 +18,9 @@
     <a href="LICENSE">
       <img src="https://img.shields.io/github/license/sculkbedrock/sculkbedrock?style=flat-square" alt="GitHub License">
     </a>
+    <a href="#-feedback--contact">
+      <img src="https://img.shields.io/badge/QQ%20Group-1138993589-12B7F5?style=flat-square&logo=tencent-qq&logoColor=white" alt="QQ Group">
+    </a>
     <a href="https://app.codacy.com/gh/SculkBedrock/SculkBedrock/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade">
       <img src="https://app.codacy.com/project/badge/Grade/83187f62d59b4e8fa88455021ea2fe5a" alt="Codacy Badge">
     </a>
@@ -28,8 +31,8 @@
     <a href="#-features">Features</a> •
     <a href="#-getting-started">Getting Started</a> •
     <a href="#-current-progress">Progress</a> •
-    <a href="DOCS.md">Developer Docs</a> •
-    <a href="#-special-thanks">Thanks</a>
+    <a href="#-special-thanks">Thanks</a> •
+    <a href="#-feedback--contact">Feedback & Contact</a>
   </p>
 </div>
 
@@ -48,9 +51,6 @@ Built around an **ECS architecture**, **data-driven definitions**, **hot-loading
 >
 > Due to the **long development timeline, the author's own skill level, and school commitments**, this project may have **architectural or logic flaws**. PRs and issues to improve and fix them are very welcome!
 
-> [!TIP]
-> 📚 **Want to dive deeper?** Check out the detailed architecture and capability guide in [DOCS.md](DOCS.md).
-
 ---
 
 ## 🎶 Features
@@ -61,7 +61,7 @@ Built around an **ECS architecture**, **data-driven definitions**, **hot-loading
 | **📦 Version Packs**                  | Switch server game versions effortlessly via `.scver` version packs without downloading separate server binaries. Customize game data freely.                                                                          |
 | **🧱 Data-Driven Blocks & Items**     | Compatible with official MCBE **data-driven** formats, plus a dedicated **Block JSON** format.                                                                                                                         |
 | **🌿 Vanilla Gameplay**               | Strives to support vanilla mechanics as closely as possible for a near-vanilla experience.                                                                                                                             |
-| **⚡ Multi-Threaded Chunk Pipeline**  | Ultra-fast chunk generation pipeline reaching up to **606.8 CPS**\* *(vs. PumpkinMC's 328.9 CPS — 1.84× faster)*.                                                                                                      |
+| **⚡ Multi-Threaded Chunk Pipeline**  | Ultra-fast chunk generation pipeline reaching up to **741.3 CPS**.                                                                                                                                                     |
 | **🧵 Native Async & Multi-Threading** | Network I/O and game logic execute concurrently through the scheduler for smooth tick pacing.                                                                                                                          |
 | **📡 Intent-Based Networking**        | Decouples gameplay logic from wire/protocol handling via intents, preventing cross-layer interference.                                                                                                                 |
 | **🔌 MCBE Addon Compatibility**       | Built-in **Molang** and **JavaScript** interpreters for running official MCBE addons, with potential future support for **Minecraft: China Edition** Python plugins.                                                   |
@@ -70,7 +70,7 @@ Built around an **ECS architecture**, **data-driven definitions**, **hot-loading
 
 > <sup>\* The chunk generation system does not yet implement all planned features; throughput may decrease once feature-complete.</sup><br>
 > <sup>\* Benchmark measured on an Apple M6 chip and does not represent its ultimate generation speed.</sup><br>
-> <sup>\* Test condition: 6 threads, full generation of 317 chunks.</sup>
+> <sup>\* Test condition: 11 threads, full generation of 317 chunks.</sup>
 
 ---
 
@@ -146,33 +146,36 @@ cargo build -p sc_bootstrap
 
 </details>
 
-For full module-by-module status and technical architecture details, please refer to [DOCS.md](DOCS.md).
-
 ---
 
 ## 🙏 Special Thanks
 
 Thanks to the following open-source projects for reference and inspiration on protocols, storage, worldgen, and server architecture *(in no particular order)*:
 
-| Project | License | Notes |
-| :--- | :--- | :--- |
-| [CloudburstMC/Nukkit](https://github.com/CloudburstMC/Nukkit) | `GPL-3.0` | — |
-| [PowerNukkit/PowerNukkit](https://github.com/PowerNukkit/PowerNukkit) | `GPL-3.0` | — |
-| [PowerNukkitX/PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX) | `LGPL-3.0` | — |
-| [pmmp/PocketMine-MP](https://github.com/pmmp/PocketMine-MP) | `LGPL-3.0` | — |
-| [JSPrismarine/JSPrismarine](https://github.com/JSPrismarine/JSPrismarine) | `MPL-2.0` / `MIT` | — |
-| [NetrexMC](https://github.com/NetrexMC) | `Apache-2.0` | `rak-rs` & `binary-utils` |
-| [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) | `GPL-3.0` | World generator |
-| [bevyengine/bevy](https://github.com/bevyengine/bevy) | `MIT` / `Apache-2.0` | — |
+| Project                                                                   | License              | Notes                     |
+|:--------------------------------------------------------------------------|:---------------------|:--------------------------|
+| [CloudburstMC/Nukkit](https://github.com/CloudburstMC/Nukkit)             | `GPL-3.0`            | —                         |
+| [PowerNukkit/PowerNukkit](https://github.com/PowerNukkit/PowerNukkit)     | `GPL-3.0`            | —                         |
+| [PowerNukkitX/PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX) | `LGPL-3.0`           | —                         |
+| [pmmp/PocketMine-MP](https://github.com/pmmp/PocketMine-MP)               | `LGPL-3.0`           | —                         |
+| [JSPrismarine/JSPrismarine](https://github.com/JSPrismarine/JSPrismarine) | `MPL-2.0` / `MIT`    | —                         |
+| [NetrexMC](https://github.com/NetrexMC)                                   | `Apache-2.0`         | `rak-rs` & `binary-utils` |
+| [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin)               | `GPL-3.0`            | World generator           |
+| [bevyengine/bevy](https://github.com/bevyengine/bevy)                     | `MIT` / `Apache-2.0` | —                         |
 
 ---
 
-## 👉 Feedback
+## 👉 Feedback & Contact
 
 Bug reports and suggestions are always welcome! When opening an issue, please include:
 
 - Version-pack identity & protocol version
 - Relevant logs and reproduction steps
+
+**Contact & Community:**
+
+- Maintainer Email: **<1069743308@qq.com>**
+- Development QQ Group: **1138993589**
 
 > [!CAUTION]
 > **Never** paste login tokens from logs into public issues or discussions.

@@ -49,13 +49,20 @@ pub fn is_water_fluid_name(name: &str) -> bool {
     )
 }
 
-/// 探测指定坐标的世界方块（包含 Layer 0 与 Layer 1 含水）是否为水。
-pub fn is_water_block_at(
+/// 检查方块名称是否属于允许流体游动/上浮的液体（水体与熔岩）。
+#[inline]
+pub fn is_swim_fluid_name(name: &str) -> bool {
+    is_water_fluid_name(name) || matches!(name, "minecraft:lava" | "minecraft:flowing_lava")
+}
+
+/// 探测指定坐标的世界方块（包含 Layer 0 与 Layer 1 含水）是否为指定流体谓词。
+fn is_matching_fluid_at(
     world_manager: &MinecraftWorldManager,
     world_id: &MinecraftWorldId,
     bx: i32,
     by: i32,
     bz: i32,
+    pred: impl Fn(&str) -> bool,
 ) -> bool {
     let Some(minecraft_world) = world_manager.get_world(world_id) else {
         return false;
@@ -71,10 +78,7 @@ pub fn is_water_block_at(
 
     let dict = BlockStateDictionary::global();
     let is_fluid = |id: Option<sc_world::chunk::BlockRuntimeId>| {
-        id.is_some_and(|id| {
-            dict.get(id.0)
-                .is_some_and(|entry| is_water_fluid_name(&entry.name))
-        })
+        id.is_some_and(|id| dict.get(id.0).is_some_and(|entry| pred(&entry.name)))
     };
 
     let b0 = chunk.block_at_layer(0, lx, by, lz);
@@ -82,7 +86,18 @@ pub fn is_water_block_at(
     is_fluid(b0) || is_fluid(b1)
 }
 
-/// 探测实体在当前位置的流体浸润深度。
+/// 探测指定坐标的世界方块（包含 Layer 0 与 Layer 1 含水）是否为水。
+pub fn is_water_block_at(
+    world_manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool {
+    is_matching_fluid_at(world_manager, world_id, bx, by, bz, is_water_fluid_name)
+}
+
+/// 探测实体在当前位置的流体浸润深度（仅水体，兼容既有测试与接口）。
 ///
 /// - `feet`: 脚底 `y = pos.y`
 /// - `torso`: 躯干 `y = pos.y + 0.4 * height`
@@ -93,6 +108,26 @@ pub fn detect_immersion(
     pos: &Position,
     height: f32,
 ) -> ImmersionDepth {
+    detect_immersion_with_pred(world_manager, world_id, pos, height, is_water_fluid_name)
+}
+
+/// 探测实体在任意可游动流体（含水体与熔岩）中的浸润深度。
+pub fn detect_liquid_immersion(
+    world_manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    pos: &Position,
+    height: f32,
+) -> ImmersionDepth {
+    detect_immersion_with_pred(world_manager, world_id, pos, height, is_swim_fluid_name)
+}
+
+fn detect_immersion_with_pred(
+    world_manager: &MinecraftWorldManager,
+    world_id: &MinecraftWorldId,
+    pos: &Position,
+    height: f32,
+    pred: fn(&str) -> bool,
+) -> ImmersionDepth {
     let bx = pos.x.floor() as i32;
     let bz = pos.z.floor() as i32;
 
@@ -100,18 +135,18 @@ pub fn detect_immersion(
     let torso_y = (pos.y + 0.4 * height).floor() as i32;
     let head_y = (pos.y + 0.8 * height).floor() as i32;
 
-    let head_in_water = is_water_block_at(world_manager, world_id, bx, head_y, bz);
-    if head_in_water {
+    let head_in_fluid = is_matching_fluid_at(world_manager, world_id, bx, head_y, bz, pred);
+    if head_in_fluid {
         return ImmersionDepth::Submerged;
     }
 
-    let torso_in_water = is_water_block_at(world_manager, world_id, bx, torso_y, bz);
-    if torso_in_water {
+    let torso_in_fluid = is_matching_fluid_at(world_manager, world_id, bx, torso_y, bz, pred);
+    if torso_in_fluid {
         return ImmersionDepth::Torso;
     }
 
-    let feet_in_water = is_water_block_at(world_manager, world_id, bx, feet_y, bz);
-    if feet_in_water {
+    let feet_in_fluid = is_matching_fluid_at(world_manager, world_id, bx, feet_y, bz, pred);
+    if feet_in_fluid {
         return ImmersionDepth::FeetOnly;
     }
 

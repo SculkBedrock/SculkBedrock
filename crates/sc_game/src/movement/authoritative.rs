@@ -27,10 +27,14 @@ pub struct MoveTuning {
     ///
     /// Gravity applied per tick to the vertical velocity.
     pub gravity: f32,
-    /// 空气/竖直阻力。
+    /// 空气竖直阻力（原版 `0.98`）。
     ///
-    /// Air drag (also applied to vertical velocity).
+    /// Vertical air drag (vanilla `0.98`).
     pub air_drag: f32,
+    /// 空气水平阻力（原版 `0.91`）。
+    ///
+    /// Horizontal air drag (vanilla `0.91`).
+    pub horizontal_air_drag: f32,
     /// 地面水平摩擦（原版 `0.6 * 0.91`）。
     ///
     /// Ground horizontal friction (vanilla `0.6 * 0.91`).
@@ -47,15 +51,23 @@ pub struct MoveTuning {
     ///
     /// Sneak acceleration multiplier.
     pub sneak_multiplier: f32,
-    /// 空中加速度。
+    /// 空中水平加速度（原版 `0.02`）。
     ///
-    /// Air acceleration.
+    /// Horizontal air acceleration (vanilla `0.02`).
     pub air_accel: f32,
+    /// 飞行水平加速度（对齐 Bedrock 创造飞行 `flySpeed = 0.05` 稳态约 `0.48..0.96` 格/tick）。
+    ///
+    /// Horizontal flight acceleration.
+    pub fly_accel: f32,
+    /// 飞行水平阻力。
+    ///
+    /// Horizontal flight drag.
+    pub fly_drag: f32,
     /// 起跳初速度。
     ///
     /// Initial jump velocity.
     pub jump_velocity: f32,
-    /// 飞行时的竖直速度。
+    /// 飞行时的竖直速度（对齐 Bedrock 创造升降约 `0.42` 格/tick）。
     ///
     /// Vertical speed while flying.
     pub fly_vertical_speed: f32,
@@ -75,13 +87,13 @@ pub struct MoveTuning {
     ///
     /// Vertical gravity inside fluids.
     pub liquid_gravity: f32,
-    /// 流体中按跳跃上浮的竖直推力。
+    /// 流体中按跳跃上浮的竖直推力（施加于阻力之后以保证岩浆/水中净上浮为正）。
     ///
     /// Buoyant upward impulse when holding jump inside fluids.
     pub liquid_buoyancy: f32,
-    /// 单 tick 单轴位移上限（防御性：任何推演都不该一步跨过一格）。
+    /// 单 tick 单轴位移上限（防御性；覆盖疾飞与击退）。
     ///
-    /// Per-axis displacement cap per tick (defensive: never step over a block).
+    /// Per-axis displacement cap per tick.
     pub max_displacement: f32,
 }
 
@@ -90,19 +102,22 @@ impl Default for MoveTuning {
         Self {
             gravity: 0.08,
             air_drag: 0.98,
+            horizontal_air_drag: 0.91,
             ground_friction: 0.6 * 0.91,
             walk_accel: 0.1,
             sprint_multiplier: 1.3,
             sneak_multiplier: 0.3,
             air_accel: 0.02,
+            fly_accel: 0.12,
+            fly_drag: 0.8,
             jump_velocity: 0.42,
-            fly_vertical_speed: 0.15,
+            fly_vertical_speed: 0.42,
             terminal_velocity: 3.92,
             step_height: 0.6,
             climb_speed: 0.2,
             liquid_gravity: 0.02,
-            liquid_buoyancy: 0.04,
-            max_displacement: 1.0,
+            liquid_buoyancy: 0.06,
+            max_displacement: 1.6,
         }
     }
 }
@@ -255,9 +270,10 @@ impl MoveCommand {
 #[inline]
 pub fn wish_direction(cmd: &MoveCommand) -> (f32, f32) {
     let (sin_yaw, cos_yaw) = cmd.yaw.to_radians().sin_cos();
-    // 原版约定：yaw 0 面向 +Z，forward = (-sin, cos)。
-    let world_x = cmd.move_x * cos_yaw - cmd.move_z * sin_yaw;
-    let world_z = cmd.move_z * cos_yaw + cmd.move_x * sin_yaw;
+    // Bedrock 约定：yaw 0 面向 +Z（南），Forward = (-sin, cos)，
+    // PlayerAuthInput.move_vector_x 为 +1=右(D) / -1=左(A)，Right = (-cos, -sin)。
+    let world_x = -cmd.move_x * cos_yaw - cmd.move_z * sin_yaw;
+    let world_z = cmd.move_z * cos_yaw - cmd.move_x * sin_yaw;
     let len_sq = world_x * world_x + world_z * world_z;
     if len_sq > 1.0 {
         let len = len_sq.sqrt();
@@ -297,23 +313,30 @@ pub fn simulate_with_env(
 
     let (wish_x, wish_z) = wish_direction(cmd);
 
-    // 1. 水平加速度（陆地/空中/流体、地面滑度、疾跑、潜行与方块速度乘子）。
-    let mut accel = if env.in_liquid && !cmd.flying {
-        if env.swimming {
+    // 1. 水平加速度（飞行 / 流体 / 地面 / 空中；顺序对齐原版：先加速再位移，最后施加摩擦阻力）。
+    let mut accel = if cmd.flying {
+        let fly_sprint = if cmd.sprinting { 2.0 } else { 1.0 };
+        tuning.fly_accel * fly_sprint
+    } else if env.in_liquid {
+        let mut base = if env.swimming {
             tuning.air_accel * 1.5
         } else {
             tuning.air_accel
+        };
+        if cmd.sprinting {
+            base *= tuning.sprint_multiplier;
         }
+        base
     } else if on_ground {
         let friction_scale = match env.surface_friction {
-            Some(f) if !cmd.flying => (0.6 / f.clamp(0.05, 0.99)).powi(3).clamp(0.15, 2.5),
-            _ => 1.0,
+            Some(f) => (0.6 / f.clamp(0.05, 0.99)).powi(3).clamp(0.15, 2.5),
+            None => 1.0,
         };
         tuning.walk_accel * friction_scale
     } else {
         tuning.air_accel
     };
-    if cmd.sprinting {
+    if !cmd.flying && !env.in_liquid && cmd.sprinting {
         accel *= tuning.sprint_multiplier;
     }
     if cmd.sneaking {
@@ -329,7 +352,7 @@ pub fn simulate_with_env(
         velocity.z += env.liquid_flow.2.clamp(-0.15, 0.15);
     }
 
-    // 2. 竖直：飞行 / 流体上浮 / 攀爬 / 跳跃。重力在**移动之后**施加。
+    // 2. 竖直：飞行 / 跳跃（含疾跑起跳水平冲量）/ 攀爬。
     if cmd.flying {
         velocity.y = if cmd.jumping {
             tuning.fly_vertical_speed
@@ -339,12 +362,7 @@ pub fn simulate_with_env(
             0.0
         };
         on_ground = false;
-    } else if env.in_liquid {
-        if cmd.jumping {
-            velocity.y = (velocity.y + tuning.liquid_buoyancy).min(0.3);
-            on_ground = false;
-        }
-    } else if env.on_climbable {
+    } else if env.on_climbable && !env.in_liquid {
         if cmd.jumping {
             velocity.y = tuning.climb_speed;
         } else if cmd.sneaking {
@@ -352,32 +370,22 @@ pub fn simulate_with_env(
         } else if velocity.y < -0.15 {
             velocity.y = -0.15;
         }
-    } else if cmd.jumping && on_ground && !env.blocks_jump {
+    } else if !env.in_liquid && cmd.jumping && on_ground && !env.blocks_jump {
         velocity.y = tuning.jump_velocity;
         on_ground = false;
+        if cmd.sprinting {
+            let (sin_yaw, cos_yaw) = cmd.yaw.to_radians().sin_cos();
+            velocity.x += -sin_yaw * 0.2;
+            velocity.z += cos_yaw * 0.2;
+        }
     }
 
-    // 3. 水平与流体阻力。
-    let h_drag = if env.in_liquid && !cmd.flying {
-        env.liquid_drag.clamp(0.1, 0.99)
-    } else if on_ground && !cmd.flying {
-        env.surface_friction
-            .map_or(tuning.ground_friction, |f| f.clamp(0.0, 0.99) * 0.91)
-    } else {
-        tuning.air_drag
-    };
-    velocity.x *= h_drag;
-    velocity.z *= h_drag;
-    if env.in_liquid && !cmd.flying {
-        velocity.y *= env.liquid_drag.clamp(0.1, 0.99);
-    }
-
-    // 4. 单轴位移上限（防御性；正常推演不会触及）。
+    // 3. 单轴位移上限（防御性）。
     let cap = tuning.max_displacement;
     velocity.x = velocity.x.clamp(-cap, cap);
     velocity.z = velocity.z.clamp(-cap, cap);
 
-    // 5. 分轴扫掠：先竖直（落地/反弹/顶头），再水平（潜行防坠 + 撞墙 + 台阶迈步）。
+    // 4. 分轴扫掠：先竖直（落地/反弹/顶头），再水平（潜行防坠 + 撞墙 + 台阶迈步）。
     if velocity.y != 0.0 {
         let probe = aabb.at(position.x, position.y + velocity.y, position.z);
         if collides(&probe) {
@@ -473,14 +481,32 @@ pub fn simulate_with_env(
     move_axis(&mut position, &mut velocity, 0);
     move_axis(&mut position, &mut velocity, 1);
 
-    // 6. 重力与终端速度（作用于下一 tick；攀爬时不施加重重力下滑）。
+    // 5. 位移后施加水平摩擦/流体阻尼与重力（对齐 Bedrock/Java travel() 顺序）。
+    let h_drag = if cmd.flying {
+        tuning.fly_drag
+    } else if env.in_liquid {
+        env.liquid_drag.clamp(0.1, 0.99)
+    } else if on_ground {
+        env.surface_friction
+            .map_or(tuning.ground_friction, |f| f.clamp(0.0, 0.99) * 0.91)
+    } else {
+        tuning.horizontal_air_drag
+    };
+    velocity.x *= h_drag;
+    velocity.z *= h_drag;
+
     if !cmd.flying && !env.on_climbable {
-        let gravity = if env.in_liquid {
-            tuning.liquid_gravity
+        if env.in_liquid {
+            let v_drag = env.liquid_drag.clamp(0.1, 0.99);
+            velocity.y = velocity.y * v_drag - tuning.liquid_gravity;
+            if cmd.jumping {
+                // 浮力加在阻力之后：水(0.8)和岩浆(0.5)按跳跃都能产生正的净上浮速度，不再被 0.5*0.04-0.02=0 抵消。
+                velocity.y = (velocity.y + tuning.liquid_buoyancy).min(0.28);
+                on_ground = false;
+            }
         } else {
-            tuning.gravity
-        };
-        velocity.y = (velocity.y - gravity) * tuning.air_drag;
+            velocity.y = (velocity.y - tuning.gravity) * tuning.air_drag;
+        }
         if velocity.y < -tuning.terminal_velocity {
             velocity.y = -tuning.terminal_velocity;
         }
@@ -752,5 +778,67 @@ mod tests {
             wet = simulate_with_env(&wet, &swim_up, &tuning, &water_env, &aabb, |_| false);
         }
         assert!(wet.position.y > 5.0, "jumping in water must float upward");
+    }
+
+    #[test]
+    fn strafe_right_moves_west_when_facing_south() {
+        let cmd_right = MoveCommand::new(1.0, 0.0, 0.0, false, false, false, false);
+        let (wx, wz) = wish_direction(&cmd_right);
+        assert!(wx < -0.99 && wz.abs() < 1e-5, "D (+1) facing +Z must strafe West (-X), got ({wx}, {wz})");
+
+        let cmd_left = MoveCommand::new(-1.0, 0.0, 0.0, false, false, false, false);
+        let (lx, lz) = wish_direction(&cmd_left);
+        assert!(lx > 0.99 && lz.abs() < 1e-5, "A (-1) facing +Z must strafe East (+X), got ({lx}, {lz})");
+    }
+
+    #[test]
+    fn creative_flying_matches_vanilla_horizontal_and_vertical_speed() {
+        let tuning = MoveTuning::default();
+        let aabb = boxed();
+        let mut state = MoveState {
+            position: Position::new(0.0, 20.0, 0.0),
+            velocity: Velocity::default(),
+            on_ground: false,
+        };
+        let cmd = MoveCommand::new(0.0, 1.0, 0.0, true, false, true, true);
+        for _ in 0..10 {
+            state = simulate(&state, &cmd, &tuning, &aabb, |_| false);
+        }
+        assert!(
+            state.position.y > 24.0,
+            "creative flying upward must ascend near 0.42/tick, y={}",
+            state.position.y
+        );
+        assert!(
+            state.position.z > 5.0,
+            "sprint flying forward must cover >0.5 blocks/tick without clamping to walk speed, z={}",
+            state.position.z
+        );
+    }
+
+    #[test]
+    fn lava_swimming_produces_net_upward_buoyancy() {
+        let tuning = MoveTuning::default();
+        let aabb = boxed();
+        let lava_env = MoveEnv {
+            in_liquid: true,
+            liquid_drag: 0.5,
+            ..Default::default()
+        };
+        let mut state = MoveState {
+            position: Position::new(0.0, 10.0, 0.0),
+            velocity: Velocity::default(),
+            on_ground: false,
+        };
+        let swim_up = MoveCommand::new(0.0, 1.0, 0.0, true, false, false, false);
+        for _ in 0..15 {
+            state = simulate_with_env(&state, &swim_up, &tuning, &lava_env, &aabb, |_| false);
+        }
+        assert!(
+            state.position.y > 10.3,
+            "holding jump in lava must float upward instead of stalling at 0, y={}",
+            state.position.y
+        );
+        assert!(state.position.z > 0.2, "forward swim in lava must advance");
     }
 }

@@ -18,6 +18,9 @@
     <a href="LICENSE">
       <img src="https://img.shields.io/github/license/sculkbedrock/sculkbedrock?style=flat-square" alt="GitHub License">
     </a>
+    <a href="#-反馈与联系">
+      <img src="https://img.shields.io/badge/QQ%E7%BE%A4-1138993589-12B7F5?style=flat-square&logo=tencent-qq&logoColor=white" alt="QQ 群">
+    </a>
     <a href="https://app.codacy.com/gh/SculkBedrock/SculkBedrock/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade">
       <img src="https://app.codacy.com/project/badge/Grade/83187f62d59b4e8fa88455021ea2fe5a" alt="Codacy Badge">
     </a>
@@ -28,8 +31,8 @@
     <a href="#-特性">特性</a> •
     <a href="#-开始使用">开始使用</a> •
     <a href="#-当前项目进度">项目进度</a> •
-    <a href="DOCS_zh_CN.md">开发者文档</a> •
-    <a href="#-特别鸣谢">特别鸣谢</a>
+    <a href="#-特别鸣谢">特别鸣谢</a> •
+    <a href="#-反馈与联系">反馈与联系</a>
   </p>
 </div>
 
@@ -48,9 +51,6 @@
 >
 > 由于**项目开发时间跨度较大、作者自身水平问题及学业繁杂**，本项目可能有**部分架构设计 / 逻辑存在缺陷**，欢迎提交 PR 或 Issue 进行修正！
 
-> [!TIP]
-> 📚 **想深入了解架构细节？** 请查阅开发者文档 [DOCS_zh_CN.md](DOCS_zh_CN.md)。
-
 ---
 
 ## 🎶 特性
@@ -61,7 +61,7 @@
 | **📦 版本包**                | 无需重复下载多个版本的服务端，通过 `.scver` 版本包即可一键切换服务端游戏版本；数据随意修改，轻松自定义属于您的服务器。                                                                                                    |
 | **🧱 数据驱动的方块 / 物品** | 兼容 MCBE 官方的**数据驱动**格式，另有单独设计的 **Block JSON** 格式等。                                                                                                                                                  |
 | **🌿 原版特性支持**          | 尽可能地支持原版特性，实现近似原版的游戏体验。                                                                                                                                                                            |
-| **⚡ 多线程区块管线**        | 超快的区块生成系统，生成速度可达 **606.8 CPS (PumpkinMC为 328.9 CPS, 比 PumpkinMC 快 1.84×)**\*。                                                                                                                         |
+| **⚡ 多线程区块管线**        | 超快的区块生成系统，生成速度可达 **741.3 CPS**。                                                                                                                                                                          |
 | **🧵 多线程 / 异步支持**     | 原生支持**多线程 / 异步**，网络与游戏逻辑等通过调度器并发运行，保障游戏流畅度。                                                                                                                                           |
 | **📡 基于意图的网络系统**    | 通过意图解耦游戏逻辑层与网络层，防止互相影响。                                                                                                                                                                            |
 | **🔌 兼容 MCBE 官方 Addons** | 内置 **Molang 解释器与 JavaScript 解释器**，轻松运行 MCBE 官方 Addons；未来可能会进一步兼容 **《我的世界：中国版》** Python 插件。                                                                                        |
@@ -70,7 +70,7 @@
 
 > <sup>\* 目前区块生成系统尚未完善全部特性，待全部特性完善后速度会有所下降</sup><br>
 > <sup>\* 此测试结果基于 Apple M6 芯片，不代表其极限生成速度</sup></br>
-> <sup>\* 测试条件: 以 6线程 完整生成 317 Chunks</sup>
+> <sup>\* 测试条件: 以 11线程 完整生成 317 Chunks</sup>
 
 ---
 
@@ -146,33 +146,36 @@ cargo build -p sc_bootstrap
 
 </details>
 
-更多架构与模块进度详情，请参考文档：[DOCS_zh_CN.md](DOCS_zh_CN.md)。
-
 ---
 
 ## 🙏 特别鸣谢
 
 感谢以下开源项目在协议、存档、世界生成和服务端架构上的参考与启发 *（排名不分先后）*：
 
-| 参考项目 | 开源许可证 | 备注 |
-| :--- | :--- | :--- |
-| [CloudburstMC/Nukkit](https://github.com/CloudburstMC/Nukkit) | `GPL-3.0` | — |
-| [PowerNukkit/PowerNukkit](https://github.com/PowerNukkit/PowerNukkit) | `GPL-3.0` | — |
-| [PowerNukkitX/PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX) | `LGPL-3.0` | — |
-| [pmmp/PocketMine-MP](https://github.com/pmmp/PocketMine-MP) | `LGPL-3.0` | — |
-| [JSPrismarine/JSPrismarine](https://github.com/JSPrismarine/JSPrismarine) | `MPL-2.0` / `MIT` | — |
-| [NetrexMC](https://github.com/NetrexMC) | `Apache-2.0` | `rak-rs` & `binary-utils` |
-| [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) | `GPL-3.0` | 世界生成器（world generator） |
-| [bevyengine/bevy](https://github.com/bevyengine/bevy) | `MIT` / `Apache-2.0` | — |
+| 参考项目                                                                  | 开源许可证           | 备注                          |
+|:--------------------------------------------------------------------------|:---------------------|:------------------------------|
+| [CloudburstMC/Nukkit](https://github.com/CloudburstMC/Nukkit)             | `GPL-3.0`            | —                             |
+| [PowerNukkit/PowerNukkit](https://github.com/PowerNukkit/PowerNukkit)     | `GPL-3.0`            | —                             |
+| [PowerNukkitX/PowerNukkitX](https://github.com/PowerNukkitX/PowerNukkitX) | `LGPL-3.0`           | —                             |
+| [pmmp/PocketMine-MP](https://github.com/pmmp/PocketMine-MP)               | `LGPL-3.0`           | —                             |
+| [JSPrismarine/JSPrismarine](https://github.com/JSPrismarine/JSPrismarine) | `MPL-2.0` / `MIT`    | —                             |
+| [NetrexMC](https://github.com/NetrexMC)                                   | `Apache-2.0`         | `rak-rs` & `binary-utils`     |
+| [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin)               | `GPL-3.0`            | 世界生成器（world generator） |
+| [bevyengine/bevy](https://github.com/bevyengine/bevy)                     | `MIT` / `Apache-2.0` | —                             |
 
 ---
 
-## 👉 反馈
+## 👉 反馈与联系
 
 欢迎报告 Bug 或提出建议！提交 Issue 时请附带：
 
 - 版本包身份与协议版本
 - 相关日志与复现步骤
+
+**联系方式与交流群：**
+
+- 维护者邮箱：**<1069743308@qq.com>**
+- 开发交流 QQ 群：**1138993589**
 
 > [!CAUTION]
 > **切勿**将日志中的登录 token 粘贴到公开 Issue 或讨论中。
