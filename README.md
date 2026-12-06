@@ -186,7 +186,7 @@ Bug reports and suggestions are always welcome! When opening an issue, please in
 
 **Contact & Community:**
 
-- Maintainer Email: **<1069743308@qq.com>**
+- Maintainer Email: **<youzikua@gmail.com>**
 - Development QQ Group: **1138993589**
 
 > [!CAUTION]

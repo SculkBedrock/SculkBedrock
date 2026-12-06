@@ -1113,4 +1113,4 @@ actions are about protecting review quality and architectural integrity, not abo
 than writing first and explaining later. This project is already complex enough; the only thing that
 keeps it manageable is everyone's restraint around boundaries.
 
-**Contact:** maintainer email **<1069743308@qq.com>**; development QQ group **1138993589**.
+**Contact:** maintainer email **<youzikua@gmail.com>**; development QQ group **1138993589**.

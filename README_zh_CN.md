@@ -186,7 +186,7 @@ cargo build -p sc_bootstrap
 
 **联系方式与交流群：**
 
-- 维护者邮箱：**<1069743308@qq.com>**
+- 维护者邮箱：**<youzikua@gmail.com>**
 - 开发交流 QQ 群：**1138993589**
 
 > [!CAUTION]

@@ -33,7 +33,7 @@ All types of contributions are encouraged and valued. See the [Table of Contents
 
 | Channel | Details |
 | :--- | :--- |
-| **Maintainer Email** | **<1069743308@qq.com>** |
+| **Maintainer Email** | **<youzikua@gmail.com>** |
 | **Development QQ Group** | **1138993589** |
 
 <!-- omit in toc -->
@@ -61,7 +61,7 @@ All types of contributions are encouraged and valued. See the [Table of Contents
 
 This project and everyone participating in it are governed by the
 [SculkBedrock Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold
-this code. Please report unacceptable behavior to **<1069743308@qq.com>**.
+this code. Please report unacceptable behavior to **<youzikua@gmail.com>**.
 
 ---
 
@@ -78,7 +78,7 @@ If you still need to ask a question, we recommend the following:
 
 - Open an issue with a clear title and as much context as you can provide.
 - Or ask in the development QQ group: **1138993589**.
-- Or email the maintainer: **<1069743308@qq.com>** (use email for anything sensitive).
+- Or email the maintainer: **<youzikua@gmail.com>** (use email for anything sensitive).
 - Include your version-pack identity, protocol version, build type (debug/release), OS, and what you
   have already tried.
 
@@ -132,7 +132,7 @@ steps in advance to help fix the bug as fast as possible:
 #### How Do I Submit a Good Bug Report?
 
 > **Never** report security-related issues, vulnerabilities, or bugs containing sensitive
-> information in the public issue tracker. Send them by email to **<1069743308@qq.com>** instead.
+> information in the public issue tracker. Send them by email to **<youzikua@gmail.com>** instead.
 
 We use GitHub issues to track bugs and errors. If you run into a problem:
 
@@ -160,7 +160,7 @@ Once filed:
 **Do not** disclose exploitable vulnerabilities (authentication bypass, privilege escalation, remote
 crashes, item duplication) in a public issue. Use the private channel:
 
-- Email **<1069743308@qq.com>**, or
+- Email **<youzikua@gmail.com>**, or
 - A GitHub private security report / Security Advisory in the repository.
 
 Include the impact, affected versions/protocols, and reproduction conditions. The maintainer will
@@ -911,7 +911,7 @@ Documentation is part of the codebase and is reviewed like code.
   comments.
 
 If you are unsure where a change belongs, ask in the development QQ group (**1138993589**) or email
-**<1069743308@qq.com>** before writing a large document.
+**<youzikua@gmail.com>** before writing a large document.
 
 ### Generative AI Policy
 
@@ -1054,7 +1054,7 @@ There is no formal application form. The usual path is:
 
 1. Land a few focused, well-tested contributions.
 2. Participate in issues and reviews with evidence and respect.
-3. Ask in the development QQ group (**1138993589**) or email **<1069743308@qq.com>** if you want to
+3. Ask in the development QQ group (**1138993589**) or email **<youzikua@gmail.com>** if you want to
    take responsibility for an area.
 
 Maintainers look for reliability, architectural judgment, and follow-through more than volume. A
@@ -1095,7 +1095,7 @@ line. Pure vibe coding — submitting generated output without understanding or 
 prohibited. See [Generative AI Policy](#generative-ai-policy).
 
 **Q: Where can I ask questions or discuss development?**
-A: Join the development QQ group **1138993589**, or email **<1069743308@qq.com>**. For sensitive
+A: Join the development QQ group **1138993589**, or email **<youzikua@gmail.com>**. For sensitive
 security reports, use email only.
 
 ---

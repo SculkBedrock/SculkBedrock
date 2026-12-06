@@ -93,7 +93,7 @@ If you experience or witness unacceptable behavior, contact the maintainers thro
 
 | Channel | Best For | Details |
 | :--- | :--- | :--- |
-| **Email** | Sensitive reports &amp; private matters | **<1069743308@qq.com>** *(preferred)* |
+| **Email** | Sensitive reports &amp; private matters | **<youzikua@gmail.com>** *(preferred)* |
 | **GitHub** | Security / private repository reports | Private security report / Security Advisory |
 | **QQ Group** | General community concerns | **1138993589** |
 
