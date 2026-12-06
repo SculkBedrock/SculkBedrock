@@ -151,8 +151,7 @@ Once filed:
 - A team member will try to reproduce it with your steps. If there are no reproduction steps or no
   obvious way to reproduce it, the team will ask for them and mark the issue as needing a
   reproduction. Bugs without a reproduction will not be addressed.
-- If the team can reproduce it, the issue will be marked for fixing and may receive additional
-  labels (for example `critical`).
+- If the team can reproduce it, the issue will be marked for fixing (`Status: Confirmed`) and may receive additional labels (for example `Priority: Critical`).
 - Fixes are welcome; see [Your First Code Contribution](#your-first-code-contribution).
 
 <!-- omit in toc -->
@@ -201,6 +200,9 @@ Enhancement suggestions are tracked as GitHub issues.
 - **Explain why this enhancement would be useful** to most users. Pointing to other projects that
   solved it better is welcome as inspiration, not as a substitute for design.
 - Include screenshots or recordings for UI/visual changes.
+
+> [!NOTE]
+> Please use the forms in [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) when filing an issue. Maintainers triage new issues with `Status: *`, `Type: *`, `Priority: *`, `Area: *`, and `OS: *` labels (plus `Good First Issue` / `Help Wanted` for community tasks).
 
 ### Your First Code Contribution
 

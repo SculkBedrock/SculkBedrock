@@ -1,0 +1,84 @@
+name: 🐛 Bug Report / 问题反馈
+description: Report a crash, protocol bug, or unexpected behavior / 报告崩溃、协议异常或功能问题
+title: "[Bug]: "
+labels:
+  - "Status: Triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please do **not** report security vulnerabilities here (email `1069743308@qq.com` or open a private Security Advisory instead).
+        感谢反馈！请**不要**在此处公开提交安全漏洞（请发邮件至 `1069743308@qq.com` 或提交私密 Security Advisory）。
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist / 提交前确认
+      options:
+        - label: I confirmed this is not already tracked in existing issues / 已搜索现有 Issue，确认未重复提交
+          required: true
+        - label: I tested with the latest `main` code and matching version pack / 已使用最新代码与对应版本包进行验证
+          required: true
+        - label: I redacted tokens, keys, IP addresses, and player-private data from logs / 已脱敏日志中的 Token、密钥、IP 及玩家隐私信息
+          required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description / 问题描述
+      description: Explain what happened vs. what you expected to happen. / 说明实际表现与预期表现的差异。
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps / 复现步骤
+      description: Step-by-step instructions so maintainers can reproduce it reliably. / 请提供稳定可复现的操作步骤。
+      placeholder: |
+        1. Start server with version pack ...
+        2. Join with Bedrock client ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture / 操作系统与架构
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Windows (x86_64)
+        - Windows (ARM64)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version_pack
+    attributes:
+      label: Version Pack & Protocol Version / 版本包与协议版本
+      description: e.g. `Vanilla-1.26.40` / `bedrock:2168`
+      placeholder: Vanilla-1.26.40
+    validations:
+      required: true
+
+  - type: input
+    id: build_env
+    attributes:
+      label: Build Type & Rust Toolchain / 构建模式与 Rust 工具链
+      description: e.g. `release / rustc 1.100.1` or `debug`
+      placeholder: release / rustc 1.100.1
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots / 相关日志或截图
+      description: Paste relevant console output, crash backtraces, or `server_properties.toml` snippets (redacted).
+      render: text

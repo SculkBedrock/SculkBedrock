@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🔒 Security Vulnerability (Private) / 安全漏洞私密反馈
+    url: https://github.com/SculkBedrock/SculkBedrock/security/advisories/new
+    about: Do not report exploitable vulnerabilities publicly. Use Security Advisory or email 1069743308@qq.com. / 请勿公开披露可利用漏洞，请通过安全公告或邮件 1069743308@qq.com 联系。
+  - name: 📖 Contributing Guide & Community / 贡献指南与开发交流群
+    url: https://github.com/SculkBedrock/SculkBedrock/blob/main/CONTRIBUTING_zh_CN.md
+    about: Read the contributor guide or join the development QQ group (1138993589). / 阅读贡献指南或加入开发 QQ 群（1138993589）交流。

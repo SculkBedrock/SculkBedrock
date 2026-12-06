@@ -1,0 +1,44 @@
+name: ✨ Feature / Enhancement Request / 新功能或优化建议
+description: Propose a new vanilla feature, plugin capability, or improvement / 提议新原版特性、插件能力或现有功能改进
+title: "[Feature]: "
+labels:
+  - "Status: Triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        SculkBedrock is a **data-driven, ECS-based** server. Features that hard-code block/item behavior, require global single-thread world mutations, or mix protocol packets into game logic are out of scope (see `AGENTS.md` / `CONTRIBUTING.md`).
+        SculkBedrock 是**数据驱动、基于 ECS 架构**的服务端；违背架构约束（如硬编码方块/物品、全局单线程写入、游戏层耦合协议包）的方案将不被接受。
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Proposal Kind / 建议类型
+      options:
+        - New Feature (新功能)
+        - Enhancement to Existing Feature (现有功能改进)
+        - Refactor / Architecture (架构或代码重构)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation & Use Case / 需求背景与适用场景
+      description: Why would this benefit most users? Describe what problem it solves. / 说明该功能为何对大多数用户有价值，解决什么痛点。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Expected Behavior & Proposed Design / 预期行为与设计思路
+      description: Describe the expected behavior and, if known, how it fits data-driven packs, ECS ownership, and bounded queues. / 描述预期行为；如了解架构，可说明数据驱动来源、ECS 归属与边界控制。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or References / 备选方案或参考资料
+      description: Links to official Bedrock behavior docs, open-source references, or alternatives considered.

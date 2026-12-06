@@ -1,0 +1,26 @@
+name: ❓ Question / 使用与架构咨询
+description: Ask a question about configuration, version packs, plugins, or architecture / 咨询服务端配置、版本包、插件开发或架构问题
+title: "[Question]: "
+labels:
+  - "Type: Question"
+  - "Status: Triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before asking, please check the [README](https://github.com/SculkBedrock/SculkBedrock/blob/main/README.md) and existing issues, or join the development QQ group (`1138993589`).
+        提问前请先查阅 [README_zh_CN.md](https://github.com/SculkBedrock/SculkBedrock/blob/main/README_zh_CN.md) 与现有 Issue，或加入开发交流 QQ 群（`1138993589`）。
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question / 问题描述
+      description: Describe what you are trying to do and where you got stuck. / 说明你想实现什么目标以及遇到的问题。
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Environment or Relevant Code / 运行环境或相关代码
+      description: Mention your OS, version pack, or relevant crate/file paths if applicable. / 如涉及特定环境或代码模块，请附上说明（注意脱敏隐私数据）。

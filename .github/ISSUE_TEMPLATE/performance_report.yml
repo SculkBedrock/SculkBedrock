@@ -1,0 +1,36 @@
+name: ⚡ Performance Report / 性能问题反馈
+description: Report slow chunk generation, low TPS/CPS, or high memory/CPU usage / 报告区块生成慢、TPS/CPS 过低或内存/CPU 异常占用
+title: "[Perf]: "
+labels:
+  - "Type: Performance"
+  - "Status: Triage"
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Performance Observation / 性能现象描述
+      description: What is slow or consuming excessive resources? / 描述具体的性能瓶颈、卡顿或资源异常现象。
+    validations:
+      required: true
+
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Benchmark & Environment Metrics / 基准指标与运行环境
+      description: Include CPS/TPS, view distance, player count, thread count, CPU model, OS, and build profile (`release` vs `debug`).
+      placeholder: |
+        - Build profile: release (do not benchmark debug builds)
+        - OS & CPU: ...
+        - Thread count: ...
+        - View distance / player count: ...
+        - Observed CPS / TPS / memory: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Seed / World / Reproduction Workload / 种子、存档或压测负载
+      description: Provide seed, coordinates, or steps to reproduce the workload. / 提供复现该性能问题的种子、坐标或压测步骤。
+    validations:
+      required: true
