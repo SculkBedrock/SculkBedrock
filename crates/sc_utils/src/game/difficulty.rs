@@ -1,6 +1,5 @@
 use serde::de::Unexpected;
 use serde::Deserialize;
-use std::u8;
 
 #[derive(Debug, Clone)]
 pub enum Difficulty {

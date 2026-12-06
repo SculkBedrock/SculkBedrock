@@ -8,11 +8,7 @@ license = "LGPL-3.0-only"
 sc_binary = { path = "../sc_binary" }
 sc_utils = { path = "../sc_utils" }
 sc_nbt_macros = { path = "sc_nbt_macros" }
-anyhow = "1.0.86"
-flate2.workspace = true
-bytes.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 uuid.workspace = true
 
 [lints]

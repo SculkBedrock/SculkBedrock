@@ -16,11 +16,9 @@ sc_block = { path = "../sc_block" }
 sc_nbt = { path = "../sc_nbt" }
 sc_item = { path = "../sc_item" }
 sc_packloader = { path = "../sc_packloader" }
-sc_eventbus = { path = "../sc_eventbus" }
 sc_log = { path = "../sc_log" }
 sc_recipe = { path = "../sc_recipe" }
 log.workspace = true
-rand = "0.8.5"
 sc_game_macros = { path = "sc_game_macros" }
 sc_binary = { path = "../sc_binary" }
 parking_lot.workspace = true

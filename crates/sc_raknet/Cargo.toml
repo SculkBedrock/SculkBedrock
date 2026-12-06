@@ -14,7 +14,6 @@ parking_lot.workspace = true
 tokio = { version = "=1.53.2", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync"] }
 log = "=0.4.34"
 async-channel = "=2.5.0"
-future-utils = "=0.12.1"
 arc-swap = "1"
 
 [lints]

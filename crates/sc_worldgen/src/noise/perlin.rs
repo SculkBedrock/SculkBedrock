@@ -133,7 +133,6 @@ impl YEntry {
 #[derive(Clone, Copy)]
 struct SmearYEntry {
     floor_y: i32,
-    relative_y: f64,
     alpha_y: f32,
     fudged_relative_y: f32,
 }
@@ -155,7 +154,6 @@ impl SmearYEntry {
         )) * fudge_y_scale;
         Self {
             floor_y,
-            relative_y,
             alpha_y: smoothstep_f32(relative_y as f32),
             fudged_relative_y: (relative_y - fudge) as f32,
         }
@@ -589,7 +587,6 @@ impl ImprovedNoise {
         // `fudge` 的 `f64` 除法全部提到 `(iz, ix)` 循环之外。
         let mut y_table = [SmearYEntry {
             floor_y: 0,
-            relative_y: 0.0,
             alpha_y: 0.0,
             fudged_relative_y: 0.0,
         }; Y_TABLE_MAX];

@@ -1,9 +1,8 @@
 use std::env;
-use std::os::raw::{c_char, c_void};
+use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// 收到关闭信号（Ctrl+C/终端关闭/kill）时置位；主循环检查后触发有序退出。
@@ -34,15 +33,13 @@ use sc_nbt::NbtValue;
 use sc_packloader::version_control::SCVersionPack;
 use sc_plugin::loader::{LoadedHostPlugin, SCPluginLoader};
 use sc_plugin::manager::SCPluginManager;
-use sc_plugin_api::{ChunkGenRequest, GenerateFn, HostApiV1};
+use sc_plugin_api::{GenerateFn, HostApiV1};
 use sc_utils::game::structs::server::Server;
 use sc_utils::game::structs::server_properties::ServerProperties;
 use sc_utils::schedule::{SCLoad, SCPostLoad, SCStartup};
 use sc_utils::tempdir::SCTempDir;
-use sc_world::chunk::{BlockRuntimeId, Chunk};
 use sc_world::leveldb::block_hash::block_state_hash;
 use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
-use sc_world::storage::{ChunkGenerationRequest, WorldGenerator, WorldStorageError};
 
 /// 启动时间戳资源：Startup 与启动收尾之间的起止毫秒时间戳。
 ///
@@ -816,26 +813,6 @@ fn load_block_palette(
 #[derive(Resource, Default)]
 pub struct HostPlugins(pub Vec<LoadedHostPlugin>);
 
-/// 宿主 World 指针（插件注册函数通过它触及宿主资源）。
-///
-/// Host World pointer (plugin registration functions reach host resources
-/// through it).
-static HOST_WORLD: OnceLock<World> = OnceLock::new();
-
-/// 设置宿主 World 指针（仅首次调用生效）。
-///
-/// Sets the host World pointer (first call wins).
-fn set_host_world(world: &World) {
-    let _ = HOST_WORLD.set(world.clone());
-}
-
-/// 读取宿主 World 指针（未设置时为 `None`）。
-///
-/// Returns the host World pointer (`None` when unset).
-fn host_world() -> Option<&'static World> {
-    HOST_WORLD.get()
-}
-
 /// 版本包内插件加载（SCPostLoad）。
 ///
 /// In-version-pack plugin loading (SCPostLoad).
@@ -854,7 +831,6 @@ fn host_world() -> Option<&'static World> {
 ///   plugin.so), dynamically loaded via C-ABI
 ///   (`SCPluginLoader::load_host_plugin` plus `HostApiV1`).
 fn load_version_pack_plugins(
-    world: World,
     mut manager: ResMut<SCPluginManager>,
     mut version_pack: ResMut<SCVersionPack>,
     server_properties: Res<ServerProperties>,
@@ -864,7 +840,6 @@ fn load_version_pack_plugins(
         info!("{}", t_log!("console.plugin.disabled"));
         return;
     }
-    set_host_world(&world);
     let api = HostApiV1 {
         register_world_generator: host_register_world_generator,
         hash_block_state: host_hash_block_state,
@@ -1354,45 +1329,6 @@ extern "C" fn host_register_world_generator(_world_kind: i32, _generate: Generat
          generation is built into the server (builtin_density_three_layer_v1); \
          external worldgen registration is deprecated and never installed"
     );
-}
-
-/// 把插件 C-ABI 生成回调适配成宿主的 `WorldGenerator`。
-///
-/// Adapts a plugin C-ABI generation callback into a host `WorldGenerator`.
-struct CAbiGenerator {
-    generate: GenerateFn,
-}
-
-impl WorldGenerator for CAbiGenerator {
-    fn generate_chunk(
-        &self,
-        request: ChunkGenerationRequest,
-    ) -> Result<Option<Chunk>, WorldStorageError> {
-        let mut chunk = Chunk::empty(
-            request.key.position,
-            request.key.dimension,
-            request.min_y,
-            request.max_y,
-        );
-        let req = ChunkGenRequest {
-            x: request.key.position.x,
-            z: request.key.position.z,
-            dimension: request.key.dimension,
-            min_y: request.min_y,
-            max_y: request.max_y,
-        };
-        let chunk_ptr = &mut chunk as *mut Chunk as *mut c_void;
-        unsafe { (self.generate)(chunk_ptr, &req, set_block_cb) };
-        Ok(Some(chunk))
-    }
-}
-
-/// 插件 set_block 回调：写入正在构建的 chunk。
-///
-/// Plugin set_block callback: writes into the chunk under construction.
-unsafe extern "C" fn set_block_cb(ctx: *mut c_void, x: u8, y: i32, z: u8, runtime_id: u32) {
-    let chunk = unsafe { &mut *(ctx as *mut Chunk) };
-    let _ = chunk.set_block_at(0, x, y, z, BlockRuntimeId(runtime_id));
 }
 
 /// 启动系统：注册关闭信号处理器、初始化本地日志落盘与日志级别、

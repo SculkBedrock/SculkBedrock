@@ -1943,7 +1943,7 @@ mod tests {
         let row = &rows[LOGO_Y];
         assert!(row.contains("38;2;255;251;237"), "后缀扫光峰值：{row:?}");
         // The prompt row is waiting then, with no peak.
-        let py = (30 * 4 / 5);
+        let py = 30 * 4 / 5;
         assert!(!rows[py].contains("38;2;255;251;237"));
     }
 

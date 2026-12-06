@@ -18,7 +18,6 @@ sc_plugin = { path = "../sc_plugin" }
 sc_command = { path = "../sc_command" }
 sc_block = { path = "../sc_block" }
 sc_item = { path = "../sc_item" }
-anyhow = "=1.0.104"
 pretty_env_logger = "=0.5.0"
 log = "=0.4.34"
 chrono.workspace = true

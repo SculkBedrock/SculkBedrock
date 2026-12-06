@@ -348,7 +348,9 @@ impl RecvQueue {
                 trace!("Fragment size is too large, rejected {}!", meta.size);
                 return Ok(());
             }
-            self.frag_queue.insert(frame.clone()).is_err();
+            if let Err(err) = self.frag_queue.insert(frame.clone()) {
+                trace!("Fragment insert rejected: {err:?}");
+            }
 
             let res = self.frag_queue.collect(meta.id);
             if let Ok(data) = res {

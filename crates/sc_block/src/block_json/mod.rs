@@ -1674,7 +1674,7 @@ mod tests {
         )
         .expect("sc:stackable snapshot should compile");
 
-        let ty = snap.type_by_identifier("test:candle").unwrap();
+        let _ty = snap.type_by_identifier("test:candle").unwrap();
         let state_of = |candles: i32, lit: bool| {
             let props = vec![
                 ("candles".to_string(), PropValue::Int(candles)),
