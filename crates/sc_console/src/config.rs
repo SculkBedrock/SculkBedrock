@@ -174,6 +174,20 @@ pub trait PackDownloadProvider: Send + Sync {
         Err("archive scan unavailable".to_string())
     }
 
+    /// Optional download proxy/mirror labels presented in the welcome UI.
+    /// Empty means no proxy selector is shown.
+    fn proxy_options(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Index of the currently active proxy option (0 when [`Self::proxy_options`] is empty).
+    fn selected_proxy(&self) -> usize {
+        0
+    }
+
+    /// Switch the active proxy/mirror index from the welcome UI.
+    fn select_proxy(&self, _index: usize) {}
+
     /// Download and install the named pack, returning a display path/summary on success.
     fn download_pack(&self, name: &str) -> Result<String, String>;
 }

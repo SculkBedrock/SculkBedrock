@@ -31,6 +31,7 @@
 //! `try_send` and never block (drops and counts when full, visible in the TUI status bar).
 
 use sc_log::t_log;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sc_command::events::{CommandOrigin, RawCommandInput};
@@ -450,20 +451,59 @@ fn version_pack_root() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::path::PathBuf::from("version_packs"))
 }
 
+struct MirrorChoice {
+    label: String,
+    prefix: Option<String>,
+}
+
+fn build_mirror_choices() -> Vec<MirrorChoice> {
+    let mut choices = Vec::new();
+    if let Some(custom) = crate::version_pack_download::env_github_mirror() {
+        choices.push(MirrorChoice {
+            label: format!("自定义代理: {}", custom.trim_end_matches('/')),
+            prefix: Some(custom),
+        });
+    }
+    for preset in crate::version_pack_download::DEFAULT_GITHUB_MIRRORS {
+        let prefix = if preset.prefix.is_empty() {
+            None
+        } else {
+            Some(preset.prefix.to_string())
+        };
+        choices.push(MirrorChoice {
+            label: preset.label.to_string(),
+            prefix,
+        });
+    }
+    choices
+}
+
 /// 欢迎屏阶段使用的远端版本包探测与下载提供器。
 ///
 /// Welcome-screen pack catalog and installer backed by [`crate::version_pack_download`].
 struct BootstrapPackProvider {
     root: std::path::PathBuf,
-    archive_cache: Mutex<Option<Vec<u8>>>,
+    mirrors: Vec<MirrorChoice>,
+    proxy_index: AtomicUsize,
+    archive_cache: Mutex<Option<(usize, Vec<u8>)>>,
 }
 
 impl BootstrapPackProvider {
     fn new(root: std::path::PathBuf) -> Self {
         Self {
             root,
+            mirrors: build_mirror_choices(),
+            proxy_index: AtomicUsize::new(0),
             archive_cache: Mutex::new(None),
         }
+    }
+
+    fn selected_mirror(&self) -> (usize, Option<&str>) {
+        if self.mirrors.is_empty() {
+            return (0, None);
+        }
+        let idx = self.proxy_index.load(Ordering::Acquire) % self.mirrors.len();
+        (idx, self.mirrors[idx].prefix.as_deref())
     }
 }
 
@@ -512,13 +552,48 @@ impl PackDownloadProvider for BootstrapPackProvider {
         "github-version-packs"
     }
 
+    fn proxy_options(&self) -> Vec<String> {
+        self.mirrors.iter().map(|m| m.label.clone()).collect()
+    }
+
+    fn selected_proxy(&self) -> usize {
+        self.selected_mirror().0
+    }
+
+    fn select_proxy(&self, index: usize) {
+        if self.mirrors.is_empty() {
+            return;
+        }
+        let idx = index % self.mirrors.len();
+        let prev = self.proxy_index.swap(idx, Ordering::AcqRel);
+        if prev != idx {
+            if let Ok(mut slot) = self.archive_cache.lock() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|(cached_idx, _)| *cached_idx != idx)
+                {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
     fn list_packs(&self) -> Result<Vec<String>, String> {
-        fetch_and_log_remote_packs(&self.root)
+        let (_, prefix) = self.selected_mirror();
+        if prefix.is_some() {
+            // 国内 GitHub 文件代理通常不反代 api.github.com，走镜像拉取归档并在本机缓存，
+            // 既能列出所有版本包又免去后续确认时的二次下载。
+            self.list_packs_from_archive()
+        } else {
+            fetch_and_log_remote_packs(&self.root)
+        }
     }
 
     fn list_packs_from_archive(&self) -> Result<Vec<String>, String> {
-        let bytes = match crate::version_pack_download::fetch_repo_zipball(
+        let (idx, prefix) = self.selected_mirror();
+        let bytes = match crate::version_pack_download::fetch_repo_zipball_with_mirror(
             std::time::Duration::from_secs(180),
+            prefix,
         ) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -532,28 +607,36 @@ impl PackDownloadProvider for BootstrapPackProvider {
         let packs = crate::version_pack_download::list_packs_from_zipball(&bytes)?;
         let names: Vec<String> = packs.into_iter().map(|p| p.name).collect();
         if let Ok(mut slot) = self.archive_cache.lock() {
-            *slot = Some(bytes);
+            *slot = Some((idx, bytes));
         }
         log_pack_list_outcome(&self.root, &names);
         Ok(names)
     }
 
     fn download_pack(&self, name: &str) -> Result<String, String> {
-        let cached = self
-            .archive_cache
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
+        let (idx, prefix) = self.selected_mirror();
+        let cached = self.archive_cache.lock().ok().and_then(|mut slot| {
+            let matches = slot
+                .as_ref()
+                .is_some_and(|(cached_idx, _)| *cached_idx == idx);
+            if matches {
+                slot.take().map(|(_, bytes)| bytes)
+            } else {
+                *slot = None;
+                None
+            }
+        });
         let outcome = match cached {
             Some(bytes) => crate::version_pack_download::extract_pack_atomic(
                 &bytes,
                 name,
                 &self.root,
             ),
-            None => crate::version_pack_download::download_pack(
+            None => crate::version_pack_download::download_pack_with_mirror(
                 name,
                 &self.root,
                 std::time::Duration::from_secs(180),
+                prefix,
             ),
         };
         match outcome {
@@ -1001,5 +1084,24 @@ mod tests {
             new2.contains("enable_hitokoto = false # quote subtitle"),
             "{new2:?}"
         );
+    }
+
+    #[test]
+    fn bootstrap_pack_provider_exposes_mirrors_and_invalidates_stale_cache() {
+        let provider = BootstrapPackProvider::new(std::path::PathBuf::from("version_packs"));
+        let opts = provider.proxy_options();
+        assert!(opts.iter().any(|o| o.contains("gh-proxy.org")));
+        assert!(opts.iter().any(|o| o.contains("ghfast.top")));
+
+        // 模拟某个镜像缓存了归档；切换代理时缓存失效，切回或同一索引不受影响。
+        if let Ok(mut slot) = provider.archive_cache.lock() {
+            *slot = Some((1, vec![1, 2, 3]));
+        }
+        provider.select_proxy(1);
+        assert!(provider.archive_cache.lock().unwrap().is_some());
+
+        provider.select_proxy(2);
+        assert_eq!(provider.selected_proxy(), 2);
+        assert!(provider.archive_cache.lock().unwrap().is_none());
     }
 }

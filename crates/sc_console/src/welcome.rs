@@ -365,6 +365,20 @@ pub(crate) enum PackViewState {
     DownloadError { pack: String, error: String },
 }
 
+/// 版本包界面的右侧 GitHub 下载代理框展示信息。
+///
+/// Right-docked GitHub proxy/mirror selector info for the pack-download stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackProxyInfo {
+    pub options: Vec<String>,
+    /// 当前生效的代理索引（显示 `[✓]`）。
+    pub selected: usize,
+    /// 右侧框光标行索引。
+    pub cursor: usize,
+    /// 键盘焦点是否位于右侧代理框。
+    pub focused: bool,
+}
+
 /// [`render_welcome_rows_view`] 的每帧视图参数。
 ///
 /// Per-frame view params for [`render_welcome_rows_view`].
@@ -387,6 +401,10 @@ pub(crate) struct WelcomeView {
     ///
     /// Pack-stage state (`Some` only when `stage == WelcomeStage::Pack`).
     pub pack_state: Option<PackViewState>,
+    /// 版本包界面的可选 GitHub 下载代理状态（`Pack` 阶段专用；无代理列表时为 `None`）。
+    ///
+    /// Optional GitHub proxy/mirror selector state for the pack-download stage.
+    pub pack_proxy: Option<PackProxyInfo>,
 }
 
 impl WelcomeView {
@@ -398,6 +416,7 @@ impl WelcomeView {
             quote_focus: false,
             hitokoto: false,
             pack_state: None,
+            pack_proxy: None,
         }
     }
 
@@ -409,6 +428,7 @@ impl WelcomeView {
             quote_focus: false,
             hitokoto: false,
             pack_state: None,
+            pack_proxy: None,
         }
     }
 
@@ -425,6 +445,7 @@ impl WelcomeView {
             quote_focus,
             hitokoto,
             pack_state: None,
+            pack_proxy: None,
         }
     }
 
@@ -454,7 +475,13 @@ impl WelcomeView {
             quote_focus: false,
             hitokoto: false,
             pack_state: Some(state),
+            pack_proxy: None,
         }
+    }
+
+    pub(crate) fn with_pack_proxy(mut self, proxy: Option<PackProxyInfo>) -> Self {
+        self.pack_proxy = proxy;
+        self
     }
 }
 
@@ -486,18 +513,35 @@ pub(crate) const SELECT_HINT_EN: &str = "↑↓ language · ←→ quote · Spac
 ///
 /// Pack-selector title and hints (same panel as the language selector).
 pub(crate) const PACK_SELECT_TITLE: &str = "Download version pack / 请选择版本包";
+pub(crate) const PACK_PROXY_TITLE: &str = "GitHub 代理 / Mirror";
 pub(crate) const PACK_SELECT_HINT_ZH: &str = "↑↓ 选版本包 · R 刷新 · 回车下载并继续 · Esc 跳过";
 pub(crate) const PACK_SELECT_HINT_EN: &str = "↑↓ pack · R refresh · Enter download · Esc skip";
+pub(crate) const PACK_SELECT_PROXY_HINT_ZH: &str = "↑↓ 选包 · →/M 代理 · R 刷新 · 回车下载 · Esc 跳过";
+pub(crate) const PACK_SELECT_PROXY_HINT_EN: &str = "↑↓ pack · →/M mirror · R refresh · Enter · Esc skip";
 pub(crate) const PACK_LOADING_HINT_ZH: &str = "正在连接版本包仓库，请稍候 · Esc 跳过";
 pub(crate) const PACK_LOADING_HINT_EN: &str = "Connecting to version-pack repository · Esc skip";
+pub(crate) const PACK_LOADING_PROXY_HINT_ZH: &str = "→/M 选右侧国内代理 · Esc 跳过";
+pub(crate) const PACK_LOADING_PROXY_HINT_EN: &str = "→/M right mirror box · Esc skip";
 pub(crate) const PACK_ERROR_HINT_ZH: &str = "R / 回车 重试 · Esc 跳过并继续启动";
 pub(crate) const PACK_ERROR_HINT_EN: &str = "R / Enter retry · Esc skip";
+pub(crate) const PACK_ERROR_PROXY_HINT_ZH: &str = "→/M 右侧切代理 · R 重试 · Esc 跳过";
+pub(crate) const PACK_ERROR_PROXY_HINT_EN: &str = "→/M mirror box · R retry · Esc skip";
 pub(crate) const PACK_ERROR_ARCHIVE_HINT_ZH: &str = "R / 回车 重试 · A 从归档包读取 · Esc 跳过";
 pub(crate) const PACK_ERROR_ARCHIVE_HINT_EN: &str = "R / Enter retry · A scan archive · Esc skip";
+pub(crate) const PACK_ERROR_ARCHIVE_PROXY_HINT_ZH: &str = "→/M 代理 · R 重试 · A 归档 · Esc 跳过";
+pub(crate) const PACK_ERROR_ARCHIVE_PROXY_HINT_EN: &str = "→/M mirror · R retry · A archive · Esc skip";
 pub(crate) const PACK_DOWNLOADING_HINT_ZH: &str = "正在下载并解压版本包，请勿关闭 · Ctrl+C 进入控制台";
 pub(crate) const PACK_DOWNLOADING_HINT_EN: &str = "Downloading & extracting pack, please wait · Ctrl+C console";
 pub(crate) const PACK_DOWNLOAD_ERR_HINT_ZH: &str = "R / 回车 重试下载 · B 返回列表 · Esc 跳过";
 pub(crate) const PACK_DOWNLOAD_ERR_HINT_EN: &str = "R / Enter retry · B back · Esc skip";
+pub(crate) const PACK_DOWNLOAD_ERR_PROXY_HINT_ZH: &str = "→/M 代理 · R/回车 重试 · B 返回 · Esc 跳过";
+pub(crate) const PACK_DOWNLOAD_ERR_PROXY_HINT_EN: &str = "→/M mirror · R/Enter retry · B back · Esc skip";
+pub(crate) const PACK_PROXY_IDLE_HINT_ZH: &str = "按 → / M 进入右侧框选代理";
+pub(crate) const PACK_PROXY_IDLE_HINT_EN: &str = "Press → / M for mirror box";
+pub(crate) const PACK_PROXY_ACTIVE_HINT_ZH: &str = "↑↓ 选代理 · 回车确认 · ← 返回";
+pub(crate) const PACK_PROXY_ACTIVE_HINT_EN: &str = "↑↓ mirror · Enter apply · ← back";
+pub(crate) const PACK_PROXY_LOCKED_HINT_ZH: &str = "正在下载，代理已锁定";
+pub(crate) const PACK_PROXY_LOCKED_HINT_EN: &str = "Locked while downloading";
 /// Soft coral color for error notices inside the dark-blue welcome panel.
 pub(crate) const PACK_ERROR_FG: Rgb = Rgb(255, 168, 152);
 /// Daily-quote box title (bilingual static row).
@@ -536,6 +580,7 @@ pub(crate) fn select_panel(
 }
 
 /// Shared panel box geometry for left-docked selector/status panels.
+#[cfg_attr(not(test), allow(dead_code))]
 fn panel_geometry(
     w: usize,
     h: usize,
@@ -545,13 +590,31 @@ fn panel_geometry(
     hint_zh: &str,
     hint_en: &str,
 ) -> SelectPanel {
+    panel_geometry_at(w, h, body_rows, body_w, title, hint_zh, hint_en, false)
+}
+
+/// Shared panel box geometry supporting left-docked or right-docked panels.
+fn panel_geometry_at(
+    w: usize,
+    h: usize,
+    body_rows: usize,
+    body_w: usize,
+    title: &str,
+    hint_zh: &str,
+    hint_en: &str,
+    right_dock: bool,
+) -> SelectPanel {
     use crate::ansi::display_width;
     let title_w = display_width(title);
     let hint_w = display_width(hint_zh).max(display_width(hint_en));
     let inner_w = title_w.max(hint_w).max(body_w).max(1);
     // Box width caps at the viewport (narrow windows truncate rows, never panic).
     let width = (inner_w + 4).min(w.max(1));
-    let x0 = 4.min(w.saturating_sub(width));
+    let x0 = if right_dock {
+        w.saturating_sub(4).saturating_sub(width)
+    } else {
+        4.min(w.saturating_sub(width))
+    };
     let rows = body_rows + 5; // title + blank + body rows + blank + hint×2
     let height = rows + 2; // padding rows top/bottom
     let y0 = h.saturating_sub(height) / 2;
@@ -786,15 +849,58 @@ fn wrap_panel_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String
     lines
 }
 
+/// 构造右侧 GitHub 下载代理选择框的行内容与底部提示。
+fn proxy_panel_content(
+    proxy: &PackProxyInfo,
+    locked: bool,
+) -> (Vec<PanelLine>, &'static str, &'static str) {
+    let count = proxy.options.len().max(1);
+    let active = proxy.selected % count;
+    let cursor = proxy.cursor % count;
+    let mut lines = Vec::with_capacity(proxy.options.len());
+    for (idx, opt) in proxy.options.iter().enumerate() {
+        let is_active = idx == active;
+        let is_cursor = proxy.focused && !locked && idx == cursor;
+        let marker = if is_cursor { "❯ " } else { "  " };
+        let check = if is_active { "[✓] " } else { "[ ] " };
+        let fg = if is_cursor {
+            SELECT_FG
+        } else if is_active {
+            SUFFIX_GOLD
+        } else {
+            PROMPT_BASE
+        };
+        lines.push(PanelLine {
+            text: format!("{marker}{check}{opt}"),
+            fg,
+            selected: is_cursor,
+        });
+    }
+    let (h_zh, h_en) = if locked {
+        (PACK_PROXY_LOCKED_HINT_ZH, PACK_PROXY_LOCKED_HINT_EN)
+    } else if proxy.focused {
+        (PACK_PROXY_ACTIVE_HINT_ZH, PACK_PROXY_ACTIVE_HINT_EN)
+    } else {
+        (PACK_PROXY_IDLE_HINT_ZH, PACK_PROXY_IDLE_HINT_EN)
+    };
+    (lines, h_zh, h_en)
+}
+
 /// Build panel lines and hints for the pack-download stage across all sub-states.
 fn pack_panel_content(
     w: usize,
     h: usize,
     age_ms: u64,
     state: &PackViewState,
+    has_proxy: bool,
 ) -> (Vec<PanelLine>, &'static str, &'static str) {
-    let wrap_w = w.saturating_sub(14).clamp(24, 68);
-    match state {
+    let wrap_w = if has_proxy {
+        w.saturating_sub(48).clamp(24, 46)
+    } else {
+        w.saturating_sub(14).clamp(24, 68)
+    };
+    let mut lines = Vec::new();
+    let (h_zh, h_en) = match state {
         PackViewState::Loading { from_archive } => {
             let dots = match (age_ms / 350) % 4 {
                 0 => "",
@@ -812,88 +918,93 @@ fn pack_panel_content(
             } else {
                 format!("Fetching remote version packs{dots}")
             };
-            (
-                vec![
-                    PanelLine {
-                        text: format!("  {msg_zh}"),
-                        fg: PROMPT_BASE,
-                        selected: false,
-                    },
-                    PanelLine {
-                        text: format!("  {msg_en}"),
-                        fg: VERSION_BLUE,
-                        selected: false,
-                    },
-                ],
-                PACK_LOADING_HINT_ZH,
-                PACK_LOADING_HINT_EN,
-            )
+            lines.push(PanelLine {
+                text: format!("  {msg_zh}"),
+                fg: PROMPT_BASE,
+                selected: false,
+            });
+            lines.push(PanelLine {
+                text: format!("  {msg_en}"),
+                fg: VERSION_BLUE,
+                selected: false,
+            });
+            if has_proxy {
+                (PACK_LOADING_PROXY_HINT_ZH, PACK_LOADING_PROXY_HINT_EN)
+            } else {
+                (PACK_LOADING_HINT_ZH, PACK_LOADING_HINT_EN)
+            }
         }
         PackViewState::Ready { items, selected } => {
             if items.is_empty() {
-                return (
-                    vec![PanelLine {
-                        text: "  远端暂无可用版本包 / No remote packs available".to_string(),
-                        fg: PROMPT_BASE,
-                        selected: false,
-                    }],
-                    PACK_ERROR_HINT_ZH,
-                    PACK_ERROR_HINT_EN,
-                );
-            }
-            let max_visible = h.saturating_sub(8).max(1);
-            let sel = selected % items.len();
-            let window_start = if items.len() <= max_visible {
-                0
-            } else {
-                let half = max_visible / 2;
-                sel.saturating_sub(half)
-                    .min(items.len().saturating_sub(max_visible))
-            };
-            let window_end = (window_start + max_visible).min(items.len());
-            let mut lines = Vec::with_capacity(window_end - window_start);
-            for (idx, opt) in items
-                .iter()
-                .enumerate()
-                .take(window_end)
-                .skip(window_start)
-            {
-                let is_sel = idx == sel;
-                let marker = if is_sel { "❯ " } else { "  " };
                 lines.push(PanelLine {
-                    text: format!("{marker}{opt}"),
-                    fg: if is_sel { SELECT_FG } else { PROMPT_BASE },
-                    selected: is_sel,
-                });
-            }
-            (lines, PACK_SELECT_HINT_ZH, PACK_SELECT_HINT_EN)
-        }
-        PackViewState::Empty => (
-            vec![
-                PanelLine {
-                    text: "  远端仓库暂未找到版本包 / No version packs found remotely".to_string(),
+                    text: "  远端暂无可用版本包 / No remote packs available".to_string(),
                     fg: PROMPT_BASE,
                     selected: false,
-                },
-                PanelLine {
-                    text: "  可手动将版本包放入 version_packs/ 目录 / Or place pack in version_packs/"
-                        .to_string(),
-                    fg: VERSION_BLUE,
-                    selected: false,
-                },
-            ],
-            PACK_ERROR_HINT_ZH,
-            PACK_ERROR_HINT_EN,
-        ),
+                });
+                if has_proxy {
+                    (PACK_ERROR_PROXY_HINT_ZH, PACK_ERROR_PROXY_HINT_EN)
+                } else {
+                    (PACK_ERROR_HINT_ZH, PACK_ERROR_HINT_EN)
+                }
+            } else {
+                let max_visible = h.saturating_sub(8).max(1);
+                let sel = selected % items.len();
+                let window_start = if items.len() <= max_visible {
+                    0
+                } else {
+                    let half = max_visible / 2;
+                    sel.saturating_sub(half)
+                        .min(items.len().saturating_sub(max_visible))
+                };
+                let window_end = (window_start + max_visible).min(items.len());
+                for (idx, opt) in items
+                    .iter()
+                    .enumerate()
+                    .take(window_end)
+                    .skip(window_start)
+                {
+                    let is_sel = idx == sel;
+                    let marker = if is_sel { "❯ " } else { "  " };
+                    lines.push(PanelLine {
+                        text: format!("{marker}{opt}"),
+                        fg: if is_sel { SELECT_FG } else { PROMPT_BASE },
+                        selected: is_sel,
+                    });
+                }
+                if has_proxy {
+                    (PACK_SELECT_PROXY_HINT_ZH, PACK_SELECT_PROXY_HINT_EN)
+                } else {
+                    (PACK_SELECT_HINT_ZH, PACK_SELECT_HINT_EN)
+                }
+            }
+        }
+        PackViewState::Empty => {
+            lines.push(PanelLine {
+                text: "  远端仓库暂未找到版本包 / No version packs found remotely".to_string(),
+                fg: PROMPT_BASE,
+                selected: false,
+            });
+            lines.push(PanelLine {
+                text: "  可手动将版本包放入 version_packs/ 目录 / Or place pack in version_packs/"
+                    .to_string(),
+                fg: VERSION_BLUE,
+                selected: false,
+            });
+            if has_proxy {
+                (PACK_ERROR_PROXY_HINT_ZH, PACK_ERROR_PROXY_HINT_EN)
+            } else {
+                (PACK_ERROR_HINT_ZH, PACK_ERROR_HINT_EN)
+            }
+        }
         PackViewState::ListError {
             error,
             archive_available,
         } => {
-            let mut lines = vec![PanelLine {
+            lines.push(PanelLine {
                 text: "  获取远端版本包列表失败 / Failed to fetch pack list".to_string(),
                 fg: PACK_ERROR_FG,
                 selected: false,
-            }];
+            });
             for wrapped in wrap_panel_lines(error, wrap_w, 3) {
                 lines.push(PanelLine {
                     text: format!("  {wrapped}"),
@@ -902,44 +1013,47 @@ fn pack_panel_content(
                 });
             }
             lines.push(PanelLine {
-                text: "  请检查网络/代理，或手动放入 version_packs/".to_string(),
+                text: if has_proxy {
+                    "  →/M 右侧切代理，或手动放入 version_packs/"
+                } else {
+                    "  请检查网络/代理，或手动放入 version_packs/"
+                }
+                .to_string(),
                 fg: VERSION_BLUE,
                 selected: false,
             });
-            let (h_zh, h_en) = if *archive_available {
-                (PACK_ERROR_ARCHIVE_HINT_ZH, PACK_ERROR_ARCHIVE_HINT_EN)
-            } else {
-                (PACK_ERROR_HINT_ZH, PACK_ERROR_HINT_EN)
-            };
-            (lines, h_zh, h_en)
+            match (*archive_available, has_proxy) {
+                (true, true) => (
+                    PACK_ERROR_ARCHIVE_PROXY_HINT_ZH,
+                    PACK_ERROR_ARCHIVE_PROXY_HINT_EN,
+                ),
+                (true, false) => (PACK_ERROR_ARCHIVE_HINT_ZH, PACK_ERROR_ARCHIVE_HINT_EN),
+                (false, true) => (PACK_ERROR_PROXY_HINT_ZH, PACK_ERROR_PROXY_HINT_EN),
+                (false, false) => (PACK_ERROR_HINT_ZH, PACK_ERROR_HINT_EN),
+            }
         }
         PackViewState::Downloading { pack, elapsed_ms } => {
             const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
             let spin = SPINNER[((age_ms / 150) as usize) % SPINNER.len()];
             let secs = elapsed_ms / 1000;
-            (
-                vec![
-                    PanelLine {
-                        text: format!("  {spin} 正在下载并解压版本包: {pack} ({secs}s)"),
-                        fg: SELECT_FG,
-                        selected: true,
-                    },
-                    PanelLine {
-                        text: format!("    Downloading & extracting {pack}..."),
-                        fg: PROMPT_BASE,
-                        selected: false,
-                    },
-                ],
-                PACK_DOWNLOADING_HINT_ZH,
-                PACK_DOWNLOADING_HINT_EN,
-            )
+            lines.push(PanelLine {
+                text: format!("  {spin} 正在下载并解压版本包: {pack} ({secs}s)"),
+                fg: SELECT_FG,
+                selected: true,
+            });
+            lines.push(PanelLine {
+                text: format!("    Downloading & extracting {pack}..."),
+                fg: PROMPT_BASE,
+                selected: false,
+            });
+            (PACK_DOWNLOADING_HINT_ZH, PACK_DOWNLOADING_HINT_EN)
         }
         PackViewState::DownloadError { pack, error } => {
-            let mut lines = vec![PanelLine {
+            lines.push(PanelLine {
                 text: format!("  下载版本包失败 ({pack}) / Download failed"),
                 fg: PACK_ERROR_FG,
                 selected: false,
-            }];
+            });
             for wrapped in wrap_panel_lines(error, wrap_w, 3) {
                 lines.push(PanelLine {
                     text: format!("  {wrapped}"),
@@ -947,12 +1061,20 @@ fn pack_panel_content(
                     selected: false,
                 });
             }
-            (lines, PACK_DOWNLOAD_ERR_HINT_ZH, PACK_DOWNLOAD_ERR_HINT_EN)
+            if has_proxy {
+                (
+                    PACK_DOWNLOAD_ERR_PROXY_HINT_ZH,
+                    PACK_DOWNLOAD_ERR_PROXY_HINT_EN,
+                )
+            } else {
+                (PACK_DOWNLOAD_ERR_HINT_ZH, PACK_DOWNLOAD_ERR_HINT_EN)
+            }
         }
-    }
+    };
+    (lines, h_zh, h_en)
 }
 
-/// Lay out panel geometry and text rows from uniform [`PanelLine`] entries.
+/// Lay out panel geometry and text rows from uniform [`PanelLine`] entries (left-docked).
 fn layout_and_render_panel(
     w: usize,
     h: usize,
@@ -961,13 +1083,35 @@ fn layout_and_render_panel(
     hint_zh: &str,
     hint_en: &str,
 ) -> (SelectPanel, Vec<PanelTextRow>) {
+    layout_and_render_panel_at(w, h, lines, title, hint_zh, hint_en, false)
+}
+
+/// Lay out panel geometry and text rows for either a left-docked or right-docked box.
+fn layout_and_render_panel_at(
+    w: usize,
+    h: usize,
+    lines: &[PanelLine],
+    title: &str,
+    hint_zh: &str,
+    hint_en: &str,
+    right_dock: bool,
+) -> (SelectPanel, Vec<PanelTextRow>) {
     use crate::ansi::display_width;
     let body_w = lines
         .iter()
         .map(|l| display_width(&l.text))
         .max()
         .unwrap_or(0);
-    let panel = panel_geometry(w, h, lines.len(), body_w, title, hint_zh, hint_en);
+    let panel = panel_geometry_at(
+        w,
+        h,
+        lines.len(),
+        body_w,
+        title,
+        hint_zh,
+        hint_en,
+        right_dock,
+    );
     let max_col = panel.x0 + panel.width.saturating_sub(1);
     let mut rows = Vec::with_capacity(lines.len() + 3);
     rows.push(PanelTextRow {
@@ -1104,15 +1248,42 @@ pub(crate) fn render_welcome_rows_view(
         && order
             .get(view.selected % order.len().max(1))
             .is_some_and(|c| c == crate::config::LANG_ZH_CN);
-    let (panel, mut panel_rows): (Option<SelectPanel>, Vec<PanelTextRow>) = if pack_stage {
+    let has_proxy = pack_stage
+        && view
+            .pack_proxy
+            .as_ref()
+            .is_some_and(|p| !p.options.is_empty());
+    let (panel, mut panel_rows, proxy_panel): (
+        Option<SelectPanel>,
+        Vec<PanelTextRow>,
+        Option<SelectPanel>,
+    ) = if pack_stage {
         let state = view
             .pack_state
             .as_ref()
             .cloned()
             .unwrap_or(PackViewState::Empty);
-        let (lines, hint_zh, hint_en) = pack_panel_content(w, h, age_ms, &state);
-        let (p, rows) = layout_and_render_panel(w, h, &lines, PACK_SELECT_TITLE, hint_zh, hint_en);
-        (Some(p), rows)
+        let (lines, hint_zh, hint_en) = pack_panel_content(w, h, age_ms, &state, has_proxy);
+        let (p, mut rows) =
+            layout_and_render_panel(w, h, &lines, PACK_SELECT_TITLE, hint_zh, hint_en);
+        let right = if let Some(proxy) = view.pack_proxy.as_ref().filter(|pr| !pr.options.is_empty()) {
+            let locked = matches!(state, PackViewState::Downloading { .. });
+            let (p_lines, p_hint_zh, p_hint_en) = proxy_panel_content(proxy, locked);
+            let (rp, r_rows) = layout_and_render_panel_at(
+                w,
+                h,
+                &p_lines,
+                PACK_PROXY_TITLE,
+                p_hint_zh,
+                p_hint_en,
+                true,
+            );
+            rows.extend(r_rows);
+            Some(rp)
+        } else {
+            None
+        };
+        (Some(p), rows, right)
     } else if selecting {
         let opts = select_options();
         let sel = view.selected % opts.len().max(1);
@@ -1131,9 +1302,9 @@ pub(crate) fn render_welcome_rows_view(
             .collect();
         let (p, rows) =
             layout_and_render_panel(w, h, &lines, SELECT_TITLE, SELECT_HINT_ZH, SELECT_HINT_EN);
-        (Some(p), rows)
+        (Some(p), rows, None)
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), None)
     };
     let quote_panel: Option<QuotePanel> = if show_quote {
         Some(quote_panel(w, h))
@@ -1158,6 +1329,14 @@ pub(crate) fn render_welcome_rows_view(
             )
         })
         .into_iter()
+        .chain(proxy_panel.as_ref().map(|p| {
+            (
+                p.x0,
+                p.y0,
+                p.x0.saturating_add(p.width),
+                p.y0.saturating_add(p.height),
+            )
+        }))
         .chain(quote_panel.as_ref().map(|p| {
             (
                 p.x0,
@@ -1423,6 +1602,46 @@ mod tests {
             2000,
         );
         assert!(scrolled.contains("Vanilla-1.15.0"));
+
+        let with_proxy = render_welcome_rows_view(
+            100,
+            30,
+            2000,
+            None,
+            false,
+            WelcomeView::pack_state(
+                0,
+                PackViewState::ListError {
+                    error: "timeout".to_string(),
+                    archive_available: true,
+                },
+            )
+            .with_pack_proxy(Some(PackProxyInfo {
+                options: vec![
+                    "直连 GitHub / Direct".to_string(),
+                    "国内代理: gh-proxy.org".to_string(),
+                ],
+                selected: 1,
+                cursor: 0,
+                focused: true,
+            })),
+        )
+        .join("\n");
+        assert!(with_proxy.contains(PACK_PROXY_TITLE));
+        assert!(with_proxy.contains("❯ [ ] 直连 GitHub / Direct"));
+        assert!(with_proxy.contains("  [✓] 国内代理: gh-proxy.org"));
+        assert!(with_proxy.contains("← 返回"));
+        let proxy_title_line = with_proxy
+            .lines()
+            .find(|l| l.contains(PACK_PROXY_TITLE))
+            .expect("right-docked proxy title row");
+        // 右侧代理框应处于屏幕右半区（与左侧版本包框并排显示）。
+        let left_end = proxy_title_line
+            .find(PACK_SELECT_TITLE)
+            .map(|i| i + PACK_SELECT_TITLE.len())
+            .unwrap_or(0);
+        let right_start = proxy_title_line.find(PACK_PROXY_TITLE).unwrap();
+        assert!(right_start > left_end, "proxy box must sit right of pack box");
     }
 
     #[test]

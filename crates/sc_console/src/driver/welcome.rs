@@ -298,6 +298,7 @@ pub(crate) enum PackTransition {
     None,
     Updated,
     FetchList { from_archive: bool },
+    SwitchProxy { index: usize, refetch: bool },
     StartDownload { pack: String },
     ConfirmStatic { pack: String },
     Skip,
@@ -316,6 +317,13 @@ enum PackState {
     DownloadError { pack: String, error: String },
 }
 
+/// 版本包界面键盘焦点：左侧版本包面板，或右侧 GitHub 代理选择框。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackFocus {
+    Left,
+    Proxy,
+}
+
 /// Pure state machine for the welcome screen's version-pack download stage.
 ///
 /// Decoupled from terminal IO so transitions can be unit-tested deterministically.
@@ -324,10 +332,29 @@ pub(crate) struct PackController {
     state: PackState,
     cached_items: Vec<String>,
     has_provider: bool,
+    proxies: Vec<String>,
+    proxy_selected: usize,
+    proxy_cursor: usize,
+    focus: PackFocus,
 }
 
 impl PackController {
+    #[cfg(test)]
     pub(crate) fn new(static_items: &[String], has_provider: bool) -> Self {
+        Self::new_with_proxies(static_items, has_provider, Vec::new(), 0)
+    }
+
+    pub(crate) fn new_with_proxies(
+        static_items: &[String],
+        has_provider: bool,
+        proxies: Vec<String>,
+        proxy_selected: usize,
+    ) -> Self {
+        let clamped_proxy = if proxies.is_empty() {
+            0
+        } else {
+            proxy_selected % proxies.len()
+        };
         if has_provider {
             Self {
                 state: PackState::Loading {
@@ -335,6 +362,10 @@ impl PackController {
                 },
                 cached_items: static_items.to_vec(),
                 has_provider: true,
+                proxies,
+                proxy_selected: clamped_proxy,
+                proxy_cursor: clamped_proxy,
+                focus: PackFocus::Left,
             }
         } else if !static_items.is_empty() {
             Self {
@@ -344,13 +375,95 @@ impl PackController {
                 },
                 cached_items: static_items.to_vec(),
                 has_provider: false,
+                proxies,
+                proxy_selected: clamped_proxy,
+                proxy_cursor: clamped_proxy,
+                focus: PackFocus::Left,
             }
         } else {
             Self {
                 state: PackState::Empty,
                 cached_items: Vec::new(),
                 has_provider: false,
+                proxies,
+                proxy_selected: clamped_proxy,
+                proxy_cursor: clamped_proxy,
+                focus: PackFocus::Left,
             }
+        }
+    }
+
+    /// Current proxy selector view data (`None` when no proxies were provided).
+    pub(crate) fn proxy_info(&self) -> Option<crate::welcome::PackProxyInfo> {
+        if self.proxies.is_empty() {
+            None
+        } else {
+            let count = self.proxies.len();
+            Some(crate::welcome::PackProxyInfo {
+                options: self.proxies.clone(),
+                selected: self.proxy_selected % count,
+                cursor: self.proxy_cursor % count,
+                focused: self.focus == PackFocus::Proxy
+                    && !matches!(self.state, PackState::Downloading { .. }),
+            })
+        }
+    }
+
+    fn apply_proxy_selection(&mut self) -> PackTransition {
+        let count = self.proxies.len();
+        if count == 0 {
+            self.focus = PackFocus::Left;
+            return PackTransition::None;
+        }
+        self.proxy_selected = self.proxy_cursor % count;
+        self.focus = PackFocus::Left;
+        let refetch = self.has_provider
+            && matches!(
+                self.state,
+                PackState::Loading { .. } | PackState::Empty | PackState::ListError { .. }
+            );
+        if refetch {
+            self.state = PackState::Loading {
+                from_archive: false,
+            };
+        }
+        PackTransition::SwitchProxy {
+            index: self.proxy_selected,
+            refetch,
+        }
+    }
+
+    fn handle_proxy_key(&mut self, code: KeyCode) -> PackTransition {
+        let count = self.proxies.len();
+        if count == 0 {
+            self.focus = PackFocus::Left;
+            return PackTransition::Updated;
+        }
+        match code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.proxy_cursor = select_move(self.proxy_cursor, -1, count);
+                PackTransition::Updated
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                self.proxy_cursor = select_move(self.proxy_cursor, 1, count);
+                PackTransition::Updated
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let idx = (c as usize).saturating_sub('1' as usize);
+                if idx < count {
+                    self.proxy_cursor = idx;
+                    PackTransition::Updated
+                } else {
+                    PackTransition::None
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.apply_proxy_selection(),
+            KeyCode::Left | KeyCode::Esc | KeyCode::Tab => {
+                self.focus = PackFocus::Left;
+                self.proxy_cursor = self.proxy_selected;
+                PackTransition::Updated
+            }
+            _ => PackTransition::None,
         }
     }
 
@@ -373,11 +486,28 @@ impl PackController {
 
     /// Transition to [`PackState::DownloadError`] when installing `pack` fails.
     pub(crate) fn on_download_failed(&mut self, pack: String, error: String) {
+        self.focus = PackFocus::Left;
         self.state = PackState::DownloadError { pack, error };
     }
 
     /// Handle one key press while the pack download stage is visible.
     pub(crate) fn on_key(&mut self, code: KeyCode) -> PackTransition {
+        if matches!(self.state, PackState::Downloading { .. }) {
+            self.focus = PackFocus::Left;
+            return PackTransition::None;
+        }
+        if self.focus == PackFocus::Proxy {
+            return self.handle_proxy_key(code);
+        }
+        if matches!(
+            code,
+            KeyCode::Right | KeyCode::Tab | KeyCode::Char('m') | KeyCode::Char('M')
+        ) && !self.proxies.is_empty()
+        {
+            self.focus = PackFocus::Proxy;
+            self.proxy_cursor = self.proxy_selected;
+            return PackTransition::Updated;
+        }
         match &mut self.state {
             PackState::Loading { .. } => match code {
                 KeyCode::Esc => PackTransition::Skip,
@@ -516,8 +646,12 @@ impl PackController {
 }
 
 enum PackWorkerMsg {
-    Listed { result: Result<Vec<String>, String> },
+    Listed {
+        generation: u64,
+        result: Result<Vec<String>, String>,
+    },
     Downloaded {
+        generation: u64,
         pack: String,
         result: Result<String, String>,
     },
@@ -529,16 +663,30 @@ struct PackWorker {
     tx: std::sync::mpsc::SyncSender<PackWorkerMsg>,
     rx: std::sync::mpsc::Receiver<PackWorkerMsg>,
     in_flight: bool,
+    generation: u64,
 }
 
 impl PackWorker {
     fn new(provider: Option<Arc<dyn crate::config::PackDownloadProvider>>) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
         Self {
             provider,
             tx,
             rx,
             in_flight: false,
+            generation: 0,
+        }
+    }
+
+    fn switch_proxy(&mut self, index: usize, refetch: bool) {
+        if let Some(provider) = self.provider.as_ref() {
+            provider.select_proxy(index);
+        }
+        if refetch {
+            // Bump generation so any slow in-flight direct probe is safely discarded on completion.
+            self.generation = self.generation.wrapping_add(1);
+            self.in_flight = false;
+            self.start_list(false);
         }
     }
 
@@ -551,6 +699,8 @@ impl PackWorker {
         };
         let tx = self.tx.clone();
         self.in_flight = true;
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
         let result = std::thread::Builder::new()
             .name("sc-pack-probe".into())
             .spawn(move || {
@@ -559,11 +709,15 @@ impl PackWorker {
                 } else {
                     provider.list_packs()
                 };
-                let _ = tx.try_send(PackWorkerMsg::Listed { result: res });
+                let _ = tx.try_send(PackWorkerMsg::Listed {
+                    generation: gen,
+                    result: res,
+                });
             });
         if let Err(err) = result {
             self.in_flight = false;
             let _ = self.tx.try_send(PackWorkerMsg::Listed {
+                generation: gen,
                 result: Err(format!("无法启动版本包探测线程: {err}")),
             });
         }
@@ -578,16 +732,23 @@ impl PackWorker {
         };
         let tx = self.tx.clone();
         self.in_flight = true;
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
         let name_for_err = pack.clone();
         let result = std::thread::Builder::new()
             .name("sc-pack-dl".into())
             .spawn(move || {
                 let res = provider.download_pack(&pack);
-                let _ = tx.try_send(PackWorkerMsg::Downloaded { pack, result: res });
+                let _ = tx.try_send(PackWorkerMsg::Downloaded {
+                    generation: gen,
+                    pack,
+                    result: res,
+                });
             });
         if let Err(err) = result {
             self.in_flight = false;
             let _ = self.tx.try_send(PackWorkerMsg::Downloaded {
+                generation: gen,
                 pack: name_for_err,
                 result: Err(format!("无法启动版本包下载线程: {err}")),
             });
@@ -595,13 +756,17 @@ impl PackWorker {
     }
 
     fn try_recv(&mut self) -> Option<PackWorkerMsg> {
-        match self.rx.try_recv() {
-            Ok(msg) => {
+        while let Ok(msg) = self.rx.try_recv() {
+            let msg_gen = match &msg {
+                PackWorkerMsg::Listed { generation, .. }
+                | PackWorkerMsg::Downloaded { generation, .. } => *generation,
+            };
+            if msg_gen == self.generation {
                 self.in_flight = false;
-                Some(msg)
+                return Some(msg);
             }
-            Err(_) => None,
         }
+        None
     }
 }
 
@@ -655,7 +820,20 @@ pub(super) fn welcome_wait(
     let mut pack_stage = false;
     let mut pending_lang: Option<(String, bool)> = None;
     let mut lang_chosen_this_run = false;
-    let mut pack_ctrl = PackController::new(pack_items, pack_provider.is_some());
+    let proxy_options = pack_provider
+        .as_ref()
+        .map(|p| p.proxy_options())
+        .unwrap_or_default();
+    let initial_proxy = pack_provider
+        .as_ref()
+        .map(|p| p.selected_proxy())
+        .unwrap_or(0);
+    let mut pack_ctrl = PackController::new_with_proxies(
+        pack_items,
+        pack_provider.is_some(),
+        proxy_options,
+        initial_proxy,
+    );
     let mut pack_worker = PackWorker::new(pack_provider);
     if pack_needed {
         // Start probing remote packs immediately in background so the list is
@@ -677,13 +855,13 @@ pub(super) fn welcome_wait(
         // Drain completed background pack operations (never blocks UI frames).
         while let Some(msg) = pack_worker.try_recv() {
             match msg {
-                PackWorkerMsg::Listed { result } => {
+                PackWorkerMsg::Listed { result, .. } => {
                     pack_ctrl.on_listed(result);
                     if pack_stage {
                         next_paint = std::time::Instant::now();
                     }
                 }
-                PackWorkerMsg::Downloaded { pack, result } => match result {
+                PackWorkerMsg::Downloaded { pack, result, .. } => match result {
                     Ok(_) => {
                         let (code, quote_on) = pending_lang
                             .clone()
@@ -805,6 +983,10 @@ pub(super) fn welcome_wait(
                             }
                             PackTransition::FetchList { from_archive } => {
                                 pack_worker.start_list(from_archive);
+                                next_paint = std::time::Instant::now();
+                            }
+                            PackTransition::SwitchProxy { index, refetch } => {
+                                pack_worker.switch_proxy(index, refetch);
                                 next_paint = std::time::Instant::now();
                             }
                             PackTransition::StartDownload { pack } => {
@@ -960,6 +1142,7 @@ pub(super) fn welcome_wait(
         } else if let Some(enter) = selecting {
             if pack_stage {
                 WelcomeView::pack_state(enter, pack_ctrl.to_view_state(now))
+                    .with_pack_proxy(pack_ctrl.proxy_info())
             } else {
                 let count = order.len().max(1);
                 WelcomeView::select(
@@ -1078,5 +1261,81 @@ mod entry_tests {
             PackViewState::Ready { .. }
         ));
         assert_eq!(ctrl.on_key(KeyCode::Esc), PackTransition::Skip);
+    }
+
+    #[test]
+    fn pack_controller_switches_mirrors_via_right_proxy_box_focus() {
+        let proxies = vec![
+            "直连 GitHub / Direct".to_string(),
+            "国内代理: gh-proxy.org".to_string(),
+            "国内代理: ghfast.top".to_string(),
+        ];
+        let mut ctrl = PackController::new_with_proxies(&[], true, proxies, 0);
+        let now = std::time::Instant::now();
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.selected), Some(0));
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.focused), Some(false));
+
+        // Loading 阶段按 → 将焦点移入右侧代理框，↑↓ 选择并回车确认后自动切回左侧并重拉。
+        assert_eq!(ctrl.on_key(KeyCode::Right), PackTransition::Updated);
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.focused), Some(true));
+        assert_eq!(ctrl.on_key(KeyCode::Down), PackTransition::Updated);
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.cursor), Some(1));
+        assert_eq!(
+            ctrl.on_key(KeyCode::Enter),
+            PackTransition::SwitchProxy {
+                index: 1,
+                refetch: true
+            }
+        );
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.selected), Some(1));
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.focused), Some(false));
+
+        // 列表失败时按 M 进入右侧代理框、选第 3 项并用空格确认。
+        ctrl.on_listed(Err("timeout".to_string()));
+        assert_eq!(ctrl.on_key(KeyCode::Char('m')), PackTransition::Updated);
+        assert_eq!(ctrl.on_key(KeyCode::Char('3')), PackTransition::Updated);
+        assert_eq!(
+            ctrl.on_key(KeyCode::Char(' ')),
+            PackTransition::SwitchProxy {
+                index: 2,
+                refetch: true
+            }
+        );
+        assert!(matches!(
+            ctrl.to_view_state(now),
+            PackViewState::Loading { from_archive: false }
+        ));
+
+        // 列表就绪时在右侧框按 ← 返回左侧且不改已生效代理；确认代理也不清除列表。
+        ctrl.on_listed(Ok(vec!["Vanilla-1.26.60".to_string()]));
+        assert_eq!(ctrl.on_key(KeyCode::Right), PackTransition::Updated);
+        assert_eq!(ctrl.on_key(KeyCode::Up), PackTransition::Updated);
+        assert_eq!(ctrl.on_key(KeyCode::Left), PackTransition::Updated);
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.selected), Some(2));
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.focused), Some(false));
+
+        assert_eq!(ctrl.on_key(KeyCode::Right), PackTransition::Updated);
+        assert_eq!(ctrl.on_key(KeyCode::Up), PackTransition::Updated);
+        assert_eq!(
+            ctrl.on_key(KeyCode::Enter),
+            PackTransition::SwitchProxy {
+                index: 1,
+                refetch: false
+            }
+        );
+        assert!(matches!(
+            ctrl.to_view_state(now),
+            PackViewState::Ready { .. }
+        ));
+
+        // 下载中锁定不可切换至右侧代理框。
+        assert_eq!(
+            ctrl.on_key(KeyCode::Enter),
+            PackTransition::StartDownload {
+                pack: "Vanilla-1.26.60".to_string()
+            }
+        );
+        assert_eq!(ctrl.on_key(KeyCode::Right), PackTransition::None);
+        assert_eq!(ctrl.proxy_info().as_ref().map(|p| p.focused), Some(false));
     }
 }

@@ -117,6 +117,19 @@ view_distance = 10
 chunks_per_tick = 128
 spawn_threshold = 56
 
+[version_packs]
+# 版本包目录与多协议并存设置（默认自动发现目录中全部兼容版本包，以协议号最高者为主包）。
+# Version-pack selection & multi-protocol coexistence (auto-discovers compatible
+# packs by default and picks the highest protocol version as authoritative primary).
+directory = "version_packs"
+auto_discover = true
+max_active_packs = 16
+# primary = "1.26.60"
+# protocol_packs = ["1.26.40", "1.26.50"]
+# motd_protocol = 2225
+# [version_packs.protocol_aliases]
+# "2226" = 2225
+
 [log]
 file_name_format = "sc_log_%Y-%m-%d_%H-%M-%S.log"
 flush_interval_ms = 200

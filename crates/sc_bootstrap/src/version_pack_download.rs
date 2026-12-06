@@ -23,16 +23,100 @@ use std::time::Duration;
 /// Repository contents API.
 const REPO_CONTENTS_API: &str = "https://api.github.com/repos/SculkBedrock/VersionPacks/contents/";
 
-/// 仓库 main 分支的 zipball（一次请求拿全部内容，避免逐文件递归）。
+/// 仓库 main 分支的 zipball（直连 codeload；镜像代理统一走 GitHub archive URL）。
 ///
-/// The repository's main-branch zipball (one request instead of per-file recursion).
+/// The repository's main-branch zipball (direct codeload; mirrors use the
+/// standard GitHub archive URL).
 const REPO_ZIPBALL: &str =
     "https://codeload.github.com/SculkBedrock/VersionPacks/zip/refs/heads/main";
+
+/// 供国内 GitHub 文件代理拼接的标准归档 URL。
+///
+/// Standard GitHub archive URL rewritten behind domestic mirror prefixes.
+const REPO_ARCHIVE_ZIP: &str =
+    "https://github.com/SculkBedrock/VersionPacks/archive/refs/heads/main.zip";
 
 /// zipball 解压后的顶层目录名。
 ///
 /// Top-level directory name inside the zipball.
 const ZIPBALL_ROOT: &str = "VersionPacks-main";
+
+/// GitHub 下载加速代理预设。
+///
+/// Preset GitHub download mirror/proxy option shown in the welcome UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitHubMirrorPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub prefix: &'static str,
+}
+
+/// 内置可选国内 GitHub 下载代理列表（第 0 项为直连）。
+///
+/// Built-in GitHub download mirror presets (index 0 = direct GitHub).
+pub const DEFAULT_GITHUB_MIRRORS: &[GitHubMirrorPreset] = &[
+    GitHubMirrorPreset {
+        id: "direct",
+        label: "直连 GitHub / Direct",
+        prefix: "",
+    },
+    GitHubMirrorPreset {
+        id: "gh-proxy.org",
+        label: "国内代理: gh-proxy.org",
+        prefix: "https://gh-proxy.org/",
+    },
+    GitHubMirrorPreset {
+        id: "ghfast.top",
+        label: "国内代理: ghfast.top",
+        prefix: "https://ghfast.top/",
+    },
+    GitHubMirrorPreset {
+        id: "ghproxy.net",
+        label: "国内代理: ghproxy.net",
+        prefix: "https://ghproxy.net/",
+    },
+    GitHubMirrorPreset {
+        id: "hk.gh-proxy.org",
+        label: "国内代理: hk.gh-proxy.org",
+        prefix: "https://hk.gh-proxy.org/",
+    },
+];
+
+/// 规整化镜像前缀：仅接受非空 `http://` 或 `https://` 前缀，并确保结尾带单个 `/`。
+///
+/// Normalizes a user/env/preset mirror prefix to `<scheme>://<host>.../`.
+pub fn normalize_mirror_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    let mut normalized = trimmed.trim_end_matches('/').to_string();
+    normalized.push('/');
+    Some(normalized)
+}
+
+/// 从环境变量 `SC_GITHUB_PROXY` 读取自定义 GitHub 镜像前缀（若合法）。
+///
+/// Reads an optional custom mirror prefix from `SC_GITHUB_PROXY`.
+pub fn env_github_mirror() -> Option<String> {
+    let raw = std::env::var("SC_GITHUB_PROXY").ok()?;
+    normalize_mirror_prefix(&raw)
+}
+
+/// 按可选镜像前缀构造仓库 zipball 下载 URL。
+///
+/// Builds the repository zipball URL for direct access or a domestic mirror.
+pub fn build_zipball_url(mirror_prefix: Option<&str>) -> String {
+    if let Some(prefix) = mirror_prefix.and_then(normalize_mirror_prefix) {
+        format!("{prefix}{REPO_ARCHIVE_ZIP}")
+    } else {
+        REPO_ZIPBALL.to_string()
+    }
+}
 
 /// Bounded response size for the GitHub contents JSON listing (4 MiB).
 const MAX_API_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -98,9 +182,20 @@ pub fn parse_remote_packs_json(body: &str) -> Result<Vec<RemotePack>, String> {
 }
 
 /// Fetch the repository main-branch zipball bytes (bounded by [`MAX_ARCHIVE_BYTES`]).
+/// Uses `SC_GITHUB_PROXY` when set, otherwise connects directly.
 pub fn fetch_repo_zipball(timeout: Duration) -> Result<Vec<u8>, String> {
+    let env_mirror = env_github_mirror();
+    fetch_repo_zipball_with_mirror(timeout, env_mirror.as_deref())
+}
+
+/// Fetch the repository main-branch zipball bytes through an optional GitHub mirror prefix.
+pub fn fetch_repo_zipball_with_mirror(
+    timeout: Duration,
+    mirror_prefix: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let url = build_zipball_url(mirror_prefix);
     http_get_bytes(
-        REPO_ZIPBALL,
+        &url,
         "application/octet-stream, */*",
         timeout,
         MAX_ARCHIVE_BYTES,
@@ -153,8 +248,19 @@ pub fn download_pack(
     dest_root: &Path,
     timeout: Duration,
 ) -> Result<PathBuf, String> {
+    let env_mirror = env_github_mirror();
+    download_pack_with_mirror(name, dest_root, timeout, env_mirror.as_deref())
+}
+
+/// 下载并解出指定版本包到 `dest_root/<name>`（可指定 GitHub 镜像前缀）。
+pub fn download_pack_with_mirror(
+    name: &str,
+    dest_root: &Path,
+    timeout: Duration,
+    mirror_prefix: Option<&str>,
+) -> Result<PathBuf, String> {
     ensure_pack_absent(name, dest_root)?;
-    let bytes = fetch_repo_zipball(timeout)?;
+    let bytes = fetch_repo_zipball_with_mirror(timeout, mirror_prefix)?;
     extract_pack_atomic(&bytes, name, dest_root)
 }
 
@@ -744,5 +850,32 @@ mod tests {
         let err = extract_pack_atomic(&bytes, "Pack", &root.0)
             .expect_err("refuses overwrite when manifest exists");
         assert!(err.contains("拒绝覆盖"));
+    }
+
+    #[test]
+    fn github_mirror_prefix_normalizes_and_rewrites_zipball_url() {
+        assert_eq!(normalize_mirror_prefix(""), None);
+        assert_eq!(normalize_mirror_prefix("   "), None);
+        assert_eq!(normalize_mirror_prefix("ftp://bad.mirror"), None);
+        assert_eq!(normalize_mirror_prefix("ghfast.top"), None);
+        assert_eq!(
+            normalize_mirror_prefix("https://gh-proxy.org"),
+            Some("https://gh-proxy.org/".to_string())
+        );
+        assert_eq!(
+            normalize_mirror_prefix(" https://ghfast.top/// "),
+            Some("https://ghfast.top/".to_string())
+        );
+
+        assert_eq!(build_zipball_url(None), REPO_ZIPBALL);
+        assert_eq!(build_zipball_url(Some("")), REPO_ZIPBALL);
+        assert_eq!(
+            build_zipball_url(Some("https://gh-proxy.org")),
+            format!("https://gh-proxy.org/{REPO_ARCHIVE_ZIP}")
+        );
+        assert_eq!(
+            build_zipball_url(Some("https://ghfast.top/")),
+            format!("https://ghfast.top/{REPO_ARCHIVE_ZIP}")
+        );
     }
 }
