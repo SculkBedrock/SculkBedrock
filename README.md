@@ -18,6 +18,18 @@
     <a href="LICENSE">
       <img src="https://img.shields.io/github/license/sculkbedrock/sculkbedrock?style=flat-square" alt="GitHub License">
     </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/actions/workflows/build.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/SculkBedrock/SculkBedrock/build.yml?style=flat-square&logo=githubactions&logoColor=white" alt="GitHub Actions">
+    </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/stargazers">
+      <img src="https://img.shields.io/github/stars/SculkBedrock/SculkBedrock?style=flat-square&logo=github" alt="GitHub Stars">
+    </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/issues">
+      <img src="https://img.shields.io/github/issues/SculkBedrock/SculkBedrock?style=flat-square&logo=github" alt="GitHub Issues">
+    </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/pulls">
+      <img src="https://img.shields.io/github/issues-pr/SculkBedrock/SculkBedrock?style=flat-square&logo=github" alt="GitHub Pull Requests">
+    </a>
     <a href="#-feedback--contact">
       <img src="https://img.shields.io/badge/QQ%20Group-1138993589-12B7F5?style=flat-square&logo=tencent-qq&logoColor=white" alt="QQ Group">
     </a>
@@ -86,13 +98,16 @@ The server **requires a version pack** to start and accept players.
 
 1. Download a pack from [VersionPack](https://github.com/SculkBedrock/VersionPacks) on GitHub, **or let the server automatically download it on startup**.
 2. If downloading manually, place the `.scver` file into the `version_packs/` directory.
-3. Plugin sources inside the version-pack repository live under `crates/sc_vanilla` — compile and package them into the version pack's `plugins` directory.
+3. Plugin sources inside the version-pack repository live under `crates/sc_vanilla` — you can compile and package them into the version pack's `plugins` directory, **or download pre-built artifacts directly from GitHub Actions**.
 
 ### 2. Configuration
 
 - Configure ports, MOTD, view distance, per-tick chunk budget, and spawn threshold in [`server_properties.toml`](server_properties.toml).
 
 ### 3. Build & Run
+
+> [!TIP]
+> You can also download the **latest SculkBedrock builds** and **version-pack built-in plugins** directly from **GitHub Actions** artifacts without compiling from source.
 
 ```shell
 # Run directly

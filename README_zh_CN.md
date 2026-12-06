@@ -18,6 +18,18 @@
     <a href="LICENSE">
       <img src="https://img.shields.io/github/license/sculkbedrock/sculkbedrock?style=flat-square" alt="GitHub License">
     </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/actions/workflows/build.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/SculkBedrock/SculkBedrock/build.yml?style=flat-square&logo=githubactions&logoColor=white" alt="GitHub Actions">
+    </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/stargazers">
+      <img src="https://img.shields.io/github/stars/SculkBedrock/SculkBedrock?style=flat-square&logo=github" alt="GitHub Stars">
+    </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/issues">
+      <img src="https://img.shields.io/github/issues/SculkBedrock/SculkBedrock?style=flat-square&logo=github" alt="GitHub Issues">
+    </a>
+    <a href="https://github.com/SculkBedrock/SculkBedrock/pulls">
+      <img src="https://img.shields.io/github/issues-pr/SculkBedrock/SculkBedrock?style=flat-square&logo=github" alt="GitHub Pull Requests">
+    </a>
     <a href="#-反馈与联系">
       <img src="https://img.shields.io/badge/QQ%E7%BE%A4-1138993589-12B7F5?style=flat-square&logo=tencent-qq&logoColor=white" alt="QQ 群">
     </a>
@@ -86,13 +98,16 @@
 
 1. 从 GitHub 的 [VersionPack](https://github.com/SculkBedrock/VersionPacks) 仓库获取，**或由服务端在启动时自动下载**。
 2. 若手动下载，请将 `.scver` 文件放入 `version_packs/` 目录。
-3. 版本包内的插件代码位于版本包仓库的 `crates/sc_vanilla` 下，需要您自行编译并打包至版本包 `plugins` 目录中。
+3. 版本包内的插件代码位于版本包仓库的 `crates/sc_vanilla` 下，您可以自行编译并打包至版本包 `plugins` 目录中，**也可直接从 GitHub Actions 获取预编译产物**。
 
 ### 2. 配置
 
 - 常用配置位于 [`server_properties.toml`](server_properties.toml)（端口、MOTD、视距、每 tick 区块数、出生阈值）。
 
 ### 3. 构建与运行
+
+> [!TIP]
+> 您也可以直接从 **GitHub Actions** 的构建产物中获取**最新 SculkBedrock 版本**与**版本包内置插件**，无需手动从源码编译。
 
 ```shell
 # 直接运行
