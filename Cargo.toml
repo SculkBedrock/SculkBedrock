@@ -36,8 +36,6 @@ members = [
     "crates/sc_recipe",
     "crates/sc_console",
     "crates/sc_plugin_api",
-    "crates/sc_vanilla/crates/overworld_generator",
-    "crates/sc_vanilla/crates/overworld_generator_host",
     "crates/sc_error",
     "crates/sc_error/sc_error_macros",
 ]

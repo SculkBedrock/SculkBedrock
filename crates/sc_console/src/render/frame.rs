@@ -5,6 +5,10 @@ use super::boot::render_boot_header;
 use super::logview::{build_log_styled, emit_log_zone_row};
 
 pub(super) fn build_frame(f: &Frame) -> (Vec<String>, (u16, u16)) {
+    build_frame_with_style(f, style_enabled())
+}
+
+pub(super) fn build_frame_with_style(f: &Frame, styled: bool) -> (Vec<String>, (u16, u16)) {
     let width = (f.width as usize).max(1);
     let height = (f.height as usize).max(1);
     if height <= HEADER_ROWS + INPUT_ROWS + STATUS_ROWS {
@@ -15,7 +19,6 @@ pub(super) fn build_frame(f: &Frame) -> (Vec<String>, (u16, u16)) {
         );
         return (rows, (0, 0));
     }
-    let styled = style_enabled();
     let locked = f.phase != ServerPhase::Running;
     // Right player panel: wide windows reserve fixed columns on the log right (title/input/status stay full width).
     let show_panel = side_panel_visible(width);
@@ -636,7 +639,8 @@ pub(super) fn build_frame(f: &Frame) -> (Vec<String>, (u16, u16)) {
 
 #[cfg(test)]
 pub(super) fn render<W: Write>(w: &mut W, f: &Frame) -> std::io::Result<(u16, u16)> {
-    let (rows, cursor) = build_frame(f);
+    // Unit tests assert SGR color/style escapes regardless of the runner's `TERM`/`NO_COLOR`.
+    let (rows, cursor) = build_frame_with_style(f, true);
     w.write_all(rows.join("\r\n").as_bytes())?;
     Ok(cursor)
 }

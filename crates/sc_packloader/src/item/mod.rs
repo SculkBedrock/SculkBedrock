@@ -1246,9 +1246,32 @@ mod tests {
     /// fail silently, turning the item inedible).
     #[test]
     fn shipped_food_json_yields_food_and_use_duration() {
-        let apple = parse_item(include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/apple.json"
-        ));
+        let apple = parse_item(
+            r#"{
+              "format_version": "1.26.30",
+              "minecraft:item": {
+                "description": {
+                  "identifier": "minecraft:apple",
+                  "menu_category": { "category": "items" }
+                },
+                "components": {
+                  "minecraft:display_name": { "value": "item.apple.name" },
+                  "minecraft:food": {
+                    "nutrition": 4,
+                    "saturation_modifier": 0.3
+                  },
+                  "minecraft:icon": { "textures": { "default": "apple" } },
+                  "minecraft:tags": { "tags": ["minecraft:is_food"] },
+                  "minecraft:use_animation": { "value": "eat" },
+                  "minecraft:use_modifiers": {
+                    "start_using": "always",
+                    "use_duration": 1.6,
+                    "movement_modifier": 0.35
+                  }
+                }
+              }
+            }"#,
+        );
         let components = apple.components.as_ref().expect("apple components");
         let food = components.get::<Food>().expect("apple food parses");
         assert_eq!(food.nutrition, 4);
@@ -1257,9 +1280,25 @@ mod tests {
         assert!((food.saturation_modifier.ratio() - 0.3).abs() < 1e-6);
         assert_eq!(components.use_duration_ticks(), Some(32));
 
-        let honey = parse_item(include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/honey_bottle.json"
-        ));
+        let honey = parse_item(
+            r#"{
+              "format_version": "1.14",
+              "minecraft:item": {
+                "description": { "identifier": "minecraft:honey_bottle" },
+                "components": {
+                  "minecraft:use_duration": 40,
+                  "minecraft:max_stack_size": 16,
+                  "minecraft:food": {
+                    "nutrition": 6,
+                    "saturation_modifier": "poor",
+                    "can_always_eat": true,
+                    "using_converts_to": "glass_bottle",
+                    "remove_effects": ["poison"]
+                  }
+                }
+              }
+            }"#,
+        );
         let components = honey.components.as_ref().expect("honey components");
         let food = components.get::<Food>().expect("honey food parses");
         assert!(food.can_always_eat);
@@ -1279,9 +1318,17 @@ mod tests {
 
     #[test]
     fn legacy_tool_ships_durability_like_data_driven_items() {
-        let tool = parse_item(include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/wooden_pickaxe.json"
-        ));
+        let tool = parse_item(
+            r#"{
+              "format_version": "1.10.0",
+              "minecraft:item": {
+                "description": { "identifier": "minecraft:wooden_pickaxe" },
+                "components": {
+                  "minecraft:durability": { "max_durability": 60 }
+                }
+              }
+            }"#,
+        );
         let tag = tool.to_network_component_tag();
         let components = tag
             .get("components")
@@ -1313,10 +1360,21 @@ mod tests {
     /// Data-driven items (with `minecraft:icon`) still ship `minecraft:durability`.
     #[test]
     fn data_driven_item_still_ships_durability() {
-        // Shipped JSON is JSONC; strip comments exactly like the pack loader does.
-        let raw = include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/diamond_spear.json"
-        );
+        // Shipped JSON may be JSONC; strip comments exactly like the pack loader does.
+        let raw = r#"{
+          "format_version": "1.21.100",
+          "minecraft:item": {
+            "description": { "identifier": "minecraft:diamond_spear" },
+            "components": {
+              "minecraft:icon": { "textures": { "default": "diamond_spear" } },
+              // JSONC comment should be stripped by StripComments
+              "minecraft:durability": {
+                "max_durability": 1560,
+                "damage_chance": { "min": 0, "max": 100 }
+              }
+            }
+          }
+        }"#;
         let item = match serde_json::from_reader::<_, MinecraftJsonDeserializer>(
             json_comments::StripComments::new(raw.as_bytes()),
         )
@@ -1523,18 +1581,95 @@ mod tests {
         assert_eq!(fuel.duration, 80.0);
     }
 
-    /// 端到端探针：真实版本包编译出的组件表必须能按**网络运行时 id**查到
-    /// 苹果的 `minecraft:food` 与 `minecraft:use_duration`（`--ignored` 运行）。
+    /// 端到端测试：通过 `VersionPackLoader` 加载自建临时版本包并按**网络运行时 id**
+    /// 查到食物、桶、燃料与剑组件。
     ///
-    /// End-to-end probe: the table compiled from the real version pack must answer
-    /// for apple by its **network runtime id** (run with `--ignored`).
+    /// End-to-end test: loads a self-built temporary version pack via
+    /// `VersionPackLoader` and resolves food, bucket, fuel, and sword components
+    /// by **network runtime id**.
     #[test]
-    #[ignore = "reads the real version pack; run with --ignored"]
     fn real_version_pack_compiles_food_components() {
         use crate::version_control::loader::VersionPackLoader;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../version_packs");
-        let versions = VersionPackLoader::new(root).get_versions();
+        struct TempRoot(std::path::PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sc_item_comp_pack_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _guard = TempRoot(root.clone());
+        let _ = std::fs::remove_dir_all(&root);
+        let pack_dir = root.join("test_pack");
+        let bp_items = pack_dir.join("behavior_packs/vanilla/items");
+        std::fs::create_dir_all(pack_dir.join("definitions")).unwrap();
+        std::fs::create_dir_all(&bp_items).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.json"),
+            r#"{"name":"TestPack","description":"test","authors":[],"minecraft_version":"1.26.40","protocol_version":2168}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack_dir.join("definitions/runtime.json"),
+            r#"[
+                {"name":"minecraft:apple","id":285,"version":2,"componentBased":true},
+                {"name":"minecraft:bucket","id":360,"version":2,"componentBased":false},
+                {"name":"minecraft:water_bucket","id":361,"version":2,"componentBased":false},
+                {"name":"minecraft:lava_bucket","id":362,"version":2,"componentBased":false},
+                {"name":"minecraft:flint_and_steel","id":299,"version":2,"componentBased":false},
+                {"name":"minecraft:wooden_sword","id":308,"version":2,"componentBased":false},
+                {"name":"minecraft:netherite_sword","id":604,"version":2,"componentBased":false}
+            ]"#,
+        )
+        .unwrap();
+        std::fs::write(pack_dir.join("definitions/attributes.json"), b"{}").unwrap();
+        std::fs::write(pack_dir.join("definitions/entity_identifiers.nbt"), b"\x00").unwrap();
+        std::fs::write(
+            pack_dir.join("behavior_packs/vanilla/manifest.json"),
+            r#"{"format_version":2,"header":{"name":"vanilla","uuid":"00000000-0000-0000-0000-000000000010","version":[1,0,0]}}"#,
+        )
+        .unwrap();
+        let items: [(&str, &str); 7] = [
+            (
+                "apple.json",
+                r#"{"format_version":"1.26.30","minecraft:item":{"description":{"identifier":"minecraft:apple"},"components":{"minecraft:food":{"nutrition":4,"saturation_modifier":0.3},"minecraft:use_modifiers":{"start_using":"always","use_duration":1.6}}}}"#,
+            ),
+            (
+                "bucket.json",
+                r#"{"format_version":"1.21.100","minecraft:item":{"description":{"identifier":"minecraft:bucket"},"components":{"sc:bucket":{"infinite":false,"fills":{"water":"minecraft:water_bucket","lava":"minecraft:lava_bucket"}}}}}"#,
+            ),
+            (
+                "water_bucket.json",
+                r#"{"format_version":"1.21.100","minecraft:item":{"description":{"identifier":"minecraft:water_bucket"},"components":{"sc:use_place_block":{"block":"minecraft:water","sound":"bucket.empty.water","cost":"replace","replace_with":"minecraft:bucket"}}}}"#,
+            ),
+            (
+                "lava_bucket.json",
+                r#"{"format_version":"1.21.100","minecraft:item":{"description":{"identifier":"minecraft:lava_bucket"},"components":{"minecraft:fuel":{"duration":1000.0},"sc:use_place_block":{"block":"minecraft:lava","sound":"bucket.empty.lava","cost":"replace","replace_with":"minecraft:bucket"}}}}"#,
+            ),
+            (
+                "flint_and_steel.json",
+                r#"{"format_version":"1.21.100","minecraft:item":{"description":{"identifier":"minecraft:flint_and_steel"},"components":{"sc:use_place_block":{"block":"minecraft:fire","sound":"fire.ignite","cost":"durability","require_solid_below":true}}}}"#,
+            ),
+            (
+                "wooden_sword.json",
+                r#"{"format_version":"1.10.0","minecraft:item":{"description":{"identifier":"minecraft:wooden_sword"},"components":{"sc:sword":true}}}"#,
+            ),
+            (
+                "netherite_sword.json",
+                r#"{"format_version":"1.10.0","minecraft:item":{"description":{"identifier":"minecraft:netherite_sword"},"components":{"sc:sword":true}}}"#,
+            ),
+        ];
+        for (file, body) in items {
+            std::fs::write(bp_items.join(file), body).unwrap();
+        }
+
+        let versions = VersionPackLoader::new(&root).get_versions();
         let mut selected = versions
             .into_iter()
             .max_by_key(|version| version.manifest.protocol_version)
@@ -1556,13 +1691,9 @@ mod tests {
             .expect("apple food by network runtime id");
         assert_eq!(food.nutrition, 4);
         assert!((food.saturation_modifier.ratio() - 0.3).abs() < 1e-6);
-        // 苹果最终生效的是 merged vanilla 定义：时长写在
-        // `minecraft:use_modifiers.use_duration = 1.6`（秒）里。
         assert_eq!(table.use_duration_ticks(apple), Some(32));
-        // The packet-side identity must agree: sc_item's ItemRegistry uses the same id space.
         assert_eq!(apple, 285, "apple is item id 285 on the wire");
 
-        // Verify real vanilla pack sc:bucket + sc:use_place_block + minecraft:fuel + sc:sword definitions load cleanly.
         let empty_bucket_id = manager
             .get_runtime_id("minecraft:bucket")
             .expect("bucket runtime id") as u16;
@@ -1616,15 +1747,7 @@ mod tests {
         assert_eq!(flint.effective_cost(), UsePlaceCost::Durability);
         assert!(flint.require_solid_below);
 
-        for sword_name in [
-            "minecraft:wooden_sword",
-            "minecraft:stone_sword",
-            "minecraft:copper_sword",
-            "minecraft:iron_sword",
-            "minecraft:golden_sword",
-            "minecraft:diamond_sword",
-            "minecraft:netherite_sword",
-        ] {
+        for sword_name in ["minecraft:wooden_sword", "minecraft:netherite_sword"] {
             let sid = manager
                 .get_runtime_id(sword_name)
                 .unwrap_or_else(|| panic!("{sword_name} runtime id")) as u16;

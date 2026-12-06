@@ -1209,8 +1209,12 @@ mod tests {
     /// Build a minimal synthetic version pack directory (same layout as
     /// the zip form). Returns the dir path; callers remove it when done.
     fn make_mini_pack_dir(tag: &str, with_inner_pack: bool) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("sc_pack_dir_test_{tag}_{}", std::process::id()));
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sc_pack_dir_test_{tag}_{}_{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let manifest = serde_json::json!({
             "name": "MiniDirTest",
@@ -1275,8 +1279,10 @@ mod tests {
 
     #[test]
     fn dir_pack_without_manifest_is_skipped() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "sc_pack_dir_test_nomanifest_{}",
+            "sc_pack_dir_test_nomanifest_{}_{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1288,7 +1294,12 @@ mod tests {
 
     #[test]
     fn version_scan_discovers_pack_dirs_beside_zips() {
-        let root = std::env::temp_dir().join(format!("sc_pack_scan_test_{}", std::process::id()));
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sc_pack_scan_test_{}_{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // A directory pack (moved into place), a junk dir, and a dot-dir.

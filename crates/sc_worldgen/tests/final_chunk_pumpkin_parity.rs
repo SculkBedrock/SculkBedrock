@@ -16,8 +16,10 @@
 //!    以 `#[ignore]` 标记为待完成项；引擎对齐后移除 ignore 即成为回归门禁。
 //!    底座三阶段的金值已由 `pumpkin_parity.rs` 独立覆盖并全部通过。
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use sc_world::block_dictionary::{BlockStateDictionary, air_runtime_id};
@@ -25,74 +27,16 @@ use sc_world::chunk::{BlockRuntimeId, Chunk, ChunkPosition};
 use sc_world::storage::{ChunkGenerationRequest, ChunkKey, WorldGenerator};
 use sc_worldgen::block_map::BlockRegistryMap;
 use sc_worldgen::layer3_decoration::DecorationScope;
-use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, DimensionConfig, WorldgenSources};
+use sc_worldgen::{BuiltinWorldGenerator, CompiledPackAssets, CompiledWorldgen, DimensionConfig};
 use serde::Deserialize;
 use sha2::Digest as _;
-
-fn wg_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/worldgen")
-}
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-fn load_json_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn visit(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(cur) else { return };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                visit(base, &p, out);
-            } else if p.extension().is_some_and(|e| e == "json") {
-                if let Ok(rel) = p.strip_prefix(base) {
-                    let key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        out.insert(key, bytes);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out);
-    out
-}
-
-fn load_sources() -> WorldgenSources {
-    let wg = wg_root();
-    WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    }
-}
-
-fn pack_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions")
-}
-
-/// 加载版本包中的世界生成扩展资产（configured/placed feature、biome、block tags）。
-fn load_pack_assets() -> Arc<sc_worldgen::CompiledPackAssets> {
-    use sc_worldgen::WorldgenPackSources;
-    let defs = pack_root();
-    let wg = defs.join("worldgen");
-    let pack = WorldgenPackSources {
-        biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
-        configured_features: load_json_tree(&wg.join("configured_feature")),
-        placed_features: load_json_tree(&wg.join("placed_feature")),
-        worldgen_biomes: load_json_tree(&wg.join("biome")),
-        block_tags: load_json_tree(&wg.join("block_tags")),
-        block_state_providers: load_json_tree(&wg.join("block_state_provider")),
-        worldgen_structure_sets: load_json_tree(&wg.join("structure_set")),
-        ..Default::default()
-    };
-    Arc::new(sc_worldgen::CompiledPackAssets::compile(&pack))
+fn load_external_sources_and_assets() -> (sc_worldgen::WorldgenSources, Arc<CompiledPackAssets>) {
+    common::load_external_worldgen_sources()
 }
 
 #[derive(Deserialize)]
@@ -379,12 +323,13 @@ fn generate_final_chunk(
 /// 守卫：所有最终区块方块都能映射到 PumpkinMC 注册表。
 #[test]
 fn final_chunk_block_states_are_pumpkin_mappable() {
-    let sources = load_sources();
+    let sources = common::synthetic_worldgen_sources();
+    let pack_assets = Arc::new(CompiledPackAssets::compile(&common::synthetic_pack_sources()));
     let lookup = build_state_lookup();
     for dim_id in ["minecraft:overworld", "minecraft:nether", "minecraft:end"] {
         let compiled = CompiledWorldgen::compile(&sources, dim_id)
             .expect("compile worldgen")
-            .with_pack_assets(load_pack_assets());
+            .with_pack_assets(pack_assets.clone());
         let dim = compiled.settings().dimension.clone();
         // 金值 fixture 由 PumpkinMC 的「单区块特征流程」产出，因此按中心起源对拍。
         let gen =
@@ -408,9 +353,9 @@ fn final_chunk_block_states_are_pumpkin_mappable() {
 
 /// 完整三层最终区块 `features` 阶段与 PumpkinMC 的位级对齐目标。
 #[test]
-#[ignore = "structure alignment and nether features still in progress"]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn final_features_stage_matches_pumpkin() {
-    let sources = load_sources();
+    let (sources, pack_assets) = load_external_sources_and_assets();
     let lookup = build_state_lookup();
     let mut all_failures = Vec::new();
     for (dim_id, fixture) in [
@@ -420,7 +365,7 @@ fn final_features_stage_matches_pumpkin() {
     ] {
         let compiled = CompiledWorldgen::compile(&sources, dim_id)
             .expect("compile worldgen")
-            .with_pack_assets(load_pack_assets());
+            .with_pack_assets(pack_assets.clone());
         let dim = compiled.settings().dimension.clone();
         // 金值 fixture 由 PumpkinMC 的「单区块特征流程」产出，因此按中心起源对拍。
         let gen =
@@ -472,8 +417,9 @@ fn final_features_stage_matches_pumpkin() {
 /// - 末地 4/4 区块 16/16 子区块与全块 SHA-256 逐位一致；
 /// - 主世界 `(14,5)` 仅地下 `TrialChambers` 所在的 `[0, 1, 2, 3]` 子区块存在已知结构残差，其余 20/24 子区块逐位一致。
 #[test]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn final_features_stage_is_within_known_residual() {
-    let sources = load_sources();
+    let (sources, pack_assets) = load_external_sources_and_assets();
     let lookup = build_state_lookup();
     for (dim_id, fixture) in [
         ("minecraft:overworld", "stage_hashes.json"),
@@ -482,7 +428,7 @@ fn final_features_stage_is_within_known_residual() {
     ] {
         let compiled = CompiledWorldgen::compile(&sources, dim_id)
             .expect("compile worldgen")
-            .with_pack_assets(load_pack_assets());
+            .with_pack_assets(pack_assets.clone());
         let dim = compiled.settings().dimension.clone();
         let gen = BuiltinWorldGenerator::new_with_scope(&compiled, 0, DecorationScope::CenterOnly);
         for dump in load_dumps(fixture) {

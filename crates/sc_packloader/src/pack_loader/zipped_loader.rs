@@ -191,8 +191,20 @@ mod tests {
 
     #[test]
     fn overlay_scan_loads_pack_dirs_beside_zips() {
-        let root =
-            std::env::temp_dir().join(format!("sc_overlay_scan_test_{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct TempRoot(std::path::PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sc_overlay_scan_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _guard = TempRoot(root.clone());
         let _ = std::fs::remove_dir_all(&root);
         let pack = root.join("overlay1");
         std::fs::create_dir_all(pack.join("items")).unwrap();

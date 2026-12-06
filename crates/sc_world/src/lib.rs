@@ -7,6 +7,7 @@ use crate::chunk_executor::WorldChunkExecutor;
 use crate::chunk_view::{ChunkSendSettings, LevelChunkCache};
 use crate::manager::{MinecraftWorldId, MinecraftWorldManager};
 use crate::world_loader::dir_loader::WorldDirectoryLoader;
+use crate::world_loader::worlds::dir::DirectoryWorld;
 use crate::world_loader::WorldLoaderTrait;
 use crate::writeback::ChunkWritebackExecutor;
 use chrono::Local;
@@ -328,6 +329,37 @@ fn wait_for_overworld(
     }
 }
 
+/// 把 `[world] seed` 解析成世界种子。
+///
+/// Parses `[world] seed` into a world seed.
+///
+/// - 空或 `random`：取当前时间派生一个随机种子；
+/// - 十进制整数：直接使用；
+/// - 其他字符串：FNV-1a 哈希成确定性种子（与原版"文本种子"手感一致）。
+///
+/// - empty or `random`: derive a random seed from the clock;
+/// - decimal integer: use it verbatim;
+/// - anything else: FNV-1a hash into a deterministic seed.
+fn parse_world_seed(raw: &str) -> i64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("random") {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return ((nanos as u64) ^ ((nanos >> 64) as u64)) as i64;
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return value;
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in trimmed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash as i64
+}
+
 /// 启动期加载世界：扫描 `worlds/` 目录、分类主世界/下界/末地，
 /// 创建区块执行器与写回执行器并注册为 ECS 资源；失败时发 SCExit。
 ///
@@ -354,6 +386,46 @@ fn load_world(world: World, server_properties: Res<ServerProperties>) {
     let the_nether_name = server_properties.the_nether_name.clone();
     let the_end_name = server_properties.the_end_name.clone();
     let mut worlds = loader.get_worlds();
+    // 没有主世界时先尝试**自动创建**（目录缺失，或目录里没有可解析的 level.dat）：
+    // 首次部署不该卡在"等你放一个世界进来"，而应该直接开出一个可玩的默认世界。
+    // 只有创建失败（磁盘只读、模板损坏等）才退回等待循环。
+    //
+    // When the overworld is absent, try to **create** it first (missing directory
+    // or unparsable level.dat): a fresh deploy should produce a playable world
+    // instead of waiting for one to appear. Only a failed creation (read-only
+    // disk, corrupt template, ...) falls back to the wait loop.
+    if !has_overworld_name(&worlds, &overworld_name) {
+        let target_dir = loader.dir().join(&overworld_name);
+        let level_dat = target_dir.join("level.dat");
+        let needs_create =
+            !level_dat.is_file() || crate::data_reader::WorldDataReader::new(level_dat).is_err();
+        if needs_create {
+            let seed = parse_world_seed(&server_properties.seed);
+            match DirectoryWorld::create_default_world(target_dir, &overworld_name, seed) {
+                Ok(_) => {
+                    info!(
+                        "{}",
+                        t_log!(
+                            "console.world.auto_created",
+                            name = overworld_name,
+                            seed = seed
+                        )
+                    );
+                    worlds = loader.get_worlds();
+                }
+                Err(error) => {
+                    log::warn!(
+                        "{}",
+                        t_log!(
+                            "console.world.auto_create_fail",
+                            name = overworld_name,
+                            error = error
+                        )
+                    );
+                }
+            }
+        }
+    }
     // No overworld yet (fresh deploy): pause startup and wait instead of
     // exiting, so the user can add worlds without restarting the process.
     if !has_overworld_name(&worlds, &overworld_name) {

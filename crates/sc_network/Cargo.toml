@@ -33,23 +33,16 @@ tokio = { workspace = true, features = ["rt", "sync", "macros", "io-util", "time
 uuid = { workspace = true, features = ["v4", "v3"] }
 serde.workspace = true
 serde_json.workspace = true
-jwt = "0.16.0"
 jsonwebtoken = "9.3.0"
 p384 = { version = "=0.13.0", features = ["arithmetic", "ecdh", "pkcs8"] }
 aes = "0.8"
 base64 = "=0.23.1"
 rand = "0.8.5"
 sha2.workspace = true
-hmac = "0.12.0"
 flate2.workspace = true
 snap = "=1.1.2"
 async-trait = "=0.1.92"
 lazy_static = "=1.5.1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-md-5 = "0.10"
-[dev-dependencies]
-sc_vanilla_overworld = { path = "../sc_vanilla/crates/overworld_generator" }
-zip = "=8.6.0"
-
 [lints]
 workspace = true

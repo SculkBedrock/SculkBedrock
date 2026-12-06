@@ -1,54 +1,12 @@
 //! Phase 1 验收测试：Noise 基元、DensityPlan DAG 编译、角点插值精度、三维度真实地形与 Zero-Alloc Scratch 校验。
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+mod common;
 
 use sc_worldgen::density::ChunkNoiseSampler;
 use sc_worldgen::noise::{DoublePerlinNoise, SimplexNoise};
 use sc_worldgen::random::PositionalFactory;
 use sc_worldgen::schema::noise::NoiseParameters;
-use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, WorldgenSources};
-
-fn pack_wg_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/worldgen")
-}
-
-fn load_json_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn visit(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(cur) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                visit(base, &p, out);
-            } else if p.extension().is_some_and(|e| e == "json") {
-                if let Ok(rel) = p.strip_prefix(base) {
-                    let key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        out.insert(key, bytes);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out);
-    out
-}
-
-fn load_vanilla_sources() -> WorldgenSources {
-    let wg = pack_wg_root();
-    WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    }
-}
+use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen};
 
 #[test]
 fn double_perlin_noise_stays_bounded_and_symmetric() {
@@ -80,7 +38,7 @@ fn simplex_end_islands_produces_central_island_and_void_ring() {
 
 #[test]
 fn interpolated_cell_corners_match_direct_scalar_sampling_bit_exact() {
-    let sources = load_vanilla_sources();
+    let sources = common::synthetic_worldgen_sources();
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
     let gen = BuiltinWorldGenerator::new(&compiled, 987654321);
     let plan = compiled.plan();
@@ -111,7 +69,7 @@ fn interpolated_cell_corners_match_direct_scalar_sampling_bit_exact() {
 
 #[test]
 fn overworld_nether_end_generate_expected_terrain_profiles() {
-    let sources = load_vanilla_sources();
+    let sources = common::synthetic_worldgen_sources();
 
     // 1. Overworld: (0,0) 深层有石头、高空 y=310 为空气，spawn 在陆地
     let ow = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
@@ -152,7 +110,7 @@ fn overworld_nether_end_generate_expected_terrain_profiles() {
 
 #[test]
 fn scratch_buffer_performs_zero_slab_reallocations_after_warmup() {
-    let sources = load_vanilla_sources();
+    let sources = common::synthetic_worldgen_sources();
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
     let gen = BuiltinWorldGenerator::new(&compiled, 777);
 

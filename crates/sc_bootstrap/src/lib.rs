@@ -12,6 +12,7 @@
 
 pub mod bootstrap;
 pub mod console_bridge;
+pub mod version_pack_download;
 
 use sc_block::SCBlockPlugin;
 use sc_command::SCCommandPlugin;

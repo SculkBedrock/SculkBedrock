@@ -1,52 +1,14 @@
-//! 对齐 PumpkinMC 的黄金测试（对照 Pumpkin `density_function/test.rs` 与 `parity_fingerprint_test.rs`）。
+//! 对齐 PumpkinMC 的黄金测试（体积采样测试默认运行；完整原版包金值哈希对拍通过 `--ignored` 运行）。
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+mod common;
 
 use md5::{Digest as _, Md5};
 use sc_worldgen::biome::ChunkBiomeCache;
 use sc_worldgen::density::ChunkNoiseSampler;
 use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, WorldgenSources};
 
-fn pack_wg_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/worldgen")
-}
-
-fn load_json_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn visit(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(cur) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                visit(base, &p, out);
-            } else if p.extension().is_some_and(|e| e == "json") {
-                if let Ok(rel) = p.strip_prefix(base) {
-                    let key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        out.insert(key, bytes);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out);
-    out
-}
-
-fn load_vanilla_sources() -> WorldgenSources {
-    let wg = pack_wg_root();
-    WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    }
+fn load_external_sources() -> WorldgenSources {
+    common::load_external_worldgen_sources().0
 }
 
 fn assert_close(label: &str, actual: f32, expected: f32) {
@@ -57,8 +19,9 @@ fn assert_close(label: &str, actual: f32, expected: f32) {
 }
 
 #[test]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn overworld_seed_0_matches_pumpkin_density_router_values() {
-    let sources = load_vanilla_sources();
+    let sources = load_external_sources();
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
     let gen = BuiltinWorldGenerator::new(&compiled, 0);
     let plan = compiled.plan();
@@ -130,8 +93,9 @@ fn compute_biome_md5(
 }
 
 #[test]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn overworld_nether_end_biomes_match_pumpkin_hashes() {
-    let sources = load_vanilla_sources();
+    let sources = load_external_sources();
 
     let ow = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
     let ow_gen = BuiltinWorldGenerator::new(&ow, 13579);
@@ -219,7 +183,7 @@ fn overworld_nether_end_biomes_match_pumpkin_hashes() {
 
 #[test]
 fn sample_volume_matches_direct_sampling_on_corners_and_cells() {
-    let sources = load_vanilla_sources();
+    let sources = common::synthetic_worldgen_sources();
     for dim_id in ["minecraft:overworld", "minecraft:nether", "minecraft:end"] {
         let compiled = CompiledWorldgen::compile(&sources, dim_id).unwrap();
         let gen = BuiltinWorldGenerator::new(&compiled, 0);
@@ -339,8 +303,9 @@ fn compute_noise_stage_hashes(
 }
 
 #[test]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn noise_stage_matches_pumpkin_stage_hashes() {
-    let sources = load_vanilla_sources();
+    let sources = load_external_sources();
 
     let ow = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
     let ow_gen0 = BuiltinWorldGenerator::new(&ow, 0);
@@ -563,8 +528,9 @@ fn compute_chunk_block_stage_hashes(
 }
 
 #[test]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn surface_stage_matches_pumpkin_stage_hashes() {
-    let sources = load_vanilla_sources();
+    let sources = load_external_sources();
     let state_map = build_pumpkin_state_lookup();
 
     let ow = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();
@@ -699,8 +665,9 @@ fn surface_stage_matches_pumpkin_stage_hashes() {
 }
 
 #[test]
+#[ignore = "requires external Vanilla worldgen pack; set SCULK_VERSION_PACK_DIR or place pack in version_packs/"]
 fn carvers_stage_matches_pumpkin_stage_hashes() {
-    let sources = load_vanilla_sources();
+    let sources = load_external_sources();
     let state_map = build_pumpkin_state_lookup();
 
     let ow = CompiledWorldgen::compile(&sources, "minecraft:overworld").unwrap();

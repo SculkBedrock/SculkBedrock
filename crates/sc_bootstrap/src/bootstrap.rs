@@ -128,8 +128,16 @@ log_level = "info"
 
 [debug]
 # Outbound-blocked packet ids for live-disconnect bisection (decimal or TOML
-# hex like 0x34 both accepted). Empty in production.
+# hex like 0x34 both accepted).
+#
+# 默认屏蔽这两个：客户端在玩家列表/生物群系定义缺失时也能正常进服，
+# 便于排查"进服即卡在加载页"的问题；需要完整行为时把它们注释掉。
+# Blocked by default so clients can join without PlayerList/BiomeDefinition —
+# useful when bisecting a client stuck on the loading screen. Comment them out
+# to restore full behaviour.
 blocked_packets = [
+    0x3f, # PlayerList
+    0x7a, # BiomeDefinition
 ]
 "#;
 
@@ -1541,26 +1549,113 @@ mod tests {
         assert!(!filtered.contains_key("minecraft:ghost"));
     }
 
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("测试目录创建失败");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_dimension_jsons() -> [(&'static str, &'static [u8]); 3] {
+        [
+            (
+                "overworld.json",
+                br#"{
+                    "format_version": "1.26.40",
+                    "sc:dimension": {
+                        "description": {"identifier": "minecraft:overworld", "wire_dimension_id": 0, "visual_kind": "overworld"},
+                        "bounds": {"min_y": -64, "max_y": 319, "logical_height": 384},
+                        "coordinate_scale": 1.0,
+                        "storage": {"mode": "single_db", "leveldb_dimension_id": 0, "folder_name": "OverWorld"},
+                        "worldgen": {"generator_kind": "noise", "noise_settings": "minecraft:overworld", "fixed_biome": null},
+                        "capabilities": {
+                            "ultrawarm": false, "water_evaporates": false, "lava_fast_flow": false,
+                            "lava_flow_push_strength": 0.0023, "natural": true, "bed_works": true,
+                            "respawn_anchor_works": false, "has_skylight": true, "has_ceiling": false,
+                            "piglin_safe": false, "raids_enabled": true
+                        },
+                        "portal": {"nether_portal_target": "minecraft:the_nether", "end_portal_target": "minecraft:the_end", "spawn_platform": "none"}
+                    }
+                }"#,
+            ),
+            (
+                "the_nether.json",
+                br#"{
+                    "format_version": "1.26.40",
+                    "sc:dimension": {
+                        "description": {"identifier": "minecraft:the_nether", "wire_dimension_id": 1, "visual_kind": "nether"},
+                        "bounds": {"min_y": 0, "max_y": 127, "logical_height": 128},
+                        "coordinate_scale": 8.0,
+                        "storage": {"mode": "single_db", "leveldb_dimension_id": 1, "folder_name": "TheNether"},
+                        "worldgen": {"generator_kind": "noise", "noise_settings": "minecraft:nether", "fixed_biome": null},
+                        "capabilities": {
+                            "ultrawarm": true, "water_evaporates": true, "lava_fast_flow": true,
+                            "lava_flow_push_strength": 0.007, "natural": false, "bed_works": false,
+                            "respawn_anchor_works": true, "has_skylight": false, "has_ceiling": true,
+                            "piglin_safe": true, "raids_enabled": false
+                        },
+                        "portal": {"nether_portal_target": "minecraft:overworld", "end_portal_target": null, "spawn_platform": "none"}
+                    }
+                }"#,
+            ),
+            (
+                "the_end.json",
+                br#"{
+                    "format_version": "1.26.40",
+                    "sc:dimension": {
+                        "description": {"identifier": "minecraft:the_end", "wire_dimension_id": 2, "visual_kind": "the_end"},
+                        "bounds": {"min_y": 0, "max_y": 255, "logical_height": 256},
+                        "coordinate_scale": 1.0,
+                        "storage": {"mode": "single_db", "leveldb_dimension_id": 2, "folder_name": "TheEnd"},
+                        "worldgen": {"generator_kind": "noise", "noise_settings": "minecraft:end", "fixed_biome": null},
+                        "capabilities": {
+                            "ultrawarm": false, "water_evaporates": false, "lava_fast_flow": false,
+                            "lava_flow_push_strength": 0.0023, "natural": false, "bed_works": false,
+                            "respawn_anchor_works": false, "has_skylight": false, "has_ceiling": false,
+                            "piglin_safe": false, "raids_enabled": true
+                        },
+                        "portal": {"nether_portal_target": null, "end_portal_target": "minecraft:overworld", "spawn_platform": "obsidian_platform"}
+                    }
+                }"#,
+            ),
+        ]
+    }
+
     /// 默认配置模板必须能被当前解析器完整加载（改解析器必填键时同步改模板）。
     ///
     /// The default config template must load fully with the current parser
     /// (update the template together with the parser's required keys).
     #[test]
     fn default_config_parses() {
-        let dir = std::env::temp_dir().join(format!(
-            "sculk_bootstrap_test_{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("测试目录创建失败");
-        let path = dir.join("server_properties.toml");
+        let dir = TestTempDir::new("sculk_bootstrap_test");
+        let path = dir.0.join("server_properties.toml");
         std::fs::write(&path, super::DEFAULT_SERVER_PROPERTIES).expect("测试配置写入失败");
         let properties = sc_utils::game::structs::server_properties::ServerProperties::load(&path)
             .expect("默认配置必须可解析");
         assert_eq!(properties.ipv4_port, 19132);
         assert_eq!(properties.overworld_name, "OverWorld");
-        assert!(properties.debug_blocked_packets.is_empty());
+        // 默认屏蔽 PlayerList(0x3f) 与 BiomeDefinition(0x7a)；
+        // hex 写法必须被解析器接受。
+        assert_eq!(
+            properties.debug_blocked_packets,
+            vec![0x3f, 0x7a]
+        );
         assert_eq!(properties.log_level, "info");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `log_level` 缺省即 debug；非法值直接拒绝（不静默跑错级别）。
@@ -1570,12 +1665,8 @@ mod tests {
     #[test]
     fn log_level_defaults_and_rejects_garbage() {
         use sc_utils::game::structs::server_properties::ServerProperties;
-        let dir = std::env::temp_dir().join(format!(
-            "sculk_log_level_test_{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("测试目录创建失败");
-        let missing = dir.join("missing.toml");
+        let dir = TestTempDir::new("sculk_log_level_test");
+        let missing = dir.0.join("missing.toml");
         std::fs::write(
             &missing,
             super::DEFAULT_SERVER_PROPERTIES.replace("log_level = \"info\"\n", ""),
@@ -1585,7 +1676,7 @@ mod tests {
             ServerProperties::load(&missing).expect("缺 log_level 必须可解析");
         assert_eq!(properties.log_level, "debug");
 
-        let bad = dir.join("bad.toml");
+        let bad = dir.0.join("bad.toml");
         std::fs::write(
             &bad,
             super::DEFAULT_SERVER_PROPERTIES.replace("log_level = \"info\"", "log_level = \"verbose\""),
@@ -1595,30 +1686,23 @@ mod tests {
             ServerProperties::load(&bad).is_err(),
             "非法 log_level 必须拒绝"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn vanilla_version_pack_dimension_jsons_compile_cleanly() {
         use sc_world::dimension::{DimensionCompileInput, DimensionRegistrySnapshot};
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/dimensions");
-        let files = ["overworld.json", "the_nether.json", "the_end.json"];
-        let mut inputs = Vec::new();
-        for f in files {
-            let p = root.join(f);
-            let raw_bytes = std::fs::read(&p)
-                .unwrap_or_else(|e| panic!("missing vanilla dim JSON {}: {e}", p.display()));
-            inputs.push(DimensionCompileInput {
+        let inputs: Vec<_> = test_dimension_jsons()
+            .into_iter()
+            .map(|(f, bytes)| DimensionCompileInput {
                 relative_key: f.to_string(),
-                source_path: p.to_string_lossy().into_owned(),
-                pack_name: "Vanilla-1.26.40".to_string(),
+                source_path: format!("definitions/dimensions/{f}"),
+                pack_name: "test-pack".to_string(),
                 layer_order: 0,
-                raw_bytes,
-            });
-        }
+                raw_bytes: bytes.to_vec(),
+            })
+            .collect();
         let snapshot = DimensionRegistrySnapshot::compile(&inputs, &[])
-            .expect("vanilla version pack dimension JSONs must compile");
+            .expect("dimension JSONs must compile");
         let ow = snapshot.by_identifier("minecraft:overworld").unwrap();
         assert_eq!((ow.wire_dimension_id, ow.min_y, ow.max_y), (0, -64, 319));
         assert!(!ow.capabilities.water_evaporates);
@@ -1643,63 +1727,74 @@ mod tests {
         use sc_world::storage::{ChunkKey, WorldGenerator};
         use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, WorldgenSources};
 
-        let pack_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40");
-        let dim_inputs: Vec<_> = ["overworld.json", "the_nether.json", "the_end.json"]
+        let dim_inputs: Vec<_> = test_dimension_jsons()
             .into_iter()
-            .map(|f| {
-                let p = pack_root.join("definitions/dimensions").join(f);
-                DimensionCompileInput {
-                    relative_key: f.to_string(),
-                    source_path: format!("definitions/dimensions/{f}"),
-                    pack_name: "Vanilla-1.26.40".to_string(),
-                    layer_order: 0,
-                    raw_bytes: std::fs::read(&p).unwrap_or_else(|e| panic!("read {f}: {e}")),
-                }
+            .map(|(f, bytes)| DimensionCompileInput {
+                relative_key: f.to_string(),
+                source_path: format!("definitions/dimensions/{f}"),
+                pack_name: "test-pack".to_string(),
+                layer_order: 0,
+                raw_bytes: bytes.to_vec(),
             })
             .collect();
         let dim_snap = DimensionRegistrySnapshot::compile(&dim_inputs, &[])
-            .expect("compile vanilla dimensions");
+            .expect("compile dimensions");
         let end_dim = dim_snap.by_identifier("minecraft:the_end").unwrap();
 
-        let wg_root = pack_root.join("definitions/worldgen");
         let mut sources = WorldgenSources::default();
-        for (dir_name, dst) in [
-            ("noise_settings", &mut sources.noise_settings),
-            ("density_function", &mut sources.density_functions),
-            ("noise", &mut sources.noises),
-            ("material_rule", &mut sources.material_rules),
-            (
-                "multi_noise_biome_source_parameter_list",
-                &mut sources.biome_parameters,
-            ),
-        ] {
-            let sub = wg_root.join(dir_name);
-            if !sub.exists() {
-                continue;
-            }
-            let mut stack = vec![sub.clone()];
-            while let Some(cur) = stack.pop() {
-                for entry in std::fs::read_dir(&cur).unwrap() {
-                    let entry = entry.unwrap();
-                    let p = entry.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                        let rel = p.strip_prefix(&sub).unwrap().to_string_lossy().replace('\\', "/");
-                        let key = if let Some((ns, rest)) = rel.split_once('/') {
-                            format!("{ns}:{}", rest.trim_end_matches(".json"))
-                        } else {
-                            format!("minecraft:{}", rel.trim_end_matches(".json"))
-                        };
-                        dst.insert(key, std::fs::read(&p).unwrap());
-                    }
+        sources.noise_settings.insert(
+            "minecraft/end".to_string(),
+            br#"{
+                "sea_level": 0,
+                "disable_mob_generation": true,
+                "aquifers_enabled": false,
+                "ore_veins_enabled": false,
+                "legacy_random_source": true,
+                "default_block": {"Name": "minecraft:end_stone"},
+                "default_fluid": {"Name": "minecraft:air"},
+                "noise": {
+                    "min_y": 0,
+                    "height": 256,
+                    "size_horizontal": 2,
+                    "size_vertical": 1
+                },
+                "noise_router": {
+                    "barrier": 0.0,
+                    "fluid_level_floodedness": 0.0,
+                    "fluid_level_spread": 0.0,
+                    "lava": 0.0,
+                    "temperature": 0.0,
+                    "vegetation": 0.0,
+                    "continents": 0.0,
+                    "erosion": {"type": "minecraft:end_islands"},
+                    "depth": 0.0,
+                    "ridges": 0.0,
+                    "initial_density_without_jaggedness": 0.0,
+                    "final_density": {
+                        "type": "minecraft:add",
+                        "argument1": {
+                            "type": "minecraft:y_clamped_gradient",
+                            "from_y": 0,
+                            "to_y": 128,
+                            "from_value": 1.0,
+                            "to_value": -1.0
+                        },
+                        "argument2": {"type": "minecraft:end_islands"}
+                    },
+                    "vein_toggle": 0.0,
+                    "vein_ridged": 0.0,
+                    "vein_gap": 0.0
+                },
+                "surface_rule": {
+                    "type": "minecraft:block",
+                    "result_state": {"Name": "minecraft:end_stone"}
                 }
-            }
-        }
+            }"#
+            .to_vec(),
+        );
 
         let compiled = CompiledWorldgen::compile(&sources, "minecraft:end")
-            .expect("vanilla minecraft:end worldgen must compile");
+            .expect("minecraft:end worldgen must compile");
         let gen = BuiltinWorldGenerator::new(&compiled, 12345);
         let desc = gen.descriptor();
         let desc_max_y = desc.cell.min_y + desc.cell.world_height as i32 - 1;

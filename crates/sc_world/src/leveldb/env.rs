@@ -442,7 +442,12 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("sc-leveldb-env-{name}"));
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sc-leveldb-env-{name}-{}-{seq}",
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create temp database directory");
             Self(path)
@@ -625,10 +630,8 @@ mod tests {
 
     #[test]
     fn durable_log_writer_reports_open_failures() {
-        let missing = PathBuf::from("/proc/sc-not-a-real-dir/000001.log");
-        if missing.parent().is_some_and(|parent| parent.exists()) {
-            return;
-        }
+        let directory = TempDir::new("missing-parent");
+        let missing = directory.0.join("nonexistent-subdir").join("000001.log");
         assert!(DurableLogWriter::new(&missing, false).is_err());
     }
 

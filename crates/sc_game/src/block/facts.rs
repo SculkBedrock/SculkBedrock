@@ -2044,15 +2044,21 @@ mod tests {
 
     #[test]
     fn real_tool_declaration_charges_every_break() {
-        // Regression: the shipped tool JSON must actually wear on every break.
+        // Regression: tool JSON without `damage_chance` must actually wear on every break.
         // `damage_chance {0,100}` used to halve the rate (a probability range, not
         // "always"), which looked like "durability never drops".
         use sc_block::item_wear::{wear_decision, WearCause, WearInput, WearOutcome};
         use sc_block::mining_drops::SplitMix64;
 
-        let raw = include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/iron_pickaxe.json"
-        );
+        let raw = r#"{
+            "format_version": "1.10.0",
+            "minecraft:item": {
+                "description": { "identifier": "minecraft:iron_pickaxe" },
+                "components": {
+                    "minecraft:durability": { "max_durability": 251 }
+                }
+            }
+        }"#;
         let parsed: serde_json::Value = serde_json::from_str(raw).expect("json");
         let durability = &parsed["minecraft:item"]["components"]["minecraft:durability"];
         assert!(

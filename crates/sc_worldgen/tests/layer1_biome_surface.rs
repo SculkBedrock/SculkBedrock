@@ -1,75 +1,29 @@
 //! Phase 2 验收测试：6D 生物群系 R-Tree、Voronoi 放大、含水层 Aquifer、SurfaceRule、Carver 与不可变 BaseSnapshot。
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 
 use sc_world::block_dictionary::resolve_or_register_default;
 use sc_world::chunk::BlockRuntimeId;
 use sc_worldgen::biome::rtree::{BiomeTree, TargetPoint};
 use sc_worldgen::schema::java_to_bedrock_map::BiomeIdRegistry;
-use sc_worldgen::{
-    BuiltinWorldGenerator, CompiledPackAssets, CompiledWorldgen, WorldgenPackSources,
-    WorldgenSources,
-};
+use sc_worldgen::{BuiltinWorldGenerator, CompiledPackAssets, CompiledWorldgen, WorldgenSources};
 
-fn pack_defs() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions")
-}
-
-fn load_json_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn visit(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(cur) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                visit(base, &p, out);
-            } else if p.extension().is_some_and(|e| e == "json") {
-                if let Ok(rel) = p.strip_prefix(base) {
-                    let key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        out.insert(key, bytes);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out);
-    out
-}
-
-fn load_full_overworld_sources() -> (WorldgenSources, Arc<CompiledPackAssets>) {
-    let defs = pack_defs();
-    let wg = defs.join("worldgen");
-    let sources = WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    };
-    let pack = WorldgenPackSources {
-        biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
-        ..Default::default()
-    };
+fn load_synthetic_overworld_sources() -> (WorldgenSources, Arc<CompiledPackAssets>) {
+    let sources = common::synthetic_worldgen_sources();
+    let pack = common::synthetic_pack_sources();
     (sources, Arc::new(CompiledPackAssets::compile(&pack)))
 }
 
 #[test]
 fn six_d_biome_rtree_resolves_representative_overworld_and_cave_biomes() {
-    let (sources, pack_assets) = load_full_overworld_sources();
+    let (sources, pack_assets) = load_synthetic_overworld_sources();
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld")
         .unwrap()
         .with_pack_assets(pack_assets);
     let list = compiled.settings().overworld_biomes.as_ref().unwrap();
-    let (reg, _) = BiomeIdRegistry::from_json_bytes(
-        std::fs::read(pack_defs().join("biome_ids.json")).ok().as_deref(),
-    );
+    let (reg, _) = BiomeIdRegistry::from_json_bytes(Some(&common::synthetic_biome_ids_json()));
     let tree = BiomeTree::build(&list.biomes, &reg);
 
     let mut hint = None;
@@ -100,7 +54,7 @@ fn six_d_biome_rtree_resolves_representative_overworld_and_cave_biomes() {
 
 #[test]
 fn layer1_base_snapshot_determinism_bedrock_surface_and_spawn() {
-    let (sources, pack_assets) = load_full_overworld_sources();
+    let (sources, pack_assets) = load_synthetic_overworld_sources();
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld")
         .unwrap()
         .with_pack_assets(pack_assets);
@@ -157,7 +111,7 @@ fn layer1_base_snapshot_determinism_bedrock_surface_and_spawn() {
 
 #[test]
 fn nether_and_end_full_layer1_profiles() {
-    let (sources, pack_assets) = load_full_overworld_sources();
+    let (sources, pack_assets) = load_synthetic_overworld_sources();
 
     let nether = CompiledWorldgen::compile(&sources, "minecraft:nether")
         .unwrap()

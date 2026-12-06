@@ -84,16 +84,13 @@
 
 服务端运行**需要版本包**，否则无法正常启动和进服。
 
-1. 前往版本包仓库获取：[VersionPack](https://github.com/SculkBedrock/VersionPacks)。
-2. 将下载的 `.scver` 文件放入 `version_packs/` 目录。
+1. 从 GitHub 的 [VersionPack](https://github.com/SculkBedrock/VersionPacks) 仓库获取，**或由服务端在启动时自动下载**。
+2. 若手动下载，请将 `.scver` 文件放入 `version_packs/` 目录。
 3. 版本包内的插件代码位于版本包仓库的 `crates/sc_vanilla` 下，需要您自行编译并打包至版本包 `plugins` 目录中。
 
-### 2. 准备世界与配置
+### 2. 配置
 
 - 常用配置位于 [`server_properties.toml`](server_properties.toml)（端口、MOTD、视距、每 tick 区块数、出生阈值）。
-
-> [!NOTE]
-> 目前需要先用 Minecraft 生成 `level.dat` 并放入世界文件夹（例如 `worlds/OverWorld/level.dat`），才能启动服务端。
 
 ### 3. 构建与运行
 

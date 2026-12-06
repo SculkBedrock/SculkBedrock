@@ -25,7 +25,7 @@
 //!   `atexit` fallback (`process::exit` / panic paths).
 
 use std::collections::VecDeque;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -81,6 +81,8 @@ struct ConsoleShared {
     /// Whether the welcome screen has finished (set true on dismiss, one-way; the host waits on it before loading).
     /// True from construction when the welcome screen is disabled (non-GUI / plain / hosted / config off).
     welcome_dismissed: AtomicBool,
+    /// Whether this console session actually runs a GUI welcome screen.
+    has_welcome: bool,
     /// Subtitle version (bumped when `set_subtitle` content changes; the driver restarts the animation on change).
     subtitle_ver: AtomicU64,
     /// Welcome-screen choice (set once by the console thread on selector
@@ -221,6 +223,11 @@ impl ConsoleHandle {
         self.inner.welcome_dismissed.load(Ordering::Relaxed)
     }
 
+    /// Whether this console session was started with an active GUI welcome screen.
+    pub fn has_welcome(&self) -> bool {
+        self.inner.has_welcome
+    }
+
     /// Record the welcome-screen choice (console thread, selector confirm only).
     ///
     /// One-shot handoff: the host takes it once to persist into
@@ -336,6 +343,7 @@ fn spawn_with_mode(
             // Welcome gate: closed only when the welcome screen will actually show (GUI plus config on);
             // all other modes start open so the host never waits.
             welcome_dismissed: AtomicBool::new(!(mode == ResolvedMode::Gui && config.welcome)),
+            has_welcome: mode == ResolvedMode::Gui && config.welcome,
             subtitle_ver: AtomicU64::new(0),
             welcome_choice: Mutex::new(None),
             dropped_logs: AtomicU64::new(0),
@@ -398,19 +406,89 @@ fn spawn_with_mode(
 
 fn plain_loop(handle: ConsoleHandle, input_tx: SyncSender<String>, lang: String) {
     eprintln!("{}", rust_i18n::t!("tui.plain_ready", locale = lang.as_str()));
+    #[cfg(unix)]
+    plain_loop_unix(&handle, &input_tx);
+    #[cfg(not(unix))]
+    plain_loop_blocking(&handle, &input_tx);
+}
+
+fn emit_plain_line(handle: &ConsoleHandle, input_tx: &SyncSender<String>, raw: &[u8]) {
+    let line = String::from_utf8_lossy(raw).trim().to_string();
+    if line.is_empty() {
+        return;
+    }
+    if input_tx.try_send(line).is_err() {
+        handle.inner.dropped_inputs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+fn plain_loop_unix(handle: &ConsoleHandle, input_tx: &SyncSender<String>) {
+    use std::os::fd::AsRawFd;
+    const PLAIN_LINE_CAP: usize = 64 * 1024;
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+    let mut pending = Vec::<u8>::new();
+    let mut buf = [0u8; 4096];
+    while handle.is_running() {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            break;
+        }
+        if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            continue;
+        }
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            emit_plain_line(handle, input_tx, &pending);
+            break;
+        }
+        pending.extend_from_slice(&buf[..n as usize]);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            emit_plain_line(handle, input_tx, &pending[..pos]);
+            pending.drain(..=pos);
+        }
+        if pending.len() > PLAIN_LINE_CAP {
+            emit_plain_line(handle, input_tx, &pending);
+            pending.clear();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn plain_loop_blocking(handle: &ConsoleHandle, input_tx: &SyncSender<String>) {
+    use std::io::BufRead;
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         if !handle.is_running() {
             break;
         }
         let Ok(line) = line else { break };
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        if input_tx.try_send(line).is_err() {
-            handle.inner.dropped_inputs.fetch_add(1, Ordering::Relaxed);
-        }
+        emit_plain_line(handle, input_tx, line.as_bytes());
     }
 }
 
@@ -500,6 +578,9 @@ fn gui_loop(
             &handle,
             config.lang.clone(),
             crate::config::resolve_lang(None, config.initial_lang.clone()),
+            &config.pack_items,
+            config.pack_provider.clone(),
+            config.initial_hitokoto,
         )
     } else {
         crate::config::resolve_lang(config.lang.clone(), config.initial_lang.clone())

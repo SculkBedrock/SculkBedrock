@@ -498,6 +498,11 @@ mod tests {
     use crate::model::{ConsoleHeader, ConsoleStats};
     use std::collections::VecDeque;
 
+    /// Render frames with styling enabled so render tests stay independent of the runner's `TERM`/`NO_COLOR`.
+    fn build_frame(f: &Frame) -> (Vec<String>, (u16, u16)) {
+        super::frame::build_frame_with_style(f, true)
+    }
+
     /// Chinese chrome lookups (tests render zh-CN).
     fn zh_hint() -> String {
         rust_i18n::t!("tui.hint_back_to_bottom", locale = "zh-CN").to_string()

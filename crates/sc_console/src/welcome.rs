@@ -334,14 +334,45 @@ pub(crate) enum WelcomeStage {
     Prompt,
     /// Choosing a language: logo, blobs gliding right, selector panel on the left.
     Select,
+    /// 选择版本包：与语言选择同一个面板，只是标题/选项/提示不同。
+    ///
+    /// Choosing a version pack: the same panel with a different title/options/hints.
+    Pack,
     /// Returning run: logo and blobs only; the driver auto-dismisses.
     Auto,
+}
+
+/// 版本包选择界面的子状态（覆盖加载、列表、空仓库、拉取失败、下载中、下载失败）。
+///
+/// Sub-state for the version-pack download stage (covers loading, ready list,
+/// empty catalog, list error, active download, and download error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PackViewState {
+    /// Background fetch of the remote pack list (or repository archive) is running.
+    Loading { from_archive: bool },
+    /// Remote packs are ready for selection.
+    Ready { items: Vec<String>, selected: usize },
+    /// Remote listing succeeded but contained zero packs.
+    Empty,
+    /// Remote listing failed (keeps the stage visible with error details and retry).
+    ListError {
+        error: String,
+        archive_available: bool,
+    },
+    /// Download and extraction of the chosen pack is in progress.
+    Downloading { pack: String, elapsed_ms: u64 },
+    /// Download/extraction failed (lets user retry, go back, or skip).
+    DownloadError { pack: String, error: String },
 }
 
 /// [`render_welcome_rows_view`] 的每帧视图参数。
 ///
 /// Per-frame view params for [`render_welcome_rows_view`].
-#[derive(Clone, Copy, Debug)]
+///
+/// 版本包阶段携带选项或错误文本，因此不再 `Copy`（其它阶段构造开销仍然很小）。
+///
+/// The pack stage carries its option list or status text, so this is no longer `Copy`.
+#[derive(Clone, Debug)]
 pub(crate) struct WelcomeView {
     pub stage: WelcomeStage,
     /// Highlighted option index (selector only).
@@ -352,6 +383,10 @@ pub(crate) struct WelcomeView {
     pub quote_focus: bool,
     /// Quote checkbox state (selector only; meaningful for Chinese).
     pub hitokoto: bool,
+    /// 版本包阶段视图状态（`Pack` 阶段专用；其它阶段为 `None`）。
+    ///
+    /// Pack-stage state (`Some` only when `stage == WelcomeStage::Pack`).
+    pub pack_state: Option<PackViewState>,
 }
 
 impl WelcomeView {
@@ -362,6 +397,7 @@ impl WelcomeView {
             select_enter_ms: None,
             quote_focus: false,
             hitokoto: false,
+            pack_state: None,
         }
     }
 
@@ -372,6 +408,7 @@ impl WelcomeView {
             select_enter_ms: None,
             quote_focus: false,
             hitokoto: false,
+            pack_state: None,
         }
     }
 
@@ -387,6 +424,36 @@ impl WelcomeView {
             select_enter_ms: Some(enter_ms),
             quote_focus,
             hitokoto,
+            pack_state: None,
+        }
+    }
+
+    /// 版本包选择视图：与语言选择共用同一套面板，展示给定列表。
+    ///
+    /// Pack-selection view: the language panel with a static/ready pack list.
+    #[cfg(test)]
+    pub(crate) fn pack_select(selected: usize, enter_ms: u64, options: Vec<String>) -> Self {
+        Self::pack_state(
+            enter_ms,
+            PackViewState::Ready {
+                items: options,
+                selected,
+            },
+        )
+    }
+
+    /// 版本包下载阶段视图（支持加载中/列表/错误/下载中等全部状态）。
+    ///
+    /// Pack-stage view for any [`PackViewState`] (loading, ready, empty, error,
+    /// downloading, or download error).
+    pub(crate) fn pack_state(enter_ms: u64, state: PackViewState) -> Self {
+        Self {
+            stage: WelcomeStage::Pack,
+            selected: 0,
+            select_enter_ms: Some(enter_ms),
+            quote_focus: false,
+            hitokoto: false,
+            pack_state: Some(state),
         }
     }
 }
@@ -415,6 +482,24 @@ pub(crate) const SELECT_TITLE: &str = "Choose language / 请选择语言";
 /// Selector hints, one row per language (the combined line no longer fits).
 pub(crate) const SELECT_HINT_ZH: &str = "↑↓ 选语言 · ←→ 一言框 · 空格打钩 · 回车确认";
 pub(crate) const SELECT_HINT_EN: &str = "↑↓ language · ←→ quote · Space check · Enter confirm";
+/// 版本包选择器的标题与提示（与语言选择同一套面板）。
+///
+/// Pack-selector title and hints (same panel as the language selector).
+pub(crate) const PACK_SELECT_TITLE: &str = "Download version pack / 请选择版本包";
+pub(crate) const PACK_SELECT_HINT_ZH: &str = "↑↓ 选版本包 · R 刷新 · 回车下载并继续 · Esc 跳过";
+pub(crate) const PACK_SELECT_HINT_EN: &str = "↑↓ pack · R refresh · Enter download · Esc skip";
+pub(crate) const PACK_LOADING_HINT_ZH: &str = "正在连接版本包仓库，请稍候 · Esc 跳过";
+pub(crate) const PACK_LOADING_HINT_EN: &str = "Connecting to version-pack repository · Esc skip";
+pub(crate) const PACK_ERROR_HINT_ZH: &str = "R / 回车 重试 · Esc 跳过并继续启动";
+pub(crate) const PACK_ERROR_HINT_EN: &str = "R / Enter retry · Esc skip";
+pub(crate) const PACK_ERROR_ARCHIVE_HINT_ZH: &str = "R / 回车 重试 · A 从归档包读取 · Esc 跳过";
+pub(crate) const PACK_ERROR_ARCHIVE_HINT_EN: &str = "R / Enter retry · A scan archive · Esc skip";
+pub(crate) const PACK_DOWNLOADING_HINT_ZH: &str = "正在下载并解压版本包，请勿关闭 · Ctrl+C 进入控制台";
+pub(crate) const PACK_DOWNLOADING_HINT_EN: &str = "Downloading & extracting pack, please wait · Ctrl+C console";
+pub(crate) const PACK_DOWNLOAD_ERR_HINT_ZH: &str = "R / 回车 重试下载 · B 返回列表 · Esc 跳过";
+pub(crate) const PACK_DOWNLOAD_ERR_HINT_EN: &str = "R / Enter retry · B back · Esc skip";
+/// Soft coral color for error notices inside the dark-blue welcome panel.
+pub(crate) const PACK_ERROR_FG: Rgb = Rgb(255, 168, 152);
 /// Daily-quote box title (bilingual static row).
 pub(crate) const SELECT_QUOTE_TITLE: &str = "一言 / Daily quote";
 /// Daily-quote checkbox text (bilingual static row; the box glyph toggles too).
@@ -436,21 +521,43 @@ pub(crate) fn select_options() -> Vec<String> {
 
 /// Selector panel layout: left-docked box, vertically centered block
 /// (title, blank, one row per option, blank, hint) with one padding row/col around.
-pub(crate) fn select_panel(w: usize, h: usize, options: &[String]) -> SelectPanel {
+#[cfg(test)]
+pub(crate) fn select_panel(
+    w: usize,
+    h: usize,
+    options: &[String],
+    title: &str,
+    hint_zh: &str,
+    hint_en: &str,
+) -> SelectPanel {
     use crate::ansi::display_width;
-    let title_w = display_width(SELECT_TITLE);
-    let hint_w = display_width(SELECT_HINT_ZH).max(display_width(SELECT_HINT_EN));
-    let opts_w = options.iter().map(|o| display_width(o) + 2).max().unwrap_or(0); // 2-col marker
-    let inner_w = title_w.max(hint_w).max(opts_w).max(1);
+    let body_w = options.iter().map(|o| display_width(o) + 2).max().unwrap_or(0);
+    panel_geometry(w, h, options.len(), body_w, title, hint_zh, hint_en)
+}
+
+/// Shared panel box geometry for left-docked selector/status panels.
+fn panel_geometry(
+    w: usize,
+    h: usize,
+    body_rows: usize,
+    body_w: usize,
+    title: &str,
+    hint_zh: &str,
+    hint_en: &str,
+) -> SelectPanel {
+    use crate::ansi::display_width;
+    let title_w = display_width(title);
+    let hint_w = display_width(hint_zh).max(display_width(hint_en));
+    let inner_w = title_w.max(hint_w).max(body_w).max(1);
     // Box width caps at the viewport (narrow windows truncate rows, never panic).
     let width = (inner_w + 4).min(w.max(1));
     let x0 = 4.min(w.saturating_sub(width));
-    let rows = options.len() + 5; // title + blank + options + blank + hint×2
+    let rows = body_rows + 5; // title + blank + body rows + blank + hint×2
     let height = rows + 2; // padding rows top/bottom
     let y0 = h.saturating_sub(height) / 2;
     let title_y = y0 + 1;
-    let opt_y = (0..options.len()).map(|i| title_y + 2 + i).collect();
-    let hint_y = title_y + 2 + options.len() + 1;
+    let opt_y = (0..body_rows).map(|i| title_y + 2 + i).collect();
+    let hint_y = title_y + 2 + body_rows + 1;
     SelectPanel {
         x0,
         y0,
@@ -629,47 +736,263 @@ fn lay_text_line(text: &str, fg: Rgb, x0: usize, max_col: usize) -> Vec<(usize, 
     cells
 }
 
-/// Lay out panel text (title, options, hint) inside the panel box, CJK-safe.
+/// 选择器面板内的一条渲染行（供语言选择与版本包各状态共用）。
 ///
-/// Rows past the viewport simply never match.
-fn panel_text_rows(
-    panel: &SelectPanel,
-    options: &[String],
-    selected: usize,
-) -> Vec<PanelTextRow> {
+/// One logical row rendered inside the left-docked selector/status panel.
+struct PanelLine {
+    text: String,
+    fg: Rgb,
+    selected: bool,
+}
+
+/// Sanitize and wrap diagnostic/error text into at most `max_lines` lines,
+/// each fitting within `max_cols` display columns (CJK-safe, control chars stripped).
+fn wrap_panel_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    let max_cols = max_cols.max(8);
+    let max_lines = max_lines.max(1);
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    let mut truncated = false;
+    for ch in cleaned.trim().chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if cur_w + cw > max_cols {
+            if lines.len() + 1 >= max_lines {
+                truncated = true;
+                break;
+            }
+            lines.push(current);
+            current = String::new();
+            cur_w = 0;
+        }
+        current.push(ch);
+        cur_w += cw;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            while crate::ansi::display_width(last) + 1 > max_cols && !last.is_empty() {
+                last.pop();
+            }
+            last.push('…');
+        }
+    }
+    lines
+}
+
+/// Build panel lines and hints for the pack-download stage across all sub-states.
+fn pack_panel_content(
+    w: usize,
+    h: usize,
+    age_ms: u64,
+    state: &PackViewState,
+) -> (Vec<PanelLine>, &'static str, &'static str) {
+    let wrap_w = w.saturating_sub(14).clamp(24, 68);
+    match state {
+        PackViewState::Loading { from_archive } => {
+            let dots = match (age_ms / 350) % 4 {
+                0 => "",
+                1 => ".",
+                2 => "..",
+                _ => "...",
+            };
+            let msg_zh = if *from_archive {
+                format!("正在从仓库归档扫描版本包{dots}")
+            } else {
+                format!("正在获取远端版本包列表{dots}")
+            };
+            let msg_en = if *from_archive {
+                format!("Scanning repository archive for packs{dots}")
+            } else {
+                format!("Fetching remote version packs{dots}")
+            };
+            (
+                vec![
+                    PanelLine {
+                        text: format!("  {msg_zh}"),
+                        fg: PROMPT_BASE,
+                        selected: false,
+                    },
+                    PanelLine {
+                        text: format!("  {msg_en}"),
+                        fg: VERSION_BLUE,
+                        selected: false,
+                    },
+                ],
+                PACK_LOADING_HINT_ZH,
+                PACK_LOADING_HINT_EN,
+            )
+        }
+        PackViewState::Ready { items, selected } => {
+            if items.is_empty() {
+                return (
+                    vec![PanelLine {
+                        text: "  远端暂无可用版本包 / No remote packs available".to_string(),
+                        fg: PROMPT_BASE,
+                        selected: false,
+                    }],
+                    PACK_ERROR_HINT_ZH,
+                    PACK_ERROR_HINT_EN,
+                );
+            }
+            let max_visible = h.saturating_sub(8).max(1);
+            let sel = selected % items.len();
+            let window_start = if items.len() <= max_visible {
+                0
+            } else {
+                let half = max_visible / 2;
+                sel.saturating_sub(half)
+                    .min(items.len().saturating_sub(max_visible))
+            };
+            let window_end = (window_start + max_visible).min(items.len());
+            let mut lines = Vec::with_capacity(window_end - window_start);
+            for (idx, opt) in items
+                .iter()
+                .enumerate()
+                .take(window_end)
+                .skip(window_start)
+            {
+                let is_sel = idx == sel;
+                let marker = if is_sel { "❯ " } else { "  " };
+                lines.push(PanelLine {
+                    text: format!("{marker}{opt}"),
+                    fg: if is_sel { SELECT_FG } else { PROMPT_BASE },
+                    selected: is_sel,
+                });
+            }
+            (lines, PACK_SELECT_HINT_ZH, PACK_SELECT_HINT_EN)
+        }
+        PackViewState::Empty => (
+            vec![
+                PanelLine {
+                    text: "  远端仓库暂未找到版本包 / No version packs found remotely".to_string(),
+                    fg: PROMPT_BASE,
+                    selected: false,
+                },
+                PanelLine {
+                    text: "  可手动将版本包放入 version_packs/ 目录 / Or place pack in version_packs/"
+                        .to_string(),
+                    fg: VERSION_BLUE,
+                    selected: false,
+                },
+            ],
+            PACK_ERROR_HINT_ZH,
+            PACK_ERROR_HINT_EN,
+        ),
+        PackViewState::ListError {
+            error,
+            archive_available,
+        } => {
+            let mut lines = vec![PanelLine {
+                text: "  获取远端版本包列表失败 / Failed to fetch pack list".to_string(),
+                fg: PACK_ERROR_FG,
+                selected: false,
+            }];
+            for wrapped in wrap_panel_lines(error, wrap_w, 3) {
+                lines.push(PanelLine {
+                    text: format!("  {wrapped}"),
+                    fg: PROMPT_BASE,
+                    selected: false,
+                });
+            }
+            lines.push(PanelLine {
+                text: "  请检查网络/代理，或手动放入 version_packs/".to_string(),
+                fg: VERSION_BLUE,
+                selected: false,
+            });
+            let (h_zh, h_en) = if *archive_available {
+                (PACK_ERROR_ARCHIVE_HINT_ZH, PACK_ERROR_ARCHIVE_HINT_EN)
+            } else {
+                (PACK_ERROR_HINT_ZH, PACK_ERROR_HINT_EN)
+            };
+            (lines, h_zh, h_en)
+        }
+        PackViewState::Downloading { pack, elapsed_ms } => {
+            const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
+            let spin = SPINNER[((age_ms / 150) as usize) % SPINNER.len()];
+            let secs = elapsed_ms / 1000;
+            (
+                vec![
+                    PanelLine {
+                        text: format!("  {spin} 正在下载并解压版本包: {pack} ({secs}s)"),
+                        fg: SELECT_FG,
+                        selected: true,
+                    },
+                    PanelLine {
+                        text: format!("    Downloading & extracting {pack}..."),
+                        fg: PROMPT_BASE,
+                        selected: false,
+                    },
+                ],
+                PACK_DOWNLOADING_HINT_ZH,
+                PACK_DOWNLOADING_HINT_EN,
+            )
+        }
+        PackViewState::DownloadError { pack, error } => {
+            let mut lines = vec![PanelLine {
+                text: format!("  下载版本包失败 ({pack}) / Download failed"),
+                fg: PACK_ERROR_FG,
+                selected: false,
+            }];
+            for wrapped in wrap_panel_lines(error, wrap_w, 3) {
+                lines.push(PanelLine {
+                    text: format!("  {wrapped}"),
+                    fg: PROMPT_BASE,
+                    selected: false,
+                });
+            }
+            (lines, PACK_DOWNLOAD_ERR_HINT_ZH, PACK_DOWNLOAD_ERR_HINT_EN)
+        }
+    }
+}
+
+/// Lay out panel geometry and text rows from uniform [`PanelLine`] entries.
+fn layout_and_render_panel(
+    w: usize,
+    h: usize,
+    lines: &[PanelLine],
+    title: &str,
+    hint_zh: &str,
+    hint_en: &str,
+) -> (SelectPanel, Vec<PanelTextRow>) {
+    use crate::ansi::display_width;
+    let body_w = lines
+        .iter()
+        .map(|l| display_width(&l.text))
+        .max()
+        .unwrap_or(0);
+    let panel = panel_geometry(w, h, lines.len(), body_w, title, hint_zh, hint_en);
     let max_col = panel.x0 + panel.width.saturating_sub(1);
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(lines.len() + 3);
     rows.push(PanelTextRow {
         y: panel.title_y,
-        cells: lay_text_line(SELECT_TITLE, PROMPT_BASE, panel.x0, max_col),
+        cells: lay_text_line(title, PROMPT_BASE, panel.x0, max_col),
         selected: false,
     });
-    for (i, opt) in options.iter().enumerate() {
-        let is_sel = i == selected;
-        let marker = if is_sel { "❯ " } else { "  " };
-        let text = format!("{marker}{opt}");
+    for (i, line) in lines.iter().enumerate() {
         rows.push(PanelTextRow {
             y: panel.opt_y[i],
-            cells: lay_text_line(
-                &text,
-                if is_sel { SELECT_FG } else { PROMPT_BASE },
-                panel.x0,
-                max_col,
-            ),
-            selected: is_sel,
+            cells: lay_text_line(&line.text, line.fg, panel.x0, max_col),
+            selected: line.selected,
         });
     }
     rows.push(PanelTextRow {
         y: panel.hint_y,
-        cells: lay_text_line(SELECT_HINT_ZH, VERSION_BLUE, panel.x0, max_col),
+        cells: lay_text_line(hint_zh, VERSION_BLUE, panel.x0, max_col),
         selected: false,
     });
     rows.push(PanelTextRow {
         y: panel.hint_y2,
-        cells: lay_text_line(SELECT_HINT_EN, VERSION_BLUE, panel.x0, max_col),
+        cells: lay_text_line(hint_en, VERSION_BLUE, panel.x0, max_col),
         selected: false,
     });
-    rows
+    (panel, rows)
 }
 
 /// Daily-quote box text rows (title plus checkbox over the right-docked box).
@@ -770,21 +1093,47 @@ pub(crate) fn render_welcome_rows_view(
     // each in its own language, so no translation step exists). The quote
     // checkbox lives in its own right-docked box, shown only while a Chinese
     // option is highlighted (`←→` moves focus between the boxes).
-    let selecting = view.stage == WelcomeStage::Select;
-    let options: Vec<String> = if selecting { select_options() } else { Vec::new() };
-    let order: Vec<String> = if selecting {
+    let pack_stage = view.stage == WelcomeStage::Pack;
+    let selecting = view.stage == WelcomeStage::Select || pack_stage;
+    let order: Vec<String> = if view.stage == WelcomeStage::Select {
         crate::config::selector_order()
     } else {
         Vec::new()
     };
-    let show_quote = selecting
+    let show_quote = view.stage == WelcomeStage::Select
         && order
             .get(view.selected % order.len().max(1))
             .is_some_and(|c| c == crate::config::LANG_ZH_CN);
-    let panel: Option<SelectPanel> = if selecting {
-        Some(select_panel(w, h, &options))
+    let (panel, mut panel_rows): (Option<SelectPanel>, Vec<PanelTextRow>) = if pack_stage {
+        let state = view
+            .pack_state
+            .as_ref()
+            .cloned()
+            .unwrap_or(PackViewState::Empty);
+        let (lines, hint_zh, hint_en) = pack_panel_content(w, h, age_ms, &state);
+        let (p, rows) = layout_and_render_panel(w, h, &lines, PACK_SELECT_TITLE, hint_zh, hint_en);
+        (Some(p), rows)
+    } else if selecting {
+        let opts = select_options();
+        let sel = view.selected % opts.len().max(1);
+        let lines: Vec<PanelLine> = opts
+            .iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                let is_sel = i == sel;
+                let marker = if is_sel { "❯ " } else { "  " };
+                PanelLine {
+                    text: format!("{marker}{opt}"),
+                    fg: if is_sel { SELECT_FG } else { PROMPT_BASE },
+                    selected: is_sel,
+                }
+            })
+            .collect();
+        let (p, rows) =
+            layout_and_render_panel(w, h, &lines, SELECT_TITLE, SELECT_HINT_ZH, SELECT_HINT_EN);
+        (Some(p), rows)
     } else {
-        None
+        (None, Vec::new())
     };
     let quote_panel: Option<QuotePanel> = if show_quote {
         Some(quote_panel(w, h))
@@ -795,10 +1144,6 @@ pub(crate) fn render_welcome_rows_view(
         focused: view.quote_focus,
         on: view.hitokoto,
     });
-    let mut panel_rows: Vec<PanelTextRow> = match &panel {
-        Some(p) => panel_text_rows(p, &options, view.selected % options.len().max(1)),
-        None => Vec::new(),
-    };
     if let (Some(qp), Some(q)) = (&quote_panel, quote) {
         panel_rows.extend(quote_text_rows(qp, q));
     }
@@ -993,6 +1338,126 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|c| c.unwrap_or(' ')).collect::<String>())
             .collect()
+    }
+
+    #[test]
+    fn pack_stage_renders_title_and_options_without_the_quote_box() {
+        let view = WelcomeView::pack_select(
+            1,
+            0,
+            vec!["Vanilla-1.26.40".to_string(), "Vanilla-1.27.0".to_string()],
+        );
+        let rows = render_welcome_rows_view(120, 40, 0, None, true, view);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("请选择版本包"),
+            "版本包阶段必须显示自己的标题"
+        );
+        assert!(joined.contains("Vanilla-1.26.40"), "选项必须渲染出来");
+        assert!(joined.contains("Vanilla-1.27.0"));
+        assert!(
+            !joined.contains("一言"),
+            "版本包阶段不显示每日一言框"
+        );
+    }
+
+    #[test]
+    fn pack_stage_renders_loading_error_empty_and_downloading_states() {
+        let plain_for = |state: PackViewState, w: usize, h: usize, age_ms: u64| {
+            render_welcome_rows_view(w, h, age_ms, None, false, WelcomeView::pack_state(0, state))
+                .join("\n")
+        };
+
+        let loading = plain_for(PackViewState::Loading { from_archive: false }, 100, 30, 2000);
+        assert!(loading.contains("请选择版本包"));
+        assert!(loading.contains("正在获取远端版本包列表"));
+
+        let err = plain_for(
+            PackViewState::ListError {
+                error: "HTTP 403 rate limit exceeded\nline2".to_string(),
+                archive_available: true,
+            },
+            100,
+            30,
+            2000,
+        );
+        assert!(err.contains("获取远端版本包列表失败"));
+        assert!(err.contains("HTTP 403"));
+        assert!(err.contains("从归档包读取"));
+
+        let empty = plain_for(PackViewState::Empty, 100, 30, 2000);
+        assert!(empty.contains("暂未找到版本包"));
+
+        let dl = plain_for(
+            PackViewState::Downloading {
+                pack: "Vanilla-1.26.40".to_string(),
+                elapsed_ms: 4200,
+            },
+            100,
+            30,
+            2000,
+        );
+        assert!(dl.contains("正在下载并解压版本包: Vanilla-1.26.40 (4s)"));
+
+        let dl_err = plain_for(
+            PackViewState::DownloadError {
+                pack: "Vanilla-1.26.40".to_string(),
+                error: "connection reset".to_string(),
+            },
+            100,
+            30,
+            2000,
+        );
+        assert!(dl_err.contains("下载版本包失败 (Vanilla-1.26.40)"));
+        assert!(dl_err.contains("connection reset"));
+
+        // Narrow terminal with long list: windowing keeps selected item visible without panic.
+        let many: Vec<String> = (0..20).map(|i| format!("Vanilla-1.{i}.0")).collect();
+        let scrolled = plain_for(
+            PackViewState::Ready {
+                items: many,
+                selected: 15,
+            },
+            80,
+            14,
+            2000,
+        );
+        assert!(scrolled.contains("Vanilla-1.15.0"));
+    }
+
+    #[test]
+    fn select_to_pack_transition_keeps_backdrop_shift_continuous() {
+        let enter_ms = 2000u64;
+        let switch_ms = 5000u64;
+        let s_select = WelcomeView::select(1, enter_ms, false, false);
+        let s_pack = WelcomeView::pack_state(
+            enter_ms,
+            PackViewState::Ready {
+                items: vec!["Vanilla-1.26.40".to_string()],
+                selected: 0,
+            },
+        );
+        assert_eq!(
+            shift_at(switch_ms, s_select.select_enter_ms),
+            shift_at(switch_ms, s_pack.select_enter_ms)
+        );
+        assert_eq!(
+            blob_spots(
+                100,
+                30,
+                switch_ms,
+                None,
+                shift_at(switch_ms, s_select.select_enter_ms)
+            ),
+            blob_spots(
+                100,
+                30,
+                switch_ms,
+                None,
+                shift_at(switch_ms, s_pack.select_enter_ms)
+            ),
+            "语言阶段切到版本包阶段时背景光斑位置必须完全连续"
+        );
     }
 
     #[test]
@@ -1261,7 +1726,7 @@ mod tests {
     fn selector_panel_geometry_is_left_docked_and_inside() {
         let options = select_options();
         assert_eq!(options.len(), 2);
-        let p = select_panel(100, 30, &options);
+        let p = select_panel(100, 30, &options, SELECT_TITLE, SELECT_HINT_ZH, SELECT_HINT_EN);
         assert_eq!(p.x0, 4, "left docked");
         assert!(p.x0 + p.width <= 100);
         assert!(p.y0 + p.height <= 30);
@@ -1271,7 +1736,7 @@ mod tests {
         assert_eq!(p.hint_y2, p.hint_y + 1, "two hint rows (zh/en)");
         assert!(p.title_y < p.opt_y[0], "title above options");
         // Narrow window: geometry never escapes, rendering never panics.
-        let narrow = select_panel(20, 10, &options);
+        let narrow = select_panel(20, 10, &options, SELECT_TITLE, SELECT_HINT_ZH, SELECT_HINT_EN);
         assert!(narrow.x0 + narrow.width <= 20);
         let rows = render_welcome_rows_view(20, 10, 2500, None, true, WelcomeView::select(0, 2000, false, false));
         assert_eq!(rows.len(), 10);

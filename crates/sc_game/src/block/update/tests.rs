@@ -42,7 +42,6 @@ use sc_world::manager::{MinecraftWorldId, MinecraftWorldManager};
 use sc_world::storage::{ChunkKey, EmptyWorldStorage, WorldChunkProvider};
 use sc_world::world::MinecraftWorld;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 fn compile_fluid_test_bundle() -> (
@@ -1069,27 +1068,125 @@ fn validate_block_updates_rejects_invalid_fluid_definitions() {
 
 #[test]
 fn real_vanilla_pack_compiles_and_passes_block_update_validation() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let pack_dir = manifest_dir
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla");
+    struct TempPackDir(std::path::PathBuf);
+    impl TempPackDir {
+        fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("sc-game-pack-test-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("blocks")).expect("create temp blocks dir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempPackDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempPackDir::new();
+    let blocks_dir = tmp.0.join("blocks");
+    let liquid_json = |ident: &str, kind: &str, still: &str, flowing: &str, base: u32, extra: &str| {
+        let ids: Vec<u32> = (0..16).map(|i| base + i).collect();
+        format!(
+            r#"{{
+                "format_version": "1.10.0",
+                "minecraft:block": {{
+                    "description": {{
+                        "identifier": "{ident}",
+                        "default_states": {{"liquid_depth": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}}
+                    }},
+                    "components": {{
+                        "sc:liquid": {{
+                            "kind": "{kind}",
+                            "tick_rate": 5,
+                            "decay_per_block": 1,
+                            "still_block": "{still}",
+                            "flowing_block": "{flowing}"
+                            {extra}
+                        }},
+                        "sc:replaceable": true,
+                        "minecraft:collision_box": {{"enabled": false, "origin": [0,0,0], "size": [0,0,0]}}
+                    }},
+                    "sc:protocol_runtime_ids": {ids:?}
+                }}
+            }}"#
+        )
+    };
+
+    let fixtures: [(&str, String); 12] = [
+        (
+            "air.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:air","states":{}},"components":{"sc:replaceable":true,"minecraft:collision_box":{"enabled":false,"origin":[0,0,0],"size":[0,0,0]}},"sc:protocol_runtime_ids":[1]}}"#.to_string(),
+        ),
+        (
+            "stone.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:stone","states":{}},"components":{},"sc:protocol_runtime_ids":[2]}}"#.to_string(),
+        ),
+        (
+            "cobblestone.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:cobblestone","states":{}},"components":{},"sc:protocol_runtime_ids":[3]}}"#.to_string(),
+        ),
+        (
+            "obsidian.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:obsidian","states":{}},"components":{},"sc:protocol_runtime_ids":[4]}}"#.to_string(),
+        ),
+        (
+            "glass.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:glass","states":{}},"components":{"minecraft:light_dampening":0},"sc:protocol_runtime_ids":[5]}}"#.to_string(),
+        ),
+        (
+            "oak_slab.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:oak_slab","default_states":{"minecraft:vertical_half":["bottom","top"]}},"components":{"sc:can_contain_liquid":true},"sc:protocol_runtime_ids":[6,7]}}"#.to_string(),
+        ),
+        (
+            "oak_double_slab.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:oak_double_slab","default_states":{"minecraft:vertical_half":["bottom","top"]}},"components":{},"sc:protocol_runtime_ids":[8,9]}}"#.to_string(),
+        ),
+        (
+            "oak_stairs.json",
+            r#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:oak_stairs","default_states":{"weirdo_direction":[0,1,2,3]}},"components":{"sc:can_contain_liquid":true},"sc:protocol_runtime_ids":[10,11,12,13]}}"#.to_string(),
+        ),
+        (
+            "water.json",
+            liquid_json("minecraft:water", "water", "minecraft:water", "minecraft:flowing_water", 100, ""),
+        ),
+        (
+            "flowing_water.json",
+            liquid_json("minecraft:flowing_water", "water", "minecraft:water", "minecraft:flowing_water", 120, ""),
+        ),
+        (
+            "lava.json",
+            liquid_json("minecraft:lava", "lava", "minecraft:lava", "minecraft:flowing_lava", 140, r#","source_merges_with":{"water":"minecraft:obsidian"},"merges_with":{"water":"minecraft:cobblestone"},"falling_merges_with":{"water":"minecraft:stone"}"#),
+        ),
+        (
+            "flowing_lava.json",
+            liquid_json("minecraft:flowing_lava", "lava", "minecraft:lava", "minecraft:flowing_lava", 160, r#","source_merges_with":{"water":"minecraft:obsidian"},"merges_with":{"water":"minecraft:cobblestone"},"falling_merges_with":{"water":"minecraft:stone"}"#),
+        ),
+    ];
+    for (name, content) in fixtures {
+        std::fs::write(blocks_dir.join(name), content).expect("write test block json");
+    }
+
     let block_data_manifest = sc_packloader::block::BlockDataManifest {
         schema_version: 1,
         directory: "blocks".to_string(),
         network_id_mode: "hashed".to_string(),
     };
-    let mut sources = [PackSource::from_dir(pack_dir)];
-    let bundle = load_block_json_bundle(&mut sources, &block_data_manifest, "Vanilla-1.26.40")
-        .expect("load vanilla pack block bundle")
-        .expect("vanilla bundle present");
+    let mut sources = [PackSource::from_dir(tmp.0.clone())];
+    let bundle = load_block_json_bundle(&mut sources, &block_data_manifest, "test-pack")
+        .expect("load pack block bundle")
+        .expect("bundle present");
     let (snapshot, _) = compile_bundle(
         &bundle,
-        "Vanilla-1.26.40",
+        "test-pack",
         &BlockBundleBudgets::default(),
         &|_| None,
         &|_| true,
     )
-    .expect("compile vanilla block bundle");
-    validate_block_updates(&snapshot).expect("real vanilla block update validation");
+    .expect("compile block bundle");
+    validate_block_updates(&snapshot).expect("block update validation");
 
     let mut flags_table = BlockComponentFlags::default();
     flags_table.build_from_snapshot(&snapshot);

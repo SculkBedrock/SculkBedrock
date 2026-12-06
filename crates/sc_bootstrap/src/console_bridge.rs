@@ -37,8 +37,8 @@ use sc_command::events::{CommandOrigin, RawCommandInput};
 use sc_command::registry::CommandRegistry;
 use sc_console::{
     install_logger, set_console_max_level, shared_provider, spawn_console_hosted, CommandEntry,
-    ConsoleConfig, ConsoleDriver, ConsoleHandle, ConsoleHeader, ResolvedMode,
-    StaticCompletionProvider, WelcomeChoice,
+    ConsoleConfig, ConsoleDriver, ConsoleHandle, ConsoleHeader, PackDownloadProvider,
+    ResolvedMode, StaticCompletionProvider, WelcomeChoice,
 };
 use sc_ecs::app::plugin::Plugin;
 use sc_ecs::app::App;
@@ -82,6 +82,9 @@ impl Plugin for ConsoleBridgePlugin {
         apply_build_time_locale_and_log_level();
         init_console();
         app.insert_resource(ConsoleMetaCache::default())
+            // SCBootStrapPlugin::startup (SCStartup) opens the file sink; running right
+            // after it in registration order ensures pre-startup pack logs land on disk.
+            .add_systems(sc_utils::schedule::SCStartup, flush_early_pack_logs)
             .add_systems(sc_ecs::schedule::PreUpdate, drain_console_commands)
             .add_systems(sc_ecs::schedule::PreUpdate, sync_console_meta)
             // Unlocks TUI input once startup completes (PostStartup runs once; this system runs
@@ -97,8 +100,26 @@ impl Plugin for ConsoleBridgePlugin {
         // `server_properties.toml` now — this runs in `build`, before PreStartup
         // `init_properties` loads the file, so the server reads the choice.
         // The same choice drives the quote fetch below.
+        let had_welcome = console_handle().is_some_and(|h| h.has_welcome());
         let choice = console_handle().and_then(|h| h.take_welcome_choice());
         apply_console_language_choice(choice.clone());
+        // 欢迎屏第二阶段选中的版本包在这里落地（若尚未在欢迎屏内下载，则在此下载）：
+        // 紧随其后就是版本包加载。无欢迎屏模式（plain/off/hosted/SC_CONSOLE_WELCOME=0）
+        // 在无本地包时自动安装第一个远端包。
+        if let Some(pack) = choice.as_ref().and_then(|c| c.pack.clone()) {
+            if !choice.as_ref().is_some_and(|c| c.pack_installed) {
+                install_selected_pack(&pack);
+            }
+        } else if !had_welcome {
+            let items = pending_pack_items();
+            if let Some(first) = items.first() {
+                record_pack_log(
+                    log::Level::Info,
+                    t_log!("console.pack.auto_install", name = first).into_owned(),
+                );
+                install_selected_pack(first);
+            }
+        }
         maybe_start_hitokoto(choice);
     }
 }
@@ -366,9 +387,230 @@ struct ConsoleMetaCache {
     players: Vec<String>,
 }
 
-/// 启动控制台线程（幂等；已在运行时复用现有线程）。
+/// 版本包探测/下载在日志文件落盘初始化之前的缓冲队列（上限 32 条，避免无界增长）。
 ///
-/// Starts the console thread (idempotent; reuses it when already running).
+/// Bounded pre-startup log buffer for version-pack probing/downloading before
+/// `SCStartup` opens the file log sink.
+const EARLY_PACK_LOG_CAP: usize = 32;
+static EARLY_PACK_LOGS: OnceLock<Mutex<Vec<(log::Level, String)>>> = OnceLock::new();
+
+fn early_pack_logs() -> &'static Mutex<Vec<(log::Level, String)>> {
+    EARLY_PACK_LOGS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_pack_log(level: log::Level, message: String) {
+    // In GUI mode, `install_logger` is already active and pushes into the TUI log pane.
+    log::log!(level, "{message}");
+    if let Ok(mut buf) = early_pack_logs().lock() {
+        if buf.len() < EARLY_PACK_LOG_CAP {
+            buf.push((level, message));
+        }
+    }
+}
+
+/// SCStartup：把启动前（欢迎屏期间）记录的版本包日志补写进文件日志（非 GUI 模式一并输出到全局日志）。
+///
+/// SCStartup: flushes early pack logs into the freshly opened log file (and
+/// replays them to the global logger in non-GUI modes where no logger existed yet).
+fn flush_early_pack_logs() {
+    let entries: Vec<(log::Level, String)> = early_pack_logs()
+        .lock()
+        .map(|mut buf| std::mem::take(&mut *buf))
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return;
+    }
+    let gui = lock_bridge()
+        .driver
+        .as_ref()
+        .is_some_and(|d| d.mode() == ResolvedMode::Gui);
+    for (level, message) in entries {
+        if gui {
+            let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f");
+            let plain = sc_log::color::plain_text(&message);
+            sc_log::file::write_line_with_level(
+                format!("{ts} {level:<5} sc_bootstrap::console_bridge {plain}\n"),
+                level,
+            );
+        } else {
+            log::log!(level, "{message}");
+        }
+    }
+}
+
+/// 版本包根目录（`<cwd>/version_packs`）。
+///
+/// Version-pack root (`<cwd>/version_packs`).
+fn version_pack_root() -> std::path::PathBuf {
+    std::env::current_dir()
+        .map(|mut dir| {
+            dir.push("version_packs");
+            dir
+        })
+        .unwrap_or_else(|_| std::path::PathBuf::from("version_packs"))
+}
+
+/// 欢迎屏阶段使用的远端版本包探测与下载提供器。
+///
+/// Welcome-screen pack catalog and installer backed by [`crate::version_pack_download`].
+struct BootstrapPackProvider {
+    root: std::path::PathBuf,
+    archive_cache: Mutex<Option<Vec<u8>>>,
+}
+
+impl BootstrapPackProvider {
+    fn new(root: std::path::PathBuf) -> Self {
+        Self {
+            root,
+            archive_cache: Mutex::new(None),
+        }
+    }
+}
+
+fn log_pack_list_outcome(root: &std::path::Path, names: &[String]) {
+    if names.is_empty() {
+        record_pack_log(
+            log::Level::Warn,
+            t_log!("console.pack.remote_empty").into_owned(),
+        );
+    } else {
+        record_pack_log(
+            log::Level::Info,
+            t_log!(
+                "console.pack.remote_list",
+                count = names.len(),
+                dir = root.display()
+            )
+            .into_owned(),
+        );
+    }
+}
+
+/// 拉取远端版本包列表并记录日志（供欢迎屏提供器与无欢迎屏自动安装共用）。
+///
+/// Fetch the remote pack list and log the outcome (shared by
+/// [`BootstrapPackProvider`] and non-welcome auto-install).
+fn fetch_and_log_remote_packs(root: &std::path::Path) -> Result<Vec<String>, String> {
+    match crate::version_pack_download::list_remote_packs(std::time::Duration::from_secs(12)) {
+        Ok(packs) => {
+            let names: Vec<String> = packs.into_iter().map(|pack| pack.name).collect();
+            log_pack_list_outcome(root, &names);
+            Ok(names)
+        }
+        Err(error) => {
+            record_pack_log(
+                log::Level::Warn,
+                t_log!("console.pack.remote_list_fail", error = error).into_owned(),
+            );
+            Err(error)
+        }
+    }
+}
+
+impl PackDownloadProvider for BootstrapPackProvider {
+    fn name(&self) -> &str {
+        "github-version-packs"
+    }
+
+    fn list_packs(&self) -> Result<Vec<String>, String> {
+        fetch_and_log_remote_packs(&self.root)
+    }
+
+    fn list_packs_from_archive(&self) -> Result<Vec<String>, String> {
+        let bytes = match crate::version_pack_download::fetch_repo_zipball(
+            std::time::Duration::from_secs(180),
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                record_pack_log(
+                    log::Level::Warn,
+                    t_log!("console.pack.remote_list_fail", error = error).into_owned(),
+                );
+                return Err(error);
+            }
+        };
+        let packs = crate::version_pack_download::list_packs_from_zipball(&bytes)?;
+        let names: Vec<String> = packs.into_iter().map(|p| p.name).collect();
+        if let Ok(mut slot) = self.archive_cache.lock() {
+            *slot = Some(bytes);
+        }
+        log_pack_list_outcome(&self.root, &names);
+        Ok(names)
+    }
+
+    fn download_pack(&self, name: &str) -> Result<String, String> {
+        let cached = self
+            .archive_cache
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let outcome = match cached {
+            Some(bytes) => crate::version_pack_download::extract_pack_atomic(
+                &bytes,
+                name,
+                &self.root,
+            ),
+            None => crate::version_pack_download::download_pack(
+                name,
+                &self.root,
+                std::time::Duration::from_secs(180),
+            ),
+        };
+        match outcome {
+            Ok(path) => {
+                let display = path.display().to_string();
+                record_pack_log(
+                    log::Level::Info,
+                    t_log!("console.pack.downloaded", name = name, dir = display).into_owned(),
+                );
+                Ok(display)
+            }
+            Err(error) => {
+                record_pack_log(
+                    log::Level::Error,
+                    t_log!("console.pack.download_fail", name = name, error = error).into_owned(),
+                );
+                Err(error)
+            }
+        }
+    }
+}
+
+/// 需要用户选择版本包时的候选列表（仅非欢迎屏自动安装路径调用）。
+///
+/// Candidate pack list for non-welcome automatic install (empty when a local
+/// pack already exists or when the remote listing fails/is empty).
+fn pending_pack_items() -> Vec<String> {
+    let root = version_pack_root();
+    if crate::version_pack_download::has_local_pack(&root) {
+        return Vec::new();
+    }
+    fetch_and_log_remote_packs(&root).unwrap_or_default()
+}
+
+/// 下载欢迎屏选中的版本包（在版本包加载之前调用）。
+///
+/// Downloads the pack chosen on the welcome screen (runs before packs load).
+///
+/// - `name`: 选中的包目录名
+pub fn install_selected_pack(name: &str) {
+    let root = version_pack_root();
+    match crate::version_pack_download::download_pack(
+        name,
+        &root,
+        std::time::Duration::from_secs(180),
+    ) {
+        Ok(path) => record_pack_log(
+            log::Level::Info,
+            t_log!("console.pack.downloaded", name = name, dir = path.display()).into_owned(),
+        ),
+        Err(error) => record_pack_log(
+            log::Level::Error,
+            t_log!("console.pack.download_fail", name = name, error = error).into_owned(),
+        ),
+    }
+}
+
 fn init_console() {
     {
         let slot = lock_bridge();
@@ -387,6 +629,15 @@ fn init_console() {
     if config.initial_lang.is_none() {
         config.initial_lang = read_properties_language();
     }
+    // 本地没有版本包时，把版本包下载器交给欢迎屏：欢迎屏立即打开并在后台
+    // 拉取远端列表（不再阻塞在终端开屏之前，拉取失败也在界面里可见并可重试）。
+    let pack_root = version_pack_root();
+    if !crate::version_pack_download::has_local_pack(&pack_root) {
+        config.pack_provider = Some(Arc::new(BootstrapPackProvider::new(pack_root)));
+    }
+    config.initial_hitokoto = read_properties_early()
+        .map(|properties| properties.enable_hitokoto)
+        .unwrap_or(false);
     let hosted = sc_utils::host_mode::is_hosted();
     match spawn_console_hosted(config, hosted) {
         Ok(driver) => {

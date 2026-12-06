@@ -28,6 +28,12 @@ use sc_worldgen::{
 use sha2::{Digest, Sha256};
 
 fn version_packs_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("SCULK_VERSION_PACKS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../version_packs")
 }
 

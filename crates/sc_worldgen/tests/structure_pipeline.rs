@@ -1,7 +1,8 @@
 //! Phase 3 验收测试：StructurePlanner (RandomSpread/ConcentricRings)、Beardifier、.mcstructure/Jigsaw 资产、MissingDependency 与结构拆片投影。
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sc_world::block_dictionary::air_runtime_id;
@@ -15,39 +16,7 @@ use sc_worldgen::layer2_structure::{
     compute_concentric_rings, random_spread_chunk, ChunkBeardifier, SpreadType, StructureKind,
     StructurePlanner, StructureTemplate,
 };
-use sc_worldgen::{
-    BuiltinWorldGenerator, CompiledPackAssets, CompiledWorldgen, WorldgenError,
-    WorldgenPackSources, WorldgenSources,
-};
-
-fn pack_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40")
-}
-
-fn load_json_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn visit(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(cur) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                visit(base, &p, out);
-            } else if p.extension().is_some_and(|e| e == "json") {
-                if let Ok(rel) = p.strip_prefix(base) {
-                    let key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        out.insert(key, bytes);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out);
-    out
-}
+use sc_worldgen::{BuiltinWorldGenerator, CompiledPackAssets, CompiledWorldgen, WorldgenError};
 
 #[test]
 fn structure_planner_random_spread_and_concentric_rings_invariants() {
@@ -73,21 +42,22 @@ fn structure_planner_random_spread_and_concentric_rings_invariants() {
 
 #[test]
 fn parses_real_vanilla_mcstructure_and_jigsaw_pack_assets() {
-    let bp = pack_root().join("behavior_packs");
-    let mcstruct_path =
-        bp.join("vanilla/structures/sulfur_spring/sulfur_spring_small_1.mcstructure");
-    let bytes = std::fs::read(&mcstruct_path).expect("read sulfur_spring .mcstructure");
+    let bytes = common::synthetic_mcstructure_bytes(
+        [2, 2, 2],
+        &["minecraft:stone", "minecraft:cobblestone"],
+        &[0, 1, 0, 1, 1, 0, 1, 0],
+    );
     let tpl = StructureTemplate::parse_bytes(&bytes).expect("parse Bedrock .mcstructure NBT");
-    assert!(!tpl.blocks.is_empty(), "sulfur spring template must contain blocks");
+    assert_eq!(tpl.size, [2, 2, 2]);
+    assert_eq!(tpl.blocks.len(), 8, "synthetic template must contain 8 blocks");
 
     let mut set_map = BTreeMap::new();
-    let tr_set = bp.join("vanilla/worldgen/structure_sets/trail_ruins.json");
-    set_map.insert(
-        "trail_ruins".to_string(),
-        std::fs::read(&tr_set).expect("read trail_ruins structure_set"),
-    );
+    let pack = common::synthetic_pack_sources();
+    if let Some(tr_bytes) = pack.worldgen_structure_sets.get("trail_ruins") {
+        set_map.insert("trail_ruins".to_string(), tr_bytes.clone());
+    }
     let planner = StructurePlanner::build(42, DimensionKind::Overworld, &set_map);
-    // 找到第一处 trail_ruins 或 village 验证 Beardifier
+    // 找到第一处 village 验证 Beardifier
     let mut found = None;
     'search: for cx in 0..40 {
         for cz in 0..40 {
@@ -108,26 +78,8 @@ fn parses_real_vanilla_mcstructure_and_jigsaw_pack_assets() {
 
 #[test]
 fn structure_solver_enforces_missing_dependency_and_projects_fragments() {
-    let defs = pack_root().join("definitions");
-    let wg = defs.join("worldgen");
-    let sources = WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    };
-    let pack = WorldgenPackSources {
-        biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
-        worldgen_structures: load_json_tree(
-            &pack_root().join("behavior_packs/vanilla/worldgen/structures"),
-        ),
-        worldgen_structure_sets: load_json_tree(
-            &pack_root().join("behavior_packs/vanilla/worldgen/structure_sets"),
-        ),
-        ..Default::default()
-    };
+    let sources = common::synthetic_worldgen_sources();
+    let pack = common::synthetic_pack_sources();
     let pack_assets = Arc::new(CompiledPackAssets::compile(&pack));
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld")
         .unwrap()

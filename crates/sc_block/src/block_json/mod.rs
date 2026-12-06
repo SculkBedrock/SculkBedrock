@@ -977,20 +977,62 @@ mod tests {
         );
     }
 
-    /// Example files load (`examples/blocks/example_compressed_ore.block.json`).
+    /// Block + loot table fixture compiles cleanly (`sc:mining` + `minecraft:loot`).
     #[test]
     fn example_compressed_ore_loads() {
-        let bytes = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../examples/blocks/example_compressed_ore.block.json"
-        ))
-        .expect("示例文件缺失");
-        // JSON syntax valid (all examples syntax-checked).
-        let _: serde_json::Value = serde_json::from_slice(&bytes).expect("示例 JSON 语法非法");
+        let block_json = br#"{
+            "format_version": "1.10.0",
+            "minecraft:block": {
+                "description": {
+                    "identifier": "example:compressed_ore",
+                    "states": {}
+                },
+                "components": {
+                    "minecraft:destructible_by_mining": { "value": 3.0 },
+                    "sc:mining": {
+                        "formula_version": 1,
+                        "base_time_seconds": 3.0,
+                        "default": { "can_mine": false, "harvest": false, "speed_multiplier": 1.0 },
+                        "tools": [
+                            { "items": ["minecraft:wooden_pickaxe"], "can_mine": true, "harvest": false, "speed_multiplier": 2.0 },
+                            { "items": ["minecraft:iron_pickaxe", "minecraft:diamond_pickaxe"], "can_mine": true, "harvest": true, "speed_multiplier": 5.0 }
+                        ],
+                        "enchantments": { "minecraft:efficiency": { "max_level": 5 } }
+                    },
+                    "minecraft:loot": { "table": "loot_tables/blocks/example_compressed_ore.json" }
+                },
+                "permutations": [],
+                "sc:protocol_runtime_ids": [32000]
+            }
+        }"#;
+        let loot_json = br#"{
+            "pools": [
+                {
+                    "rolls": 1,
+                    "entries": [
+                        { "type": "item", "name": "minecraft:cobblestone", "count": 1 }
+                    ]
+                },
+                {
+                    "rolls": 1,
+                    "entries": [
+                        {
+                            "type": "item",
+                            "name": "minecraft:coal",
+                            "chance": 0.25,
+                            "count": [
+                                { "value": 1, "chance": 0.75 },
+                                { "value": 2, "chance": 0.25 }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
         let air = raw_air();
         let ore = (
             "blocks/example/compressed_ore.json".to_string(),
-            bytes,
+            block_json.to_vec(),
         );
         // Note: the example identifier is example:compressed_ore and the file path
         // example/compressed_ore (single path segment) matches it.
@@ -999,14 +1041,7 @@ mod tests {
             "hashed",
             std::iter::once((
                 "loot_tables/blocks/example_compressed_ore.json".to_string(),
-                serde_json::from_slice(
-                    &std::fs::read(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../examples/blocks/loot_tables/example_compressed_ore.json"
-                    ))
-                    .expect("示例战利品表缺失"),
-                )
-                .expect("示例战利品表 JSON 非法"),
+                serde_json::from_slice(loot_json).expect("测试战利品表 JSON 非法"),
             ))
             .collect(),
         );
@@ -1508,30 +1543,60 @@ mod tests {
         assert_ne!(bits & crate::state::flags::TRANSPARENT, 0);
         assert_eq!(bits & crate::state::flags::SOLID, 0, "portal block must never default to SOLID");
 
-        // Verify real Vanilla-1.26.40 portal.json and end_portal.json compile with NO_COLLISION and !SOLID.
-        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
-        let v_air = (
-            "blocks/air.json".to_string(),
-            std::fs::read(vanilla_blocks.join("air.json")).expect("vanilla air.json"),
-        );
+        // Verify self-contained portal.json and end_portal.json compile with NO_COLLISION and !SOLID.
         let v_portal = (
             "blocks/portal.json".to_string(),
-            std::fs::read(vanilla_blocks.join("portal.json")).expect("vanilla portal.json"),
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {
+                        "identifier": "minecraft:portal",
+                        "default_states": {"portal_axis": ["unknown", "x", "z"]}
+                    },
+                    "components": {
+                        "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                        "sc:unbreakable": {},
+                        "sc:fluid_reaction": {"action": "destroy", "fluids": ["water", "lava"], "drop_loot": false},
+                        "sc:portal": {
+                            "kind": "nether",
+                            "destination": {"mode": "dimension_link", "channel": "nether"},
+                            "arrival": "link_or_build_portal"
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [15998, 15999, 16000]
+                }
+            }"#
+            .to_vec(),
         );
         let v_end_portal = (
             "blocks/end_portal.json".to_string(),
-            std::fs::read(vanilla_blocks.join("end_portal.json")).expect("vanilla end_portal.json"),
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "minecraft:end_portal", "default_states": {}},
+                    "components": {
+                        "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                        "sc:unbreakable": {},
+                        "sc:portal": {
+                            "kind": "end",
+                            "destination": {"mode": "dimension_link", "channel": "end"},
+                            "arrival": "platform_or_respawn"
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [15720]
+                }
+            }"#
+            .to_vec(),
         );
-        let vanilla_bundle = bundle_of(&[v_air, v_portal, v_end_portal], "hashed");
+        let vanilla_bundle = bundle_of(&[raw_air(), v_portal, v_end_portal], "hashed");
         let (vanilla_snap, _) = compile_bundle(
             &vanilla_bundle,
-            "Vanilla-1.26.40",
+            PACK,
             &BlockBundleBudgets::default(),
             NO_PREEXISTING,
             ALLOW_ALL_ITEMS,
         )
-        .expect("vanilla portals bundle compiles");
+        .expect("portals bundle compiles");
 
         for ident in ["minecraft:portal", "minecraft:end_portal"] {
             let ty = vanilla_snap.type_by_identifier(ident).unwrap();
@@ -1714,38 +1779,66 @@ mod tests {
 
     #[test]
     fn vanilla_fluids_compile_without_collision_and_are_never_solid() {
-        // 水与岩浆在版本包里都必须是无碰撞箱、非 SOLID、LIQUID 置位的状态；
+        // 水与岩浆都必须是无碰撞箱、非 SOLID、LIQUID 置位的状态；
         // 一旦有人给它们补上碰撞盒，这条会直接失败。
         //
         // Water and lava must compile to no-collision, non-SOLID, LIQUID states;
         // this fails loudly if anyone gives them a collision box.
-        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
-        let files = [
-            "air.json",
-            "water.json",
-            "flowing_water.json",
-            "lava.json",
-            "flowing_lava.json",
+        let liquid_json = |ident: &str, kind: &str, still: &str, flowing: &str, base_id: u32| {
+            let ids: Vec<u32> = (0..16).map(|i| base_id + i).collect();
+            format!(
+                r#"{{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {{
+                        "description": {{
+                            "identifier": "{ident}",
+                            "default_states": {{"liquid_depth": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}}
+                        }},
+                        "components": {{
+                            "sc:liquid": {{
+                                "kind": "{kind}",
+                                "tick_rate": 5,
+                                "decay_per_block": 1,
+                                "still_block": "{still}",
+                                "flowing_block": "{flowing}"
+                            }},
+                            "sc:replaceable": true,
+                            "minecraft:collision_box": {{"enabled": false, "origin": [0,0,0], "size": [0,0,0]}}
+                        }},
+                        "sc:protocol_runtime_ids": {ids:?}
+                    }}
+                }}"#
+            )
+            .into_bytes()
+        };
+        let entries = vec![
+            raw_air(),
+            (
+                "blocks/water.json".to_string(),
+                liquid_json("minecraft:water", "water", "minecraft:water", "minecraft:flowing_water", 1000),
+            ),
+            (
+                "blocks/flowing_water.json".to_string(),
+                liquid_json("minecraft:flowing_water", "water", "minecraft:water", "minecraft:flowing_water", 1020),
+            ),
+            (
+                "blocks/lava.json".to_string(),
+                liquid_json("minecraft:lava", "lava", "minecraft:lava", "minecraft:flowing_lava", 1040),
+            ),
+            (
+                "blocks/flowing_lava.json".to_string(),
+                liquid_json("minecraft:flowing_lava", "lava", "minecraft:lava", "minecraft:flowing_lava", 1060),
+            ),
         ];
-        let entries: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|name| {
-                (
-                    format!("blocks/{name}"),
-                    std::fs::read(vanilla_blocks.join(name)).expect("vanilla block file"),
-                )
-            })
-            .collect();
         let bundle = bundle_of(&entries, "hashed");
         let (snap, _) = compile_bundle(
             &bundle,
-            "Vanilla-1.26.40",
+            PACK,
             &BlockBundleBudgets::default(),
             NO_PREEXISTING,
             ALLOW_ALL_ITEMS,
         )
-        .expect("vanilla fluid bundle compiles");
+        .expect("fluid bundle compiles");
 
         for ident in [
             "minecraft:water",
@@ -1781,35 +1874,135 @@ mod tests {
 
     #[test]
     fn sc_plant_compiles_vanilla_blocks_and_rejects_invalid_declarations() {
-        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
-        let files = [
-            "air.json",
-            "seagrass.json",
-            "kelp.json",
-            "reeds.json",
-            "small_dripleaf_block.json",
-            "big_dripleaf.json",
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            raw_air(),
+            (
+                "blocks/seagrass.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {
+                            "identifier": "minecraft:seagrass",
+                            "default_states": {"sea_grass_type": ["default", "double_bot", "double_top"]}
+                        },
+                        "components": {
+                            "sc:replaceable": true,
+                            "sc:can_contain_liquid": true,
+                            "sc:plant": {
+                                "medium": {"mode": "required", "liquid_kind": "water"},
+                                "double_part": {
+                                    "property": "sea_grass_type",
+                                    "lower": "double_bot",
+                                    "upper": "double_top"
+                                }
+                            },
+                            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                        },
+                        "sc:protocol_runtime_ids": [1314, 1316, 1315]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/kelp.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {
+                            "identifier": "minecraft:kelp",
+                            "default_states": {"kelp_age": [0, 1, 2]}
+                        },
+                        "components": {
+                            "sc:can_contain_liquid": true,
+                            "sc:plant": {
+                                "medium": {"mode": "required", "liquid_kind": "water"},
+                                "column_state": {"property": "kelp_age", "tip_on_place": "random_below_max"}
+                            },
+                            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                        },
+                        "sc:protocol_runtime_ids": [1400, 1401, 1402]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/reeds.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {
+                            "identifier": "minecraft:reeds",
+                            "default_states": {"age": [0, 1]}
+                        },
+                        "components": {
+                            "sc:plant": {
+                                "medium": {"mode": "forbidden"},
+                                "support_rules": [{"allow_self": true}]
+                            },
+                            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                        },
+                        "sc:protocol_runtime_ids": [1410, 1411]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/small_dripleaf_block.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {
+                            "identifier": "minecraft:small_dripleaf_block",
+                            "default_states": {"upper_block_bit": [false, true]}
+                        },
+                        "components": {
+                            "sc:can_contain_liquid": true,
+                            "sc:plant": {
+                                "medium": {"mode": "optional", "liquid_kind": "water"},
+                                "double_part": {"property": "upper_block_bit", "lower": false, "upper": true}
+                            },
+                            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]}
+                        },
+                        "sc:protocol_runtime_ids": [1420, 1421]
+                    }
+                }"#
+                .to_vec(),
+            ),
+            (
+                "blocks/big_dripleaf.json".to_string(),
+                br#"{
+                    "format_version": "1.10.0",
+                    "minecraft:block": {
+                        "description": {
+                            "identifier": "minecraft:big_dripleaf",
+                            "default_states": {"big_dripleaf_head": [false, true]}
+                        },
+                        "components": {
+                            "sc:can_contain_liquid": true,
+                            "sc:plant": {
+                                "medium": {"mode": "optional", "liquid_kind": "water"},
+                                "column_state": {
+                                    "property": "big_dripleaf_head",
+                                    "tip_on_place": {"value": true},
+                                    "stem_on_stack": {"value": false}
+                                }
+                            }
+                        },
+                        "sc:protocol_runtime_ids": [1430, 1431]
+                    }
+                }"#
+                .to_vec(),
+            ),
         ];
-        let entries: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|name| {
-                (
-                    format!("blocks/{name}"),
-                    std::fs::read(vanilla_blocks.join(name))
-                        .unwrap_or_else(|e| panic!("read {name}: {e}")),
-                )
-            })
-            .collect();
         let bundle = bundle_of(&entries, "hashed");
         let (snap, _) = compile_bundle(
             &bundle,
-            "Vanilla-1.26.40",
+            PACK,
             &BlockBundleBudgets::default(),
             NO_PREEXISTING,
             ALLOW_ALL_ITEMS,
         )
-        .expect("vanilla sc:plant blocks compile");
+        .expect("sc:plant blocks compile");
 
         for ident in [
             "minecraft:seagrass",
@@ -1897,41 +2090,88 @@ mod tests {
 
     #[test]
     fn sc_hazard_compiles_vanilla_blocks_and_rejects_invalid_declarations() {
-        let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
-        let files = [
-            "air.json",
-            "lava.json",
-            "flowing_lava.json",
-            "fire.json",
-            "soul_fire.json",
-            "water.json",
-            "flowing_water.json",
-            "powder_snow.json",
-            "magma.json",
-            "cobblestone.json",
-            "stone.json",
-            "obsidian.json",
-        ];
-        let entries: Vec<(String, Vec<u8>)> = files
-            .iter()
-            .map(|name| {
-                (
-                    format!("blocks/{name}"),
-                    std::fs::read(vanilla_blocks.join(name))
-                        .unwrap_or_else(|e| panic!("read {name}: {e}")),
+        let block_json = |ident: &str, comps: &str, id: u32| -> (String, Vec<u8>) {
+            let short = ident.strip_prefix("minecraft:").unwrap_or(ident);
+            (
+                format!("blocks/{short}.json"),
+                format!(
+                    r#"{{
+                        "format_version": "1.10.0",
+                        "minecraft:block": {{
+                            "description": {{"identifier": "{ident}", "default_states": {{}}}},
+                            "components": {{{comps}}},
+                            "sc:protocol_runtime_ids": [{id}]
+                        }}
+                    }}"#
                 )
-            })
-            .collect();
+                .into_bytes(),
+            )
+        };
+        let lava_comps = r#"
+            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+            "sc:hazard": {
+                "trigger": "inside",
+                "aabb_inset": 0.001,
+                "damage": {"amount": 4.0, "cause": "lava", "interval_ticks": 10},
+                "ignite": {"ticks": 300, "burn_damage": 1.0, "burn_interval_ticks": 20},
+                "destroy_items": true
+            }"#;
+        let fire_comps = r#"
+            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+            "sc:hazard": {
+                "trigger": "inside",
+                "aabb_inset": 0.001,
+                "damage": {"amount": 2.0, "cause": "fire", "interval_ticks": 10},
+                "ignite": {"ticks": 160, "burn_damage": 1.0, "burn_interval_ticks": 20},
+                "destroy_items": true
+            }"#;
+        let water_comps = r#"
+            "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+            "sc:hazard": {"trigger": "inside", "aabb_inset": 0.001, "extinguish_fire": true}"#;
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            raw_air(),
+            block_json("minecraft:lava", lava_comps, 2001),
+            block_json("minecraft:flowing_lava", lava_comps, 2002),
+            block_json("minecraft:fire", fire_comps, 2003),
+            block_json("minecraft:soul_fire", fire_comps, 2004),
+            block_json("minecraft:water", water_comps, 2005),
+            block_json("minecraft:flowing_water", water_comps, 2006),
+            block_json(
+                "minecraft:powder_snow",
+                r#"
+                "minecraft:collision_box": {"enabled": false, "origin": [0,0,0], "size": [0,0,0]},
+                "sc:hazard": {
+                    "trigger": "inside",
+                    "aabb_inset": 0.001,
+                    "freeze": {"max_ticks": 140, "accumulate_per_tick": 1, "thaw_per_tick": 2, "damage": 1.0, "damage_interval_ticks": 40},
+                    "extinguish_fire": true,
+                    "extinguish_destroys_block": true
+                }"#,
+                2007,
+            ),
+            block_json(
+                "minecraft:magma",
+                r#"
+                "sc:hazard": {
+                    "trigger": "stand_on",
+                    "aabb_inset": 0.001,
+                    "damage": {"amount": 1.0, "cause": "magma", "interval_ticks": 10, "bypass_if_sneaking": true}
+                }"#,
+                2008,
+            ),
+            block_json("minecraft:cobblestone", "", 2009),
+            block_json("minecraft:stone", "", 2010),
+            block_json("minecraft:obsidian", "", 2011),
+        ];
         let bundle = bundle_of(&entries, "hashed");
         let (snap, _) = compile_bundle(
             &bundle,
-            "Vanilla-1.26.40",
+            PACK,
             &BlockBundleBudgets::default(),
             NO_PREEXISTING,
             ALLOW_ALL_ITEMS,
         )
-        .expect("vanilla sc:hazard blocks compile");
+        .expect("sc:hazard blocks compile");
 
         for ident in [
             "minecraft:lava",

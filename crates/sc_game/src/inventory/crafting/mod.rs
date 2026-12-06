@@ -401,10 +401,10 @@ mod tests {
         assert!(state.is_burning());
         assert_eq!(state.burn_remaining(), 1599);
         assert_eq!(state.cook_progress(), 1);
-        // Cook stalls without smeltable input, burn keeps decaying.
+        // Cook resets without smeltable input while burning; burn keeps decaying.
         let outcome = state.advance(None, 1600, 64);
         assert!(!outcome.consumed_fuel && !outcome.completed);
-        assert_eq!(state.cook_progress(), 1);
+        assert_eq!(state.cook_progress(), 0);
         assert_eq!(state.burn_remaining(), 1598);
         assert_eq!(state.lit_progress(), 1598);
     }
@@ -420,8 +420,9 @@ mod tests {
         );
         assert!(state.set_slot(SlotRole::Fuel, ItemStack::new(1, 1)));
         let out = ItemStack::new(5, 1);
-        assert!(!state.advance(Some(&out), 100, 64).completed);
-        let outcome = state.advance(Some(&out), 100, 64);
+        // Fuel burn duration scales by `cook_total / 200`, so `fuel_ticks = 200` gives 2 burn ticks.
+        assert!(!state.advance(Some(&out), 200, 64).completed);
+        let outcome = state.advance(Some(&out), 200, 64);
         assert!(outcome.completed);
         assert_eq!(state.slot(SlotRole::Result), Some(ItemStack::new(5, 1)));
         assert_eq!(

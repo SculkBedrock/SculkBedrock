@@ -376,19 +376,82 @@ mod tests {
     /// Covers the chain unit tests cannot: comment stripping -> `MinecraftJson`
     /// deserialization -> identifier-keyed registration -> `push_item_map` ->
     /// table build.
+    /// 端到端测试：通过临时目录构造实体与物品 JSON，编译 `SpawnEggTable`。
+    ///
+    /// End-to-end test: builds synthetic entity and item JSONs in a temporary
+    /// directory and compiles `SpawnEggTable`.
     #[test]
-    #[ignore]
     fn real_version_pack_builds_the_spawn_egg_table() {
         use crate::{MinecraftJson, MinecraftJsonDeserializer};
         use json_comments::StripComments;
-        use std::path::Path;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let pack_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40");
-        if !pack_root.exists() {
-            eprintln!("skipping: no version pack in this checkout");
-            return;
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pack_root = std::env::temp_dir().join(format!(
+            "sc_spawn_egg_pack_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _guard = TempDir(pack_root.clone());
+        let _ = std::fs::remove_dir_all(&pack_root);
+        let entities_dir = pack_root.join("behavior_packs/vanilla/entities");
+        let items_dir = pack_root.join("behavior_packs/vanilla/items");
+        std::fs::create_dir_all(pack_root.join("definitions")).unwrap();
+        std::fs::create_dir_all(&entities_dir).unwrap();
+        std::fs::create_dir_all(&items_dir).unwrap();
+
+        std::fs::write(
+            pack_root.join("definitions/runtime.json"),
+            r#"[
+                {"name":"minecraft:zombie_spawn_egg","id":500,"version":2,"componentBased":false},
+                {"name":"minecraft:cow_spawn_egg","id":501,"version":2,"componentBased":false},
+                {"name":"minecraft:evoker_spawn_egg","id":502,"version":2,"componentBased":false},
+                {"name":"minecraft:tropical_fish_spawn_egg","id":503,"version":2,"componentBased":false},
+                {"name":"minecraft:apple","id":285,"version":2,"componentBased":true}
+            ]"#,
+        )
+        .unwrap();
+        for (file, ident) in [
+            ("zombie.json", "minecraft:zombie"),
+            ("cow.json", "minecraft:cow"),
+            ("evocation_illager.json", "minecraft:evocation_illager"),
+            ("tropicalfish.json", "minecraft:tropicalfish"),
+        ] {
+            std::fs::write(
+                entities_dir.join(file),
+                format!(
+                    r#"{{"format_version":"1.21.0","minecraft:entity":{{"description":{{"identifier":"{ident}","is_spawnable":true,"is_summonable":true}},"components":{{}}}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        for (file, ident, target) in [
+            ("zombie_spawn_egg.json", "minecraft:zombie_spawn_egg", "minecraft:zombie"),
+            ("cow_spawn_egg.json", "minecraft:cow_spawn_egg", "minecraft:cow"),
+            ("evoker_spawn_egg.json", "minecraft:evoker_spawn_egg", "minecraft:evocation_illager"),
+            ("tropical_fish_spawn_egg.json", "minecraft:tropical_fish_spawn_egg", "minecraft:tropicalfish"),
+        ] {
+            std::fs::write(
+                items_dir.join(file),
+                format!(
+                    r#"// spawn egg fixture
+                    {{"format_version":"1.21.0","minecraft:item":{{"description":{{"identifier":"{ident}"}},"components":{{"sc:spawn_egg":{{"entity":"{target}"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            items_dir.join("apple.json"),
+            r#"{"format_version":"1.21.0","minecraft:item":{"description":{"identifier":"minecraft:apple"},"components":{"minecraft:food":{"nutrition":4}}}}"#,
+        )
+        .unwrap();
+
         let runtime_raw =
             std::fs::read(pack_root.join("definitions/runtime.json")).expect("runtime.json");
         let entries: Vec<MinecraftRuntimeJson> =
@@ -458,11 +521,6 @@ mod tests {
 
         let mut table = SpawnEggTable::new();
         table.build(&manager);
-        eprintln!(
-            "pack eggs={} mapped={}",
-            eggs.len(),
-            table.count()
-        );
         assert_eq!(
             table.count(),
             eggs.len(),
@@ -485,9 +543,8 @@ mod tests {
             );
         }
         // A non-egg item never resolves.
-        if let Some(apple) = manager.get_runtime_id("minecraft:apple") {
-            assert_eq!(table.resolve(apple as u16), None);
-        }
+        let apple = manager.get_runtime_id("minecraft:apple").unwrap();
+        assert_eq!(table.resolve(apple as u16), None);
     }
 
     /// 递归收集目录（深度有限，只用于测试内扫描版本包）。
@@ -527,22 +584,49 @@ mod tests {
         out.sort();
         out
     }
-    /// 版本包内每一个 `*_spawn_egg` 物品都必须已声明目标（B 决策的前提）。
+    /// 每一个 `*_spawn_egg` 物品都必须已声明 `sc:spawn_egg` 目标，缺失即被检出。
     ///
-    /// Every `*_spawn_egg` item in the version pack must declare its target
-    /// (the premise of the Q1=B decision).
+    /// Every `*_spawn_egg` item must declare `sc:spawn_egg`; missing ones are reported.
     #[test]
     fn version_pack_declares_every_spawn_egg() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items",
-        );
-        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/runtime.json",
-        );
-        if !pack.exists() || !runtime.exists() {
-            // Other checkouts may not carry the version pack: skip, never fail.
-            return;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sc_spawn_egg_decl_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _guard = TempDir(root.clone());
+        let _ = std::fs::remove_dir_all(&root);
+        let pack = root.join("items");
+        let runtime = root.join("runtime.json");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            &runtime,
+            r#"[
+                {"name":"minecraft:zombie_spawn_egg","id":500,"version":2,"componentBased":false},
+                {"name":"minecraft:pig_spawn_egg","id":501,"version":2,"componentBased":false}
+            ]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack.join("zombie_spawn_egg.json"),
+            r#"{"format_version":"1.21.0","minecraft:item":{"description":{"identifier":"minecraft:zombie_spawn_egg"},"components":{"sc:spawn_egg":{"entity":"minecraft:zombie"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack.join("pig_spawn_egg.json"),
+            r#"{"format_version":"1.21.0","minecraft:item":{"description":{"identifier":"minecraft:pig_spawn_egg"},"components":{"sc:spawn_egg":{"entity":"minecraft:pig"}}}}"#,
+        )
+        .unwrap();
+
         let raw = std::fs::read(&runtime).expect("runtime.json readable");
         let entries: Vec<MinecraftRuntimeJson> =
             serde_json::from_slice(&raw).expect("runtime.json parses");
@@ -550,10 +634,7 @@ mod tests {
             .iter()
             .filter(|entry| entry.name.ends_with("_spawn_egg"))
             .collect();
-        assert!(
-            !eggs.is_empty(),
-            "the version pack must ship spawn eggs for this test to mean anything"
-        );
+        assert!(!eggs.is_empty());
         let mut missing = Vec::new();
         for egg in &eggs {
             let file = egg.name.rsplit(':').next().unwrap_or(egg.name.as_str());

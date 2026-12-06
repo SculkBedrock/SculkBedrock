@@ -1,0 +1,302 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'LICENSE'
+      - '.github/workflows/build.yml'
+      - '.github/scripts/package_sc_vanilla.py'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - '.github/workflows/build.yml'
+      - '.github/scripts/package_sc_vanilla.py'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            os: ubuntu-latest
+            targets: aarch64-unknown-linux-gnu
+          - platform: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+          - platform: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.platform == 'linux-aarch64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.platform }}
+
+      - name: List discovered sc_vanilla plugins
+        run: python .github/scripts/package_sc_vanilla.py --list --out-dir dist
+
+      - name: Build server and plugins (Linux x86_64)
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          cargo build --release -p sc_bootstrap --target x86_64-unknown-linux-gnu
+          bin="target/x86_64-unknown-linux-gnu/release/sc_bootstrap"
+          file "$bin"
+          mkdir -p dist/server/linux-x86_64 archives
+          cp "$bin" LICENSE README.md README_zh_CN.md dist/server/linux-x86_64/
+          chmod +x dist/server/linux-x86_64/sc_bootstrap
+          tar -C dist/server/linux-x86_64 -czf archives/sculkbedrock-linux-x86_64.tar.gz .
+
+          python .github/scripts/package_sc_vanilla.py \
+            --target x86_64-unknown-linux-gnu \
+            --out-dir dist/plugins/linux-x86_64
+
+      - name: Build server and plugins (Linux aarch64)
+        if: matrix.platform == 'linux-aarch64'
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          cargo build --release -p sc_bootstrap --target aarch64-unknown-linux-gnu
+          bin="target/aarch64-unknown-linux-gnu/release/sc_bootstrap"
+          file "$bin"
+          mkdir -p dist/server/linux-aarch64 archives
+          cp "$bin" LICENSE README.md README_zh_CN.md dist/server/linux-aarch64/
+          chmod +x dist/server/linux-aarch64/sc_bootstrap
+          tar -C dist/server/linux-aarch64 -czf archives/sculkbedrock-linux-aarch64.tar.gz .
+
+          python .github/scripts/package_sc_vanilla.py \
+            --target aarch64-unknown-linux-gnu \
+            --out-dir dist/plugins/linux-aarch64
+
+      - name: Build server and plugins (Windows x86_64)
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p sc_bootstrap --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = "target/x86_64-pc-windows-msvc/release/sc_bootstrap.exe"
+          if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
+          New-Item -ItemType Directory -Force -Path dist/server/windows-x86_64, archives | Out-Null
+          Copy-Item $bin, LICENSE, README.md, README_zh_CN.md -Destination dist/server/windows-x86_64/
+          Compress-Archive -Path dist/server/windows-x86_64/* -DestinationPath archives/sculkbedrock-windows-x86_64.zip -Force
+
+          python .github/scripts/package_sc_vanilla.py `
+            --target x86_64-pc-windows-msvc `
+            --out-dir dist/plugins/windows-x86_64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build server and plugins (macOS arm64 + x64 + universal)
+        if: matrix.platform == 'macos'
+        run: |
+          set -euo pipefail
+          cargo build --release -p sc_bootstrap --target aarch64-apple-darwin
+          python .github/scripts/package_sc_vanilla.py \
+            --target aarch64-apple-darwin \
+            --out-dir dist/plugins/macos-aarch64
+
+          cargo build --release -p sc_bootstrap --target x86_64-apple-darwin
+          python .github/scripts/package_sc_vanilla.py \
+            --target x86_64-apple-darwin \
+            --out-dir dist/plugins/macos-x86_64
+
+          arm_bin="target/aarch64-apple-darwin/release/sc_bootstrap"
+          x64_bin="target/x86_64-apple-darwin/release/sc_bootstrap"
+
+          mkdir -p dist/server/macos-aarch64 dist/server/macos-x86_64 dist/server/macos-universal archives
+
+          cp "$arm_bin" LICENSE README.md README_zh_CN.md dist/server/macos-aarch64/
+          chmod +x dist/server/macos-aarch64/sc_bootstrap
+          tar -C dist/server/macos-aarch64 -czf archives/sculkbedrock-macos-aarch64.tar.gz .
+
+          cp "$x64_bin" LICENSE README.md README_zh_CN.md dist/server/macos-x86_64/
+          chmod +x dist/server/macos-x86_64/sc_bootstrap
+          tar -C dist/server/macos-x86_64 -czf archives/sculkbedrock-macos-x86_64.tar.gz .
+
+          lipo -create "$arm_bin" "$x64_bin" -output dist/server/macos-universal/sc_bootstrap
+          lipo -archs dist/server/macos-universal/sc_bootstrap
+          chmod +x dist/server/macos-universal/sc_bootstrap
+          cp LICENSE README.md README_zh_CN.md dist/server/macos-universal/
+          tar -C dist/server/macos-universal -czf archives/sculkbedrock-macos-universal.tar.gz .
+
+          python .github/scripts/package_sc_vanilla.py \
+            --lipo-from dist/plugins/macos-aarch64 dist/plugins/macos-x86_64 \
+            --out-dir dist/plugins/macos-universal
+
+      - name: Upload server archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: sculkbedrock-${{ matrix.platform }}
+          path: archives/*
+          if-no-files-found: error
+
+      - name: Upload Linux x86_64 plugins
+        if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc_vanilla-plugins-linux-x86_64
+          path: dist/plugins/linux-x86_64/*.scplugin
+          if-no-files-found: error
+
+      - name: Upload Linux aarch64 plugins
+        if: matrix.platform == 'linux-aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc_vanilla-plugins-linux-aarch64
+          path: dist/plugins/linux-aarch64/*.scplugin
+          if-no-files-found: error
+
+      - name: Upload Windows x86_64 plugins
+        if: matrix.platform == 'windows-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc_vanilla-plugins-windows-x86_64
+          path: dist/plugins/windows-x86_64/*.scplugin
+          if-no-files-found: error
+
+      - name: Upload macOS universal plugins
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc_vanilla-plugins-macos-universal
+          path: dist/plugins/macos-universal/*.scplugin
+          if-no-files-found: error
+
+      - name: Upload macOS aarch64 plugins
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc_vanilla-plugins-macos-aarch64
+          path: dist/plugins/macos-aarch64/*.scplugin
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 plugins
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc_vanilla-plugins-macos-x86_64
+          path: dist/plugins/macos-x86_64/*.scplugin
+          if-no-files-found: error
+
+  bundle:
+    name: Bundle and Checksum
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download server artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sculkbedrock-*
+          path: incoming/server
+
+      - name: Download plugin artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sc_vanilla-plugins-*
+          path: incoming/plugins
+
+      - name: Collect release bundles and generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          mkdir -p bundles
+          find incoming/server -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} bundles/ \;
+
+          for dir in incoming/plugins/sc_vanilla-plugins-*; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            (cd "$dir" && zip -9 -r "$root/bundles/${name}.zip" ./*.scplugin)
+          done
+
+          {
+            echo "## Build Artifacts"
+            echo ""
+            echo "| Archive | Size | SHA-256 |"
+            echo "| :--- | ---: | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for f in bundles/*.tar.gz bundles/*.zip; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            size_bytes="$(stat -c%s "$f")"
+            sha="$(sha256sum "$f" | awk '{print $1}')"
+            echo "${sha}  ${name}" >> bundles/SHA256SUMS.txt
+            echo "| \`${name}\` | ${size_bytes} B | \`${sha}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload combined release bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundles
+          path: bundles/
+          if-no-files-found: error
+
+  release:
+    name: Attach Bundles to GitHub Release
+    needs: bundle
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundles
+          path: bundles
+
+      - name: Upload assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" bundles/* --clobber

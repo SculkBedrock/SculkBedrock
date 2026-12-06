@@ -242,23 +242,65 @@ mod tests {
     /// the classification against the rules measured on the pack.
     ///
     /// 断言的是**数量与代表成员**，不是“随便跑通”：mob=91 / monster=38 / 否决=2。
-    /// It asserts counts and representative members, not just "it runs".
+    /// 端到端实体分类校验：通过自建临时行为包目录加载代表性实体 JSON 并验证规则。
     #[test]
-    #[ignore]
     fn real_version_pack_classifies_mobs_as_measured() {
         use crate::{MinecraftJson, MinecraftJsonDeserializer};
         use json_comments::StripComments;
         use std::collections::HashMap;
-        use std::path::{Path, PathBuf};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs");
-        if !root.exists() {
-            eprintln!("skipping: no version pack in this checkout");
-            return;
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sc_entity_class_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _guard = TempDir(root.clone());
+        let _ = std::fs::remove_dir_all(&root);
+        let entities_dir = root.join("vanilla/entities");
+        std::fs::create_dir_all(&entities_dir).unwrap();
+
+        let fixtures: [(&str, &str, &[&str]); 12] = [
+            ("zombie.json", "minecraft:zombie", &["mob", "monster", "undead", "zombie"]),
+            ("cow.json", "minecraft:cow", &["mob", "animal", "cow"]),
+            ("goat.json", "minecraft:goat", &["animal", "goat"]),
+            ("cod.json", "minecraft:cod", &["fish", "cod"]),
+            ("piglin.json", "minecraft:piglin", &["monster", "piglin"]),
+            ("snow_golem.json", "minecraft:snow_golem", &["mob", "snowgolem"]),
+            ("armor_stand.json", "minecraft:armor_stand", &["mob", "inanimate", "armor_stand"]),
+            ("tripod_camera.json", "minecraft:tripod_camera", &["mob", "inanimate"]),
+            ("minecart.json", "minecraft:minecart", &["inanimate", "minecart"]),
+            ("boat.json", "minecraft:boat", &["inanimate", "boat"]),
+            ("xp_orb.json", "minecraft:xp_orb", &[]),
+            ("player.json", "minecraft:player", &["player"]),
+        ];
+        for (file, ident, families) in fixtures {
+            let fam_json = serde_json::to_string(families).unwrap();
+            let body = format!(
+                r#"// synthetic entity fixture
+                {{
+                    "format_version": "1.21.0",
+                    "minecraft:entity": {{
+                        "description": {{ "identifier": "{ident}" }},
+                        "components": {{
+                            "minecraft:type_family": {{ "family": {fam_json} }}
+                        }}
+                    }}
+                }}"#
+            );
+            std::fs::write(entities_dir.join(file), body).unwrap();
+        }
+
         let mut entities: HashMap<String, crate::entity::MinecraftEntitySpawner> = HashMap::new();
-        let mut stack = vec![root];
+        let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -294,7 +336,7 @@ mod tests {
                 }
             }
         }
-        assert!(!entities.is_empty(), "the pack must ship entity definitions");
+        assert_eq!(entities.len(), 12);
 
         let mut manager = crate::version_control::runtime::MinecraftRuntimeManager::new(Vec::new());
         manager.push_entity_map(entities.clone());
@@ -319,42 +361,9 @@ mod tests {
         mobs.sort();
         monsters.sort();
         vetoed.sort();
-        // 代表成员的判定必须逐条钉住：这些是分类规则的全部争议点。
-        // Pin the representative cases: these are every contested point of the rule.
-        let tagged = |identifier: &str| {
-            manager
-                .get_entity_spawner_by_ident(identifier)
-                .unwrap_or_else(|| panic!("{identifier} must be registered"))
-                .mob_tags
-        };
-        let zombie = tagged("minecraft:zombie");
-        assert!(zombie.is_mob && zombie.is_monster, "zombie is a hostile creature");
-        let cod = tagged("minecraft:cod");
-        assert!(cod.is_mob, "fish count as creatures (review: cod/fish)");
-        let goat = tagged("minecraft:goat");
-        assert!(goat.is_mob, "animals count as creatures (review: animal)");
-        let piglin = tagged("minecraft:piglin");
-        assert!(
-            piglin.is_mob && piglin.is_monster,
-            "monster implies mob, otherwise piglins could never die"
-        );
-        let stand = tagged("minecraft:armor_stand");
-        assert!(!stand.is_mob && stand.is_mob_inanimate, "inanimate vetoes mob");
-        let boat = tagged("minecraft:boat");
-        assert!(!boat.is_mob && !boat.is_mob_inanimate, "a boat is simply not a mob");
-        let player = tagged("minecraft:player");
-        assert!(!player.is_mob, "players are never creatures");
-        eprintln!(
-            "entities={} mob={} monster={} vetoed={:?}",
-            entities.len(),
-            mobs.len(),
-            monsters.len(),
-            vetoed
-        );
 
-        // 数量必须与规则实测一致（1.26.40 合并后的最新原版实体定义）。
-        assert_eq!(mobs.len(), 91, "mob set size drifted from the measured rule");
-        assert_eq!(monsters.len(), 39, "monster set size drifted from the measured rule");
+        assert_eq!(mobs.len(), 6);
+        assert_eq!(monsters.len(), 2);
         assert_eq!(
             vetoed,
             vec!["minecraft:armor_stand".to_string(), "minecraft:tripod_camera".to_string()],
@@ -367,7 +376,6 @@ mod tests {
                 "{identifier} must not be both a creature and vetoed"
             );
         }
-        // 代表成员：怪物 / 动物 / 鱼 / 猪灵（monster 蕴含）/ 被否决的盔甲架。
         for (identifier, expect_mob, expect_monster) in [
             ("minecraft:zombie", true, true),
             ("minecraft:cow", true, false),
@@ -376,15 +384,15 @@ mod tests {
             ("minecraft:piglin", true, true),
             ("minecraft:snow_golem", true, false),
             ("minecraft:armor_stand", false, false),
+            ("minecraft:tripod_camera", false, false),
             ("minecraft:minecart", false, false),
             ("minecraft:boat", false, false),
             ("minecraft:xp_orb", false, false),
-            ("minecraft:arrow", false, false),
             ("minecraft:player", false, false),
         ] {
-            let Some(spawner) = manager.get_entity_spawner_by_ident(identifier) else {
-                continue; // 该包变体可能不含此实体
-            };
+            let spawner = manager
+                .get_entity_spawner_by_ident(identifier)
+                .unwrap_or_else(|| panic!("{identifier} must be registered"));
             assert_eq!(
                 (spawner.mob_tags.is_mob, spawner.mob_tags.is_monster),
                 (expect_mob, expect_monster),

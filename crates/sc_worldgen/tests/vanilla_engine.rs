@@ -2,8 +2,8 @@
 //!
 //! 全部断言基于官方 26.3 datapack 明文参数与 PumpkinMC 算法语义，不参考任何反编译产物。
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 
 use sc_world::block_dictionary::{BlockStateDictionary, resolve_or_register_default};
@@ -12,43 +12,44 @@ use sc_world::generation::view::{BaseSnapshot, GenerationView};
 use sc_worldgen::layer3_decoration::access::FeatureAccess;
 use sc_worldgen::layer3_decoration::vanilla::catalog::parse_tree_config;
 use sc_worldgen::layer3_decoration::vanilla::tree::generate_tree;
-use sc_worldgen::layer3_decoration::BlockTags;
+use sc_worldgen::layer3_decoration::{BlockTags, VanillaCatalog};
 use sc_worldgen::random::ChunkRandom;
-use sc_worldgen::layer3_decoration::VanillaCatalog;
-use sc_worldgen::{CompiledPackAssets, DimensionKind, WorldgenPackSources};
-
-fn wg_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions/worldgen")
-}
-
-fn load_json_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn visit(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(cur) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                visit(base, &p, out);
-            } else if p.extension().is_some_and(|e| e == "json") {
-                if let Ok(rel) = p.strip_prefix(base) {
-                    let key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        out.insert(key, bytes);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out);
-    out
-}
+use sc_worldgen::{CompiledPackAssets, DimensionKind};
 
 fn tags() -> BlockTags {
-    BlockTags::from_sources(&load_json_tree(&wg_root().join("block_tags")))
+    BlockTags::from_sources(&common::synthetic_block_tags())
 }
+
+const OAK_JSON: &[u8] = br#"{
+    "type": "minecraft:tree",
+    "below_trunk_provider": "minecraft:soil_beneath_tree",
+    "decorators": [],
+    "foliage_placer": {"type": "minecraft:blob_foliage_placer", "height": 3, "offset": 0, "radius": 2},
+    "foliage_provider": {"id": "minecraft:oak_leaves", "properties": {"distance": "7", "persistent": "false", "waterlogged": "false"}},
+    "ignore_vines": true,
+    "minimum_size": {"type": "minecraft:two_layers_feature_size"},
+    "trunk_placer": {"type": "minecraft:straight_trunk_placer", "base_height": 4, "height_rand_a": 2, "height_rand_b": 0},
+    "trunk_provider": {"id": "minecraft:oak_log", "properties": {"axis": "y"}}
+}"#;
+
+const FANCY_OAK_JSON: &[u8] = br#"{
+    "type": "minecraft:tree",
+    "below_trunk_provider": "minecraft:soil_beneath_tree",
+    "decorators": [],
+    "foliage_placer": {"type": "minecraft:fancy_foliage_placer", "height": 4, "offset": 4, "radius": 2},
+    "foliage_provider": {"id": "minecraft:oak_leaves", "properties": {"distance": "7", "persistent": "false", "waterlogged": "false"}},
+    "ignore_vines": true,
+    "minimum_size": {"type": "minecraft:two_layers_feature_size", "limit": 0, "min_clipped_height": 4, "upper_size": 0},
+    "trunk_placer": {"type": "minecraft:fancy_trunk_placer", "base_height": 3, "height_rand_a": 11, "height_rand_b": 0},
+    "trunk_provider": {"id": "minecraft:oak_log", "properties": {"axis": "y"}}
+}"#;
+
+const ORE_DIRT_JSON: &[u8] = br#"{
+    "type": "minecraft:ore",
+    "discard_chance_on_air_exposure": 0.0,
+    "size": 33,
+    "targets": [{"state": "minecraft:dirt", "target": {"predicate_type": "minecraft:tag_match", "tag": "minecraft:base_stone_overworld"}}]
+}"#;
 
 /// 构造一个平坦测试世界：`min_y..=surface` 为石头，地表一层草方块，其余空气。
 fn flat_view(surface: i32, min_y: i32, max_y: i32) -> GenerationView {
@@ -95,18 +96,7 @@ fn block_name(rid: BlockRuntimeId) -> String {
 
 #[test]
 fn vanilla_catalog_compiles_plains_features_as_supported() {
-    let defs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions");
-    let wg = defs.join("worldgen");
-    let pack = WorldgenPackSources {
-        biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
-        configured_features: load_json_tree(&wg.join("configured_feature")),
-        placed_features: load_json_tree(&wg.join("placed_feature")),
-        worldgen_biomes: load_json_tree(&wg.join("biome")),
-        block_tags: load_json_tree(&wg.join("block_tags")),
-        block_state_providers: load_json_tree(&wg.join("block_state_provider")),
-        ..Default::default()
-    };
+    let pack = common::synthetic_pack_sources();
     let assets = CompiledPackAssets::compile(&pack);
     let catalog = VanillaCatalog::compile(
         DimensionKind::Overworld,
@@ -134,8 +124,7 @@ fn vanilla_catalog_compiles_plains_features_as_supported() {
 
 #[test]
 fn oak_tree_places_logs_leaves_and_leaf_distances() {
-    let bytes = std::fs::read(wg_root().join("configured_feature/oak.json")).unwrap();
-    let cfg = parse_tree_config(&bytes).expect("oak parses");
+    let cfg = parse_tree_config(OAK_JSON).expect("oak parses");
     let tags = tags();
     let view = flat_view(63, -64, 319);
     let air = BlockRuntimeId(resolve_or_register_default("minecraft:air"));
@@ -190,8 +179,7 @@ fn oak_tree_places_logs_leaves_and_leaf_distances() {
 
 #[test]
 fn tree_generation_is_deterministic_and_seed_sensitive() {
-    let bytes = std::fs::read(wg_root().join("configured_feature/fancy_oak.json")).unwrap();
-    let cfg = parse_tree_config(&bytes).expect("fancy oak parses");
+    let cfg = parse_tree_config(FANCY_OAK_JSON).expect("fancy oak parses");
     let tags = tags();
     let view = flat_view(63, -64, 319);
     let air = BlockRuntimeId(resolve_or_register_default("minecraft:air"));
@@ -215,8 +203,7 @@ fn ore_feature_places_configured_targets() {
     use sc_worldgen::layer3_decoration::vanilla::RunCtx;
 
     // 直接解析 ore_dirt 配置：目标是 base_stone_overworld 标签内的方块。
-    let bytes = std::fs::read(wg_root().join("configured_feature/ore_dirt.json")).unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(ORE_DIRT_JSON).unwrap();
     let cfg = parse_ore_for_test(&v);
     let tags = tags();
     let view = flat_view(63, -64, 319);
@@ -345,29 +332,24 @@ fn land_grass_never_survives_in_or_on_water_and_seagrass_requires_water() {
 #[test]
 fn real_chunks_have_no_land_grass_in_water_and_generate_seagrass() {
     use sc_world::storage::{ChunkGenerationRequest, ChunkKey, WorldGenerator};
-    use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, WorldgenSources};
+    use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen};
 
-    let defs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/definitions");
-    let wg = defs.join("worldgen");
-    let sources = WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    };
-    let pack = WorldgenPackSources {
-        biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
-        configured_features: load_json_tree(&wg.join("configured_feature")),
-        placed_features: load_json_tree(&wg.join("placed_feature")),
-        worldgen_biomes: load_json_tree(&wg.join("biome")),
-        block_tags: load_json_tree(&wg.join("block_tags")),
-        block_state_providers: load_json_tree(&wg.join("block_state_provider")),
-        worldgen_structure_sets: load_json_tree(&wg.join("structure_set")),
-        ..Default::default()
-    };
+    let mut sources = common::synthetic_worldgen_sources();
+    // 使水域明确处于 ocean 群系并保证水下海床 (y=50) 低于海平面 (y=63)。
+    sources.biome_parameters.insert(
+        "minecraft/overworld".to_string(),
+        br#"{
+            "biomes": [
+                {"biome":"minecraft:ocean","parameters":{"temperature":0.0,"humidity":0.0,"continentalness":0.0,"erosion":0.0,"depth":0.0,"weirdness":0.0,"offset":0.0}}
+            ]
+        }"#.to_vec(),
+    );
+    let ow_str = std::str::from_utf8(&sources.noise_settings["minecraft/overworld"])
+        .unwrap()
+        .replace(r#""from_y": 0,"#, r#""from_y": -16,"#)
+        .replace(r#""to_y": 160,"#, r#""to_y": 100,"#);
+    sources.noise_settings.insert("minecraft/overworld".to_string(), ow_str.into_bytes());
+    let pack = common::synthetic_pack_sources();
     let assets = Arc::new(CompiledPackAssets::compile(&pack));
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld")
         .expect("compile")
@@ -378,55 +360,53 @@ fn real_chunks_have_no_land_grass_in_water_and_generate_seagrass() {
 
     let mut seagrass_count = 0usize;
     let mut bad_land_plants: Vec<String> = Vec::new();
-    // 覆盖 seed=0 海洋 (-1..=1, -1..=1) 与平原 (7..=9, 7..=9)
-    for &(cx, cz) in &[
-        (-1, -1), (0, 0), (1, 0), (0, 1),
-        (7, 8), (8, 8), (9, 8), (8, 9),
-    ] {
-        let chunk = gen
-            .generate_chunk(ChunkGenerationRequest {
-                key: ChunkKey::new(dim.dimension.numeric_id(), ChunkPosition::new(cx, cz)),
-                min_y: dim.min_y,
-                max_y: dim.max_y_inclusive(),
-            })
-            .expect("gen")
-            .expect("chunk");
-        for lx in 0..16u8 {
-            for lz in 0..16u8 {
-                for y in 40..120 {
-                    let n = block_name(chunk.block_at(lx, y, lz).unwrap_or(air));
-                    if n == "minecraft:seagrass" || n == "minecraft:kelp" || n == "minecraft:kelp_plant" {
-                        if n == "minecraft:seagrass" {
-                            seagrass_count += 1;
-                        }
-                        assert_eq!(
-                            block_name(chunk.block_at_layer(1, lx, y, lz).unwrap_or(air)),
-                            "minecraft:water",
-                            "generated {n} at ({},{y},{}) must be waterlogged on Bedrock Layer 1",
-                            cx * 16 + lx as i32,
-                            cz * 16 + lz as i32
-                        );
-                    }
-                    if matches!(
-                        n.as_str(),
-                        "minecraft:short_grass"
-                            | "minecraft:tall_grass"
-                            | "minecraft:fern"
-                            | "minecraft:large_fern"
-                            | "minecraft:dandelion"
-                            | "minecraft:poppy"
-                            | "minecraft:bush"
-                            | "minecraft:pink_petals"
-                            | "minecraft:leaf_litter"
-                    ) {
-                        let below = block_name(chunk.block_at(lx, y - 1, lz).unwrap_or(air));
-                        let above = block_name(chunk.block_at(lx, y + 1, lz).unwrap_or(air));
-                        if below == "minecraft:water" || above == "minecraft:water" {
-                            bad_land_plants.push(format!(
-                                "({},{y},{}) {n} below={below} above={above}",
+    for cx in -2..=2 {
+        for cz in -2..=2 {
+            let chunk = gen
+                .generate_chunk(ChunkGenerationRequest {
+                    key: ChunkKey::new(dim.dimension.numeric_id(), ChunkPosition::new(cx, cz)),
+                    min_y: dim.min_y,
+                    max_y: dim.max_y_inclusive(),
+                })
+                .expect("gen")
+                .expect("chunk");
+            for lx in 0..16u8 {
+                for lz in 0..16u8 {
+                    for y in 40..120 {
+                        let n = block_name(chunk.block_at(lx, y, lz).unwrap_or(air));
+                        if n == "minecraft:seagrass" || n == "minecraft:kelp" || n == "minecraft:kelp_plant" {
+                            if n == "minecraft:seagrass" {
+                                seagrass_count += 1;
+                            }
+                            assert_eq!(
+                                block_name(chunk.block_at_layer(1, lx, y, lz).unwrap_or(air)),
+                                "minecraft:water",
+                                "generated {n} at ({},{y},{}) must be waterlogged on Bedrock Layer 1",
                                 cx * 16 + lx as i32,
                                 cz * 16 + lz as i32
-                            ));
+                            );
+                        }
+                        if matches!(
+                            n.as_str(),
+                            "minecraft:short_grass"
+                                | "minecraft:tall_grass"
+                                | "minecraft:fern"
+                                | "minecraft:large_fern"
+                                | "minecraft:dandelion"
+                                | "minecraft:poppy"
+                                | "minecraft:bush"
+                                | "minecraft:pink_petals"
+                                | "minecraft:leaf_litter"
+                        ) {
+                            let below = block_name(chunk.block_at(lx, y - 1, lz).unwrap_or(air));
+                            let above = block_name(chunk.block_at(lx, y + 1, lz).unwrap_or(air));
+                            if below == "minecraft:water" || above == "minecraft:water" {
+                                bad_land_plants.push(format!(
+                                    "({},{y},{}) {n} below={below} above={above}",
+                                    cx * 16 + lx as i32,
+                                    cz * 16 + lz as i32
+                                ));
+                            }
                         }
                     }
                 }
@@ -451,26 +431,98 @@ fn all_tree_placers_generate_logs_and_leaves() {
     let water = BlockRuntimeId(resolve_or_register_default("minecraft:water"));
     let lava = BlockRuntimeId(resolve_or_register_default("minecraft:lava"));
 
-    for (file, log_name, leaf_name) in [
-        ("cherry.json", "minecraft:cherry_log", "minecraft:cherry_leaves"),
-        ("azalea_tree.json", "minecraft:oak_log", "minecraft:azalea_leaves"),
-        ("mangrove.json", "minecraft:mangrove_log", "minecraft:mangrove_leaves"),
-        ("orange_poplar.json", "minecraft:poplar_log", "minecraft:orange_poplar_leaves"),
-        ("dark_oak.json", "minecraft:dark_oak_log", "minecraft:dark_oak_leaves"),
-        ("spruce.json", "minecraft:spruce_log", "minecraft:spruce_leaves"),
-        ("fancy_oak.json", "minecraft:oak_log", "minecraft:oak_leaves"),
+    let cherry: &[u8] = br#"{
+        "type": "minecraft:tree",
+        "below_trunk_provider": "minecraft:soil_beneath_tree",
+        "decorators": [],
+        "foliage_placer": {"type": "minecraft:cherry_foliage_placer", "corner_hole_chance": 0.25, "hanging_leaves_chance": 0.16666667, "hanging_leaves_extension_chance": 0.33333334, "height": 5, "offset": 0, "radius": 4, "wide_bottom_layer_hole_chance": 0.25},
+        "foliage_provider": {"id": "minecraft:cherry_leaves", "properties": {"distance": "7", "persistent": "false", "waterlogged": "false"}},
+        "ignore_vines": true,
+        "minimum_size": {"type": "minecraft:two_layers_feature_size", "upper_size": 2},
+        "trunk_placer": {"type": "minecraft:cherry_trunk_placer", "base_height": 7, "branch_count": 2, "branch_end_offset_from_top": 0, "branch_horizontal_length": 3, "branch_start_offset_from_top": {"min_inclusive": -4, "max_inclusive": -3}, "height_rand_a": 1, "height_rand_b": 0},
+        "trunk_provider": {"id": "minecraft:cherry_log", "properties": {"axis": "y"}}
+    }"#;
+    let azalea: &[u8] = br#"{
+        "type": "minecraft:tree",
+        "below_trunk_provider": {"id": "minecraft:dirt_with_roots"},
+        "decorators": [],
+        "foliage_placer": {"type": "minecraft:random_spread_foliage_placer", "foliage_height": 2, "leaf_placement_attempts": 50, "offset": 0, "radius": 3},
+        "foliage_provider": {"id": "minecraft:azalea_leaves"},
+        "ignore_vines": false,
+        "minimum_size": {"type": "minecraft:two_layers_feature_size"},
+        "trunk_placer": {"type": "minecraft:bending_trunk_placer", "base_height": 4, "bend_length": 2, "height_rand_a": 2, "height_rand_b": 0, "min_height_for_leaves": 3},
+        "trunk_provider": {"id": "minecraft:oak_log", "properties": {"axis": "y"}}
+    }"#;
+    let mangrove: &[u8] = br##"{
+        "type": "minecraft:tree",
+        "below_trunk_provider": "minecraft:soil_beneath_tree",
+        "decorators": [],
+        "foliage_placer": {"type": "minecraft:random_spread_foliage_placer", "foliage_height": 2, "leaf_placement_attempts": 70, "offset": 0, "radius": 3},
+        "foliage_provider": {"id": "minecraft:mangrove_leaves"},
+        "ignore_vines": true,
+        "minimum_size": {"type": "minecraft:two_layers_feature_size", "limit": 2, "upper_size": 2},
+        "root_placer": {
+            "type": "minecraft:mangrove_root_placer",
+            "mangrove_root_placement": {"can_grow_through": "#minecraft:mangrove_roots_can_grow_through", "max_root_length": 15, "max_root_width": 8, "muddy_roots_in": ["minecraft:mud"], "muddy_roots_provider": {"id": "minecraft:muddy_mangrove_roots"}, "random_skew_chance": 0.2},
+            "root_provider": {"id": "minecraft:mangrove_roots"},
+            "trunk_offset_y": 2
+        },
+        "trunk_placer": {"type": "minecraft:upwards_branching_trunk_placer", "base_height": 2, "can_grow_through": "#minecraft:mangrove_logs_can_grow_through", "extra_branch_length": 1, "extra_branch_steps": 2, "height_rand_a": 1, "height_rand_b": 4, "place_branch_per_log_probability": 0.5},
+        "trunk_provider": {"id": "minecraft:mangrove_log", "properties": {"axis": "y"}}
+    }"##;
+    let orange_poplar: &[u8] = br#"{
+        "type": "minecraft:tree",
+        "below_trunk_provider": "minecraft:soil_beneath_tree",
+        "decorators": [],
+        "foliage_placer": {"type": "minecraft:poplar_foliage_placer", "height": 5, "offset": 0, "radius": 5, "side_hole_chance": 0.15},
+        "foliage_provider": {"id": "minecraft:orange_poplar_leaves"},
+        "ignore_vines": true,
+        "minimum_size": {"type": "minecraft:two_layers_feature_size", "upper_size": 2},
+        "trunk_placer": {"type": "minecraft:poplar_trunk_placer", "base_height": 7, "branch_amount": 2, "height_rand_a": 4, "height_rand_b": 0, "trunk_height_above_branches": 4},
+        "trunk_provider": {"id": "minecraft:poplar_log", "properties": {"axis": "y"}}
+    }"#;
+    let dark_oak: &[u8] = br#"{
+        "type": "minecraft:tree",
+        "below_trunk_provider": "minecraft:soil_beneath_tree",
+        "decorators": [],
+        "foliage_placer": {"type": "minecraft:dark_oak_foliage_placer", "offset": 0, "radius": 0},
+        "foliage_provider": {"id": "minecraft:dark_oak_leaves"},
+        "ignore_vines": true,
+        "minimum_size": {"type": "minecraft:three_layers_feature_size", "upper_size": 2},
+        "trunk_placer": {"type": "minecraft:dark_oak_trunk_placer", "base_height": 6, "height_rand_a": 2, "height_rand_b": 1},
+        "trunk_provider": {"id": "minecraft:dark_oak_log", "properties": {"axis": "y"}}
+    }"#;
+    let spruce: &[u8] = br#"{
+        "type": "minecraft:tree",
+        "below_trunk_provider": "minecraft:soil_beneath_tree",
+        "decorators": [],
+        "foliage_placer": {"type": "minecraft:spruce_foliage_placer", "offset": 1, "radius": 2, "trunk_height": 1},
+        "foliage_provider": {"id": "minecraft:spruce_leaves"},
+        "ignore_vines": true,
+        "minimum_size": {"type": "minecraft:two_layers_feature_size", "limit": 2, "upper_size": 2},
+        "trunk_placer": {"type": "minecraft:straight_trunk_placer", "base_height": 5, "height_rand_a": 2, "height_rand_b": 1},
+        "trunk_provider": {"id": "minecraft:spruce_log", "properties": {"axis": "y"}}
+    }"#;
+
+    for (name, bytes, log_name, leaf_name) in [
+        ("cherry.json", cherry, "minecraft:cherry_log", "minecraft:cherry_leaves"),
+        ("azalea_tree.json", azalea, "minecraft:oak_log", "minecraft:azalea_leaves"),
+        ("mangrove.json", mangrove, "minecraft:mangrove_log", "minecraft:mangrove_leaves"),
+        ("orange_poplar.json", orange_poplar, "minecraft:poplar_log", "minecraft:orange_poplar_leaves"),
+        ("dark_oak.json", dark_oak, "minecraft:dark_oak_log", "minecraft:dark_oak_leaves"),
+        ("spruce.json", spruce, "minecraft:spruce_log", "minecraft:spruce_leaves"),
+        ("fancy_oak.json", FANCY_OAK_JSON, "minecraft:oak_log", "minecraft:oak_leaves"),
     ] {
-        let bytes = std::fs::read(wg_root().join("configured_feature").join(file)).unwrap();
-        let cfg = parse_tree_config(&bytes).unwrap_or_else(|| panic!("{file} parses"));
+        let cfg = parse_tree_config(bytes).unwrap_or_else(|| panic!("{name} parses"));
         let mut rng = ChunkRandom::new(42, false);
         let mut access = FeatureAccess::new(&view, -64, 319, air, water, lava);
         let placed = generate_tree(&cfg, &mut access, &mut rng, &tags, (8, 64, 8));
-        assert!(placed, "{file} must generate on flat grass");
+        assert!(placed, "{name} must generate on flat grass");
         let writes = access.into_writes();
         let logs = writes.iter().filter(|(_, _, _, b)| block_name(*b) == log_name).count();
         let leaves = writes.iter().filter(|(_, _, _, b)| block_name(*b) == leaf_name).count();
-        assert!(logs > 0, "{file} must place {log_name}");
-        assert!(leaves > 0, "{file} must place {leaf_name}");
+        assert!(logs > 0, "{name} must place {log_name}");
+        assert!(leaves > 0, "{name} must place {leaf_name}");
     }
 }
 
@@ -540,28 +592,10 @@ fn bare_string_state_provider_and_new_features_work() {
 #[test]
 fn real_chunks_tree_heights_and_grounding_audit() {
     use sc_world::storage::{ChunkGenerationRequest, ChunkKey, WorldGenerator};
-    use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen, WorldgenSources};
+    use sc_worldgen::{BuiltinWorldGenerator, CompiledWorldgen};
 
-    let wg = wg_root();
-    let defs = wg.parent().unwrap();
-    let sources = WorldgenSources {
-        density_functions: load_json_tree(&wg.join("density_function")),
-        noises: load_json_tree(&wg.join("noise")),
-        noise_settings: load_json_tree(&wg.join("noise_settings")),
-        material_rules: load_json_tree(&wg.join("material_rule")),
-        surface_rules: load_json_tree(&wg.join("surface_rule")),
-        biome_parameters: load_json_tree(&wg.join("multi_noise_biome_source_parameter_list")),
-    };
-    let pack = WorldgenPackSources {
-        biome_ids_json: std::fs::read(defs.join("biome_ids.json")).ok(),
-        configured_features: load_json_tree(&wg.join("configured_feature")),
-        placed_features: load_json_tree(&wg.join("placed_feature")),
-        worldgen_biomes: load_json_tree(&wg.join("biome")),
-        block_tags: load_json_tree(&wg.join("block_tags")),
-        block_state_providers: load_json_tree(&wg.join("block_state_provider")),
-        worldgen_structure_sets: load_json_tree(&wg.join("structure_set")),
-        ..Default::default()
-    };
+    let sources = common::synthetic_worldgen_sources();
+    let pack = common::synthetic_pack_sources();
     let assets = Arc::new(CompiledPackAssets::compile(&pack));
     let compiled = CompiledWorldgen::compile(&sources, "minecraft:overworld")
         .expect("compile overworld")

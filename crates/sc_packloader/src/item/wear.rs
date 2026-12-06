@@ -430,10 +430,15 @@ mod tests {
 
     #[test]
     fn legacy_tool_json_compiles() {
-        // Version-pack declaration for a legacy (non data-driven) tool item.
-        let raw = include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/wooden_pickaxe.json"
-        );
+        let raw = r#"{
+            "format_version": "1.10.0",
+            "minecraft:item": {
+                "description": { "identifier": "minecraft:wooden_pickaxe" },
+                "components": {
+                    "minecraft:durability": { "max_durability": 60 }
+                }
+            }
+        }"#;
         let parsed: Value = serde_json::from_reader(json_comments::StripComments::new(raw.as_bytes()))
             .expect("valid json");
         let components = parsed["minecraft:item"]["components"].clone();
@@ -445,13 +450,26 @@ mod tests {
         assert_eq!(profile.costs.mine_incorrect, 2);
     }
 
-    /// 版本包内原版工具的 `minecraft:durability` 声明必须齐全且数值正确。
+    /// 常见工具与工具材质的 `minecraft:durability` 声明应正确解析与编译。
     ///
-    /// Every vanilla tool in the version pack must declare
-    /// `minecraft:durability` with the expected cap.
+    /// Tool durability declarations across tiers compile to their expected caps.
     #[test]
     fn version_pack_declares_every_vanilla_tool() {
         use crate::{MinecraftJson, MinecraftJsonDeserializer};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sc_wear_tools_test_{}_{seq}", std::process::id()));
+        let _guard = TempDir(dir.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
 
         let materials = [
             ("wooden", 60),
@@ -472,13 +490,25 @@ mod tests {
         expected.push(("shears".to_string(), 239));
         expected.push(("flint_and_steel".to_string(), 65));
 
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items",
-        );
+        for (file_stem, durability) in &expected {
+            let body = format!(
+                r#"{{
+                    "format_version": "1.10.0",
+                    "minecraft:item": {{
+                        "description": {{ "identifier": "minecraft:{file_stem}" }},
+                        "components": {{
+                            "minecraft:durability": {{ "max_durability": {durability} }}
+                        }}
+                    }}
+                }}"#
+            );
+            std::fs::write(dir.join(format!("{file_stem}.json")), body).unwrap();
+        }
+
         for (file_stem, durability) in expected {
             let path = dir.join(format!("{file_stem}.json"));
             let raw = std::fs::read(&path).unwrap_or_else(|error| {
-                panic!("missing version-pack declaration {}: {error}", path.display())
+                panic!("missing declaration {}: {error}", path.display())
             });
             let parsed = serde_json::from_reader::<_, MinecraftJsonDeserializer>(
                 json_comments::StripComments::new(raw.as_slice()),
@@ -499,17 +529,75 @@ mod tests {
         }
     }
 
-    /// 端到端探针：加载真实版本包并编译整张表（`cargo test -- --ignored`）。
+    /// 端到端测试：通过 `VersionPackLoader` 加载自建临时版本包并编译整张 `WearTable`。
     ///
-    /// End-to-end probe: loads the real version pack and compiles the whole
-    /// table (run with `cargo test -- --ignored`).
+    /// End-to-end test: loads a self-built temporary version pack via
+    /// `VersionPackLoader` and compiles the full `WearTable`.
     #[test]
-    #[ignore = "reads the real version pack; run with --ignored"]
     fn real_version_pack_builds_the_wear_table() {
         use crate::version_control::loader::VersionPackLoader;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../version_packs");
-        let versions = VersionPackLoader::new(root).get_versions();
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("sc_wear_pack_test_{}_{seq}", std::process::id()));
+        let _guard = TempDir(root.clone());
+        let _ = std::fs::remove_dir_all(&root);
+        let pack_dir = root.join("test_pack");
+        let bp_items = pack_dir.join("behavior_packs/vanilla/items");
+        std::fs::create_dir_all(pack_dir.join("definitions")).unwrap();
+        std::fs::create_dir_all(&bp_items).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.json"),
+            r#"{"name":"TestPack","description":"test","authors":[],"minecraft_version":"1.26.40","protocol_version":2168}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack_dir.join("definitions/runtime.json"),
+            r#"[
+                {"name":"minecraft:wooden_pickaxe","id":310,"version":2,"componentBased":false},
+                {"name":"minecraft:netherite_sword","id":604,"version":2,"componentBased":false},
+                {"name":"minecraft:shears","id":400,"version":2,"componentBased":false},
+                {"name":"minecraft:diamond_spear","id":700,"version":2,"componentBased":true},
+                {"name":"minecraft:stone","id":1,"version":2,"componentBased":false}
+            ]"#,
+        )
+        .unwrap();
+        std::fs::write(pack_dir.join("definitions/attributes.json"), b"{}").unwrap();
+        std::fs::write(pack_dir.join("definitions/entity_identifiers.nbt"), b"\x00").unwrap();
+        std::fs::write(
+            pack_dir.join("behavior_packs/vanilla/manifest.json"),
+            r#"{"format_version":2,"header":{"name":"vanilla","uuid":"00000000-0000-0000-0000-000000000011","version":[1,0,0]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bp_items.join("wooden_pickaxe.json"),
+            r#"{"format_version":"1.10.0","minecraft:item":{"description":{"identifier":"minecraft:wooden_pickaxe"},"components":{"minecraft:durability":{"max_durability":60}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bp_items.join("netherite_sword.json"),
+            r#"{"format_version":"1.10.0","minecraft:item":{"description":{"identifier":"minecraft:netherite_sword"},"components":{"minecraft:durability":{"max_durability":2032}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bp_items.join("shears.json"),
+            r#"{"format_version":"1.10.0","minecraft:item":{"description":{"identifier":"minecraft:shears"},"components":{"minecraft:durability":{"max_durability":239}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bp_items.join("diamond_spear.json"),
+            r#"{"format_version":"1.21.100","minecraft:item":{"description":{"identifier":"minecraft:diamond_spear"},"components":{"minecraft:icon":{"textures":{"default":"diamond_spear"}},"minecraft:durability":{"max_durability":1560,"damage_chance":{"min":0,"max":100}}}}}"#,
+        )
+        .unwrap();
+
+        let versions = VersionPackLoader::new(&root).get_versions();
         let mut selected = versions
             .into_iter()
             .max_by_key(|version| version.manifest.protocol_version)
@@ -527,24 +615,31 @@ mod tests {
             let runtime_id = manager.get_runtime_id(name)? as u16;
             table.resolve(runtime_id)
         };
-        // Legacy tools come from the item JSON declarations.
         assert_eq!(resolve("minecraft:wooden_pickaxe").unwrap().max_durability, 60);
         assert_eq!(resolve("minecraft:netherite_sword").unwrap().max_durability, 2032);
         assert_eq!(resolve("minecraft:shears").unwrap().max_durability, 239);
-        // Data-driven items keep using the official component.
         assert_eq!(resolve("minecraft:diamond_spear").unwrap().max_durability, 1560);
-        // Items without any declaration never wear.
         assert!(resolve("minecraft:stone").is_none());
-        assert!(table.count() >= 37, "declared items: {}", table.count());
+        assert_eq!(table.count(), 4);
     }
 
     #[test]
     fn real_spear_json_compiles() {
-        // Golden data: the declaration shipped by the version pack (JSONC, same
-        // comment-stripping as the pack loader).
-        let raw = include_str!(
-            "../../../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/items/diamond_spear.json"
-        );
+        // Golden data-driven item JSONC with comments, stripped like the pack loader.
+        let raw = r#"{
+            "format_version": "1.21.100",
+            "minecraft:item": {
+                "description": { "identifier": "minecraft:diamond_spear" },
+                "components": {
+                    "minecraft:icon": { "textures": { "default": "diamond_spear" } },
+                    "minecraft:durability": {
+                        "max_durability": 1560,
+                        // explicit range preserves authored probability
+                        "damage_chance": { "min": 0, "max": 100 }
+                    }
+                }
+            }
+        }"#;
         let parsed: Value = serde_json::from_reader(json_comments::StripComments::new(raw.as_bytes()))
             .expect("valid json");
         let components = parsed["minecraft:item"]["components"].clone();

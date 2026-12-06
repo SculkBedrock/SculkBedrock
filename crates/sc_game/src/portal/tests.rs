@@ -367,6 +367,10 @@ fn test_group_id() -> WorldGroupId {
     WorldGroupId(Uuid::from_u128(1))
 }
 
+fn test_world_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join("sc-portal-tests").join(name)
+}
+
 fn mount_trio_worlds(
     world: &World,
     nether_policy_override: Option<f64>,
@@ -376,7 +380,7 @@ fn mount_trio_worlds(
     manager.ensure_group(
         group_id,
         "world",
-        std::path::PathBuf::from("world"),
+        test_world_path("world"),
         WorldGroupPolicy {
             nether_scale_override: nether_policy_override,
             ..Default::default()
@@ -396,7 +400,7 @@ fn mount_trio_worlds(
     let ow = MinecraftWorld::new(
         ow_id,
         "world".to_string(),
-        std::path::PathBuf::from("world"),
+        test_world_path("world"),
         ow_data,
         WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
     )
@@ -408,7 +412,7 @@ fn mount_trio_worlds(
     let nether = MinecraftWorld::new(
         nether_id,
         "world_nether".to_string(),
-        std::path::PathBuf::from("world"),
+        test_world_path("world_nether"),
         n_data,
         WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
     )
@@ -419,7 +423,7 @@ fn mount_trio_worlds(
     let end = MinecraftWorld::new(
         end_id,
         "world_the_end".to_string(),
-        std::path::PathBuf::from("world"),
+        test_world_path("world_the_end"),
         e_data,
         WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
     )
@@ -2100,7 +2104,7 @@ fn custom_sc_portal_fixed_dimension_fixed_position_and_custom_dimension_links() 
 
     let group_id = test_group_id();
     let mut manager = MinecraftWorldManager::new();
-    manager.ensure_group(group_id, "world", std::path::PathBuf::from("world"), Default::default(), true);
+    manager.ensure_group(group_id, "world", test_world_path("world"), Default::default(), true);
 
     let mut ow_dim = dim_overworld();
     ow_dim.portal.links.insert("rift".to_string(), "custom:sky_arena".to_string());
@@ -2109,7 +2113,7 @@ fn custom_sc_portal_fixed_dimension_fixed_position_and_custom_dimension_links() 
     let ow_mc = MinecraftWorld::new(
         MinecraftWorldId::random(),
         "world".to_string(),
-        std::path::PathBuf::from("world"),
+        test_world_path("world"),
         ow_data,
         WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
     )
@@ -2127,7 +2131,7 @@ fn custom_sc_portal_fixed_dimension_fixed_position_and_custom_dimension_links() 
     let sky_mc = MinecraftWorld::new(
         MinecraftWorldId::random(),
         "world_sky".to_string(),
-        std::path::PathBuf::from("world"),
+        test_world_path("world_sky"),
         sky_data,
         WorldChunkProvider::new(Arc::new(EmptyWorldStorage)),
     )
@@ -2257,23 +2261,109 @@ fn vanilla_pack_portals_allow_player_movement_walk_in_and_trigger_transfer() {
 
     let (world, _, _, _) = build_portal_test_world();
 
-    let vanilla_blocks = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../version_packs/[SC原版版本包] Vanilla-1.26.40/behavior_packs/vanilla/blocks");
-    let raw_files = [
-        ("blocks/air.json", std::fs::read(vanilla_blocks.join("air.json")).unwrap()),
-        ("blocks/obsidian.json", std::fs::read(vanilla_blocks.join("obsidian.json")).unwrap()),
-        ("blocks/fire.json", std::fs::read(vanilla_blocks.join("fire.json")).unwrap()),
-        ("blocks/portal.json", std::fs::read(vanilla_blocks.join("portal.json")).unwrap()),
-        ("blocks/end_portal.json", std::fs::read(vanilla_blocks.join("end_portal.json")).unwrap()),
+    let raw_files: [(&str, &[u8]); 6] = [
+        (
+            "blocks/air.json",
+            br#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:air","default_states":{}},"components":{"sc:replaceable":true,"minecraft:collision_box":{"enabled":false,"origin":[0,0,0],"size":[0,0,0]}},"sc:protocol_runtime_ids":[0]}}"#,
+        ),
+        (
+            "blocks/obsidian.json",
+            br#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:obsidian","default_states":{}},"components":{},"sc:protocol_runtime_ids":[49]}}"#,
+        ),
+        (
+            "blocks/fire.json",
+            br#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:fire","default_states":{"age":[0,1]}},"components":{"sc:replaceable":true,"minecraft:collision_box":{"enabled":false,"origin":[0,0,0],"size":[0,0,0]}},"sc:protocol_runtime_ids":[51,52]}}"#,
+        ),
+        (
+            "blocks/portal.json",
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {
+                        "identifier": "minecraft:portal",
+                        "default_states": {"portal_axis": ["unknown", "x", "z"]}
+                    },
+                    "components": {
+                        "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                        "sc:unbreakable": {},
+                        "sc:portal": {
+                            "kind": "nether",
+                            "destination": {"mode": "dimension_link", "channel": "nether"},
+                            "arrival": "link_or_build_portal",
+                            "charge_ticks_survival": 80,
+                            "charge_ticks_creative": 1,
+                            "exit_clearance_ticks": 5,
+                            "cooldown_ticks": 10,
+                            "priority": 0,
+                            "trigger_sound": "portal.trigger",
+                            "trigger_sound_interval": 20,
+                            "travel_sound": "portal.travel",
+                            "link_spec": {
+                                "frame_block": "minecraft:obsidian",
+                                "compressed_search_radius": 16,
+                                "expanded_search_radius": 128,
+                                "axis_property": "portal_axis"
+                            },
+                            "entities": {
+                                "players": true,
+                                "mobs": true,
+                                "inanimate": true,
+                                "items": true,
+                                "deny_entities": ["minecraft:ender_dragon", "minecraft:wither"],
+                                "non_player_can_create_structure": true,
+                                "charge_ticks_non_player": 1,
+                                "non_player_cooldown_ticks": 300
+                            }
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [15998, 15999, 16000]
+                }
+            }"#,
+        ),
+        (
+            "blocks/end_portal.json",
+            br#"{
+                "format_version": "1.10.0",
+                "minecraft:block": {
+                    "description": {"identifier": "minecraft:end_portal", "default_states": {}},
+                    "components": {
+                        "minecraft:collision_box": {"enabled": false, "origin": [0, 0, 0], "size": [0, 0, 0]},
+                        "sc:unbreakable": {},
+                        "sc:portal": {
+                            "kind": "end",
+                            "destination": {"mode": "dimension_link", "channel": "end"},
+                            "arrival": "platform_or_respawn",
+                            "charge_ticks_survival": 1,
+                            "charge_ticks_creative": 1,
+                            "exit_clearance_ticks": 5,
+                            "cooldown_ticks": 10,
+                            "priority": 10,
+                            "travel_sound": "mob.endermen.portal",
+                            "entities": {
+                                "players": true,
+                                "mobs": true,
+                                "inanimate": true,
+                                "items": true,
+                                "deny_entities": ["minecraft:ender_dragon", "minecraft:wither"],
+                                "non_player_can_create_structure": true,
+                                "charge_ticks_non_player": 1,
+                                "non_player_cooldown_ticks": 300
+                            }
+                        }
+                    },
+                    "sc:protocol_runtime_ids": [15720]
+                }
+            }"#,
+        ),
         (
             "blocks/end_portal_frame.json",
-            std::fs::read(vanilla_blocks.join("end_portal_frame.json")).unwrap(),
+            br#"{"format_version":"1.10.0","minecraft:block":{"description":{"identifier":"minecraft:end_portal_frame","default_states":{"end_portal_eye_bit":[false,true],"minecraft:cardinal_direction":["south","east","north","west"]}},"components":{"sc:unbreakable":{}},"sc:protocol_runtime_ids":[12895,12898,12897,12896,12899,12902,12901,12900]}}"#,
         ),
     ];
-    let refs: Vec<(&str, &[u8])> = raw_files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    let refs: Vec<(&str, &[u8])> = raw_files.to_vec();
     let files = refs
         .iter()
-        .map(|(p, b)| parse_block_file("Vanilla-1.26.40", p, b).expect("parse vanilla block"))
+        .map(|(p, b)| parse_block_file("test-pack", p, b).expect("parse portal block"))
         .collect();
     let bundle = BlockJsonBundle {
         schema_version: 1,
@@ -2284,12 +2374,12 @@ fn vanilla_pack_portals_allow_player_movement_walk_in_and_trigger_transfer() {
     };
     let (snapshot, _) = compile_bundle(
         &bundle,
-        "Vanilla-1.26.40",
+        "test-pack",
         &BlockBundleBudgets::default(),
         &|_| None,
         &|_| true,
     )
-    .expect("compile vanilla blocks");
+    .expect("compile portal blocks");
     let state_reg = BlockStateRegistry::from_block_snapshot(&snapshot);
     let mut flags_table = BlockComponentFlags::default();
     flags_table.build_from_snapshot(&snapshot);

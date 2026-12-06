@@ -50,7 +50,7 @@ pub use completion::{
     common_prefix, current_token, shared_provider, trigger_at, CommandEntry, CompletionItem,
     CompletionProvider, NoopCompletionProvider, StaticCompletionProvider,
 };
-pub use config::{ConsoleConfig, ConsoleMode, ResolvedMode};
+pub use config::{ConsoleConfig, ConsoleMode, PackDownloadProvider, ResolvedMode};
 pub use driver::{spawn_console, spawn_console_hosted, ConsoleDriver, ConsoleHandle, WelcomeChoice};
 pub use logger::{install_logger, set_console_max_level, ExtraSink};
 pub use model::{ConsoleHeader, ConsoleStats, LogLevel, LogLine, ServerPhase};

@@ -154,10 +154,34 @@ pub enum ResolvedMode {
     Off,
 }
 
+/// 欢迎屏版本包获取与下载提供器（由宿主注入，UI 线程在后台线程调用）。
+///
+/// Host-supplied version-pack catalog and installer used by the welcome screen.
+///
+/// Calls run on a background worker thread so the welcome animation never
+/// stalls on network IO, keeping `sc_console` free of network/game crates.
+pub trait PackDownloadProvider: Send + Sync {
+    /// Human-readable provider label (for diagnostics/Debug).
+    fn name(&self) -> &str {
+        "pack-provider"
+    }
+
+    /// Fetch available remote version-pack directory names (`Ok(vec)` may be empty).
+    fn list_packs(&self) -> Result<Vec<String>, String>;
+
+    /// Fallback: discover pack names from the repository archive directly.
+    fn list_packs_from_archive(&self) -> Result<Vec<String>, String> {
+        Err("archive scan unavailable".to_string())
+    }
+
+    /// Download and install the named pack, returning a display path/summary on success.
+    fn download_pack(&self, name: &str) -> Result<String, String>;
+}
+
 /// 全部队列/缓存的容量上限。
 ///
 /// All queue and cache caps.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ConsoleConfig {
     pub mode: ConsoleMode,
     /// Log window retained rows (ring-truncated).
@@ -188,6 +212,21 @@ pub struct ConsoleConfig {
     /// `SC_CONSOLE_LANG`: `Some` skips the welcome language selector (ephemeral,
     /// never persisted; the first-run prompt still gates server load).
     pub lang: Option<String>,
+    /// 版本包选择器的静态候选列表（`pack_provider` 为 `None` 时使用；两者都空则跳过该阶段）。
+    ///
+    /// Static candidate list for the pack selector (used when `pack_provider` is `None`;
+    /// the stage is skipped only when both are empty/absent).
+    pub pack_items: Vec<String>,
+    /// 宿主注入的版本包探测/下载器（`Some` 时即使列表尚未就绪或拉取失败，也会打开下载界面）。
+    ///
+    /// Host-injected pack catalog and downloader (when `Some`, the pack download stage
+    /// always opens on missing packs and shows live fetch/error/retry/progress state).
+    pub pack_provider: Option<std::sync::Arc<dyn PackDownloadProvider>>,
+    /// 当前配置里的"每日一句"开关（版本包阶段直接确认时原样带回，避免误关）。
+    ///
+    /// Current `enable_hitokoto` value, carried through the pack-only stage so a
+    /// returning user's setting is not silently cleared.
+    pub initial_hitokoto: bool,
     /// Initial console language from the host (`server_properties.toml`
     /// `[server] language`, best-effort read at spawn; `None` falls back to `en-US`).
     /// Render seed only: the selector still shows on first run unless `lang`
@@ -209,9 +248,38 @@ impl Default for ConsoleConfig {
             drain_per_frame: 64,
             boot_anim: true,
             welcome: true,
+            pack_items: Vec::new(),
+            pack_provider: None,
+            initial_hitokoto: false,
             lang: None,
             initial_lang: None,
         }
+    }
+}
+
+impl std::fmt::Debug for ConsoleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleConfig")
+            .field("mode", &self.mode)
+            .field("max_log_lines", &self.max_log_lines)
+            .field("max_history", &self.max_history)
+            .field("max_input_chars", &self.max_input_chars)
+            .field("input_queue", &self.input_queue)
+            .field("log_queue", &self.log_queue)
+            .field("max_completions", &self.max_completions)
+            .field("frame_ms", &self.frame_ms)
+            .field("drain_per_frame", &self.drain_per_frame)
+            .field("boot_anim", &self.boot_anim)
+            .field("welcome", &self.welcome)
+            .field("lang", &self.lang)
+            .field("pack_items", &self.pack_items)
+            .field(
+                "pack_provider",
+                &self.pack_provider.as_ref().map(|p| p.name()),
+            )
+            .field("initial_hitokoto", &self.initial_hitokoto)
+            .field("initial_lang", &self.initial_lang)
+            .finish()
     }
 }
 

@@ -84,16 +84,13 @@ You need **Cargo** and the Rust toolchain to build SculkBedrock: [Download Rust]
 
 The server **requires a version pack** to start and accept players.
 
-1. Download a pack from [VersionPack](https://github.com/SculkBedrock/VersionPacks).
-2. Place the `.scver` file into the `version_packs/` directory.
+1. Download a pack from [VersionPack](https://github.com/SculkBedrock/VersionPacks) on GitHub, **or let the server automatically download it on startup**.
+2. If downloading manually, place the `.scver` file into the `version_packs/` directory.
 3. Plugin sources inside the version-pack repository live under `crates/sc_vanilla` — compile and package them into the version pack's `plugins` directory.
 
-### 2. Prepare World & Configuration
+### 2. Configuration
 
 - Configure ports, MOTD, view distance, per-tick chunk budget, and spawn threshold in [`server_properties.toml`](server_properties.toml).
-
-> [!NOTE]
-> You currently need to generate a `level.dat` using Minecraft and place it into your world folder (for example, `worlds/OverWorld/level.dat`) before starting the server.
 
 ### 3. Build & Run
 

@@ -25,13 +25,15 @@ chrono.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 ureq = "3"
+# 版本包缺失时从 GitHub 下载并解包（`version_pack_download`）。
+# Unpack the GitHub version-pack download (`version_pack_download`).
+zip = "=8.6.0"
 sc_nbt = { path = "../sc_nbt" }
 sc_plugin_api = { path = "../sc_plugin_api" }
 sc_console = { path = "../sc_console" }
 sc_recipe = { path = "../sc_recipe" }
 
 [dev-dependencies]
-zip = "=8.6.0"
 
 [lints]
 workspace = true
