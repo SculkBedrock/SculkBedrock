@@ -40,32 +40,34 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64
+            family: linux
             os: ubuntu-latest
             targets: x86_64-unknown-linux-gnu
           - platform: linux-aarch64
-            os: ubuntu-latest
+            family: linux
+            os: ubuntu-24.04-arm
             targets: aarch64-unknown-linux-gnu
           - platform: windows-x86_64
+            family: windows
             os: windows-latest
             targets: x86_64-pc-windows-msvc
+          - platform: windows-aarch64
+            family: windows
+            os: windows-11-arm
+            targets: aarch64-pc-windows-msvc
           - platform: macos
+            family: macos
             os: macos-latest
             targets: aarch64-apple-darwin,x86_64-apple-darwin
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
-      - name: Install Linux ARM64 cross-compiler
-        if: matrix.platform == 'linux-aarch64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -80,61 +82,52 @@ jobs:
       - name: List discovered sc_vanilla plugins
         run: python .github/scripts/package_sc_vanilla.py --list --out-dir dist
 
-      - name: Build server and plugins (Linux x86_64)
-        if: matrix.platform == 'linux-x86_64'
+      - name: Build server and plugins (Linux)
+        if: matrix.family == 'linux'
         run: |
           set -euo pipefail
-          cargo build --release -p sc_bootstrap --target x86_64-unknown-linux-gnu
-          bin="target/x86_64-unknown-linux-gnu/release/sc_bootstrap"
+          target="${{ matrix.targets }}"
+          platform="${{ matrix.platform }}"
+
+          cargo build --release -p sc_bootstrap --target "$target"
+          bin="target/${target}/release/sc_bootstrap"
           file "$bin"
-          mkdir -p dist/server/linux-x86_64 archives
-          cp "$bin" LICENSE README.md README_zh_CN.md dist/server/linux-x86_64/
-          chmod +x dist/server/linux-x86_64/sc_bootstrap
-          tar -C dist/server/linux-x86_64 -czf archives/sculkbedrock-linux-x86_64.tar.gz .
+
+          mkdir -p "dist/server/${platform}" archives
+          cp "$bin" LICENSE README.md README_zh_CN.md "dist/server/${platform}/"
+          chmod +x "dist/server/${platform}/sc_bootstrap"
+          tar -C "dist/server/${platform}" -czf "archives/sculkbedrock-${platform}.tar.gz" .
 
           python .github/scripts/package_sc_vanilla.py \
-            --target x86_64-unknown-linux-gnu \
-            --out-dir dist/plugins/linux-x86_64
+            --target "$target" \
+            --out-dir "dist/plugins/${platform}"
 
-      - name: Build server and plugins (Linux aarch64)
-        if: matrix.platform == 'linux-aarch64'
-        env:
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: |
-          set -euo pipefail
-          cargo build --release -p sc_bootstrap --target aarch64-unknown-linux-gnu
-          bin="target/aarch64-unknown-linux-gnu/release/sc_bootstrap"
-          file "$bin"
-          mkdir -p dist/server/linux-aarch64 archives
-          cp "$bin" LICENSE README.md README_zh_CN.md dist/server/linux-aarch64/
-          chmod +x dist/server/linux-aarch64/sc_bootstrap
-          tar -C dist/server/linux-aarch64 -czf archives/sculkbedrock-linux-aarch64.tar.gz .
-
-          python .github/scripts/package_sc_vanilla.py \
-            --target aarch64-unknown-linux-gnu \
-            --out-dir dist/plugins/linux-aarch64
-
-      - name: Build server and plugins (Windows x86_64)
-        if: matrix.platform == 'windows-x86_64'
+      - name: Build server and plugins (Windows)
+        if: matrix.family == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release -p sc_bootstrap --target x86_64-pc-windows-msvc
+          $target = "${{ matrix.targets }}"
+          $platform = "${{ matrix.platform }}"
+
+          cargo build --release -p sc_bootstrap --target $target
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bin = "target/x86_64-pc-windows-msvc/release/sc_bootstrap.exe"
+
+          $bin = "target/$target/release/sc_bootstrap.exe"
           if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
-          New-Item -ItemType Directory -Force -Path dist/server/windows-x86_64, archives | Out-Null
-          Copy-Item $bin, LICENSE, README.md, README_zh_CN.md -Destination dist/server/windows-x86_64/
-          Compress-Archive -Path dist/server/windows-x86_64/* -DestinationPath archives/sculkbedrock-windows-x86_64.zip -Force
+
+          $serverDir = "dist/server/$platform"
+          New-Item -ItemType Directory -Force -Path $serverDir, archives | Out-Null
+          Copy-Item $bin, LICENSE, README.md, README_zh_CN.md -Destination $serverDir/
+          Compress-Archive -Path "$serverDir/*" -DestinationPath "archives/sculkbedrock-$platform.zip" -Force
 
           python .github/scripts/package_sc_vanilla.py `
-            --target x86_64-pc-windows-msvc `
-            --out-dir dist/plugins/windows-x86_64
+            --target $target `
+            --out-dir "dist/plugins/$platform"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build server and plugins (macOS arm64 + x64 + universal)
-        if: matrix.platform == 'macos'
+        if: matrix.family == 'macos'
         run: |
           set -euo pipefail
           cargo build --release -p sc_bootstrap --target aarch64-apple-darwin
@@ -170,59 +163,68 @@ jobs:
             --lipo-from dist/plugins/macos-aarch64 dist/plugins/macos-x86_64 \
             --out-dir dist/plugins/macos-universal
 
-      - name: Upload server archives
-        uses: actions/upload-artifact@v4
+      - name: Upload server archive
+        if: matrix.family != 'macos'
+        uses: actions/upload-artifact@v7
         with:
           name: sculkbedrock-${{ matrix.platform }}
           path: archives/*
           if-no-files-found: error
 
-      - name: Upload Linux x86_64 plugins
-        if: matrix.platform == 'linux-x86_64'
-        uses: actions/upload-artifact@v4
+      - name: Upload plugin artifacts
+        if: matrix.family != 'macos'
+        uses: actions/upload-artifact@v7
         with:
-          name: sc_vanilla-plugins-linux-x86_64
-          path: dist/plugins/linux-x86_64/*.scplugin
+          name: sc_vanilla-plugins-${{ matrix.platform }}
+          path: dist/plugins/${{ matrix.platform }}/*.scplugin
           if-no-files-found: error
 
-      - name: Upload Linux aarch64 plugins
-        if: matrix.platform == 'linux-aarch64'
-        uses: actions/upload-artifact@v4
+      - name: Upload macOS aarch64 server archive
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@v7
         with:
-          name: sc_vanilla-plugins-linux-aarch64
-          path: dist/plugins/linux-aarch64/*.scplugin
+          name: sculkbedrock-macos-aarch64
+          path: archives/sculkbedrock-macos-aarch64.tar.gz
           if-no-files-found: error
 
-      - name: Upload Windows x86_64 plugins
-        if: matrix.platform == 'windows-x86_64'
-        uses: actions/upload-artifact@v4
+      - name: Upload macOS x86_64 server archive
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@v7
         with:
-          name: sc_vanilla-plugins-windows-x86_64
-          path: dist/plugins/windows-x86_64/*.scplugin
+          name: sculkbedrock-macos-x86_64
+          path: archives/sculkbedrock-macos-x86_64.tar.gz
           if-no-files-found: error
 
-      - name: Upload macOS universal plugins
-        if: matrix.platform == 'macos'
-        uses: actions/upload-artifact@v4
+      - name: Upload macOS universal server archive
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@v7
         with:
-          name: sc_vanilla-plugins-macos-universal
-          path: dist/plugins/macos-universal/*.scplugin
+          name: sculkbedrock-macos-universal
+          path: archives/sculkbedrock-macos-universal.tar.gz
           if-no-files-found: error
 
       - name: Upload macOS aarch64 plugins
-        if: matrix.platform == 'macos'
-        uses: actions/upload-artifact@v4
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@v7
         with:
           name: sc_vanilla-plugins-macos-aarch64
           path: dist/plugins/macos-aarch64/*.scplugin
           if-no-files-found: error
 
       - name: Upload macOS x86_64 plugins
-        if: matrix.platform == 'macos'
-        uses: actions/upload-artifact@v4
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@v7
         with:
           name: sc_vanilla-plugins-macos-x86_64
           path: dist/plugins/macos-x86_64/*.scplugin
+          if-no-files-found: error
+
+      - name: Upload macOS universal plugins
+        if: matrix.family == 'macos'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sc_vanilla-plugins-macos-universal
+          path: dist/plugins/macos-universal/*.scplugin
           if-no-files-found: error
 
   bundle:
@@ -232,13 +234,13 @@ jobs:
 
     steps:
       - name: Download server artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: sculkbedrock-*
           path: incoming/server
 
       - name: Download plugin artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: sc_vanilla-plugins-*
           path: incoming/plugins
@@ -274,7 +276,7 @@ jobs:
           done
 
       - name: Upload combined release bundles
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundles
           path: bundles/
@@ -290,7 +292,7 @@ jobs:
 
     steps:
       - name: Download bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundles
           path: bundles
