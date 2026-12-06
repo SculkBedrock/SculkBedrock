@@ -96,9 +96,11 @@ pub(crate) async fn send_first_spawn(
     // Stage-1: send compiled, wire-expressible recipes from the shared
     // snapshot; fall back to the trim-only empty table when no registry is
     // loaded. Unexpressible recipes are never sent (see from_snapshot).
-    connection
-        .send_packet(crafting_data_for_connection(world), true)
-        .await?;
+    let crafting_data = match connection.protocol_profile() {
+        Some(profile) => profile.crafting_data_for_world(world),
+        None => crafting_data_for_connection(world),
+    };
+    connection.send_packet(crafting_data, true).await?;
     send_full_player_inventory(world, entity).await?;
 
     // Enables commands and synchronizes world time during first spawn.
@@ -301,18 +303,25 @@ fn inventory_sync_context(
     let Some(entity_id) = world.get_component::<MinecraftEntityId>(&entity) else {
         return Ok(None);
     };
+    let profile = connection.protocol_profile();
+    let convert_stack = |stack: sc_item::ItemStack| -> ItemData {
+        match profile.as_ref() {
+            Some(p) => p.stack_to_client_item_data(stack),
+            None => item_stack_to_item_data(stack),
+        }
+    };
     let (inventory_items, selected_slot, selected_item) = world
         .get_component::<PlayerInventory>(&entity)
         .map(|inventory| {
             let items = inventory
                 .snapshot()
                 .into_iter()
-                .map(item_stack_to_item_data)
+                .map(&convert_stack)
                 .collect::<Vec<_>>();
             let selected_slot = inventory.selected_slot();
             let selected_item = inventory
                 .get(selected_slot as usize)
-                .map(item_stack_to_item_data)
+                .map(&convert_stack)
                 .unwrap_or_default();
             (items, selected_slot, selected_item)
         })
@@ -454,23 +463,7 @@ fn build_late_joining_player_list(world: &World, joining_entity: EntityId) -> Pl
 }
 
 fn item_stack_to_item_data(stack: sc_item::ItemStack) -> ItemData {
-    let user_data = if let Some(tag) = stack.tag.as_ref() {
-        Some(crate::protocol::client::transaction::build_compound_user_data(tag, stack.damage))
-    } else if stack.damage > 0 {
-        Some(crate::protocol::client::transaction::build_damage_user_data(stack.damage))
-    } else {
-        None
-    };
-    ItemData {
-        runtime_id: stack.runtime_id,
-        count: stack.count,
-        damage: stack.damage,
-        // No fake ids before the net-id allocator lands (empty/untracked slots carry no net id).
-        has_net_id: false,
-        net_id: 0,
-        block_runtime_id: stack.block_runtime_id,
-        user_data,
-    }
+    crate::protocol_profile::raw_stack_to_item_data(stack)
 }
 
 fn normalize_slots(mut items: Vec<ItemData>, slot_count: usize) -> Vec<ItemData> {

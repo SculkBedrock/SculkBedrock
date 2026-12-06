@@ -206,6 +206,10 @@ pub(crate) fn enqueue_ordered_crafting(
     let Some(inbox) = world.get_component::<sc_game::crafting::CraftInbox>(&entity) else {
         return true;
     };
+    let profile = world
+        .get_component::<crate::player_connection::PlayerConnection>(&entity)
+        .and_then(|connection| connection.protocol_profile());
+    let canonical_items = world.get_resource::<sc_item::ItemRegistry>();
     for request in requests {
         log::debug!(
             "[craft] enqueued op={} actions={:?}",
@@ -242,7 +246,13 @@ pub(crate) fn enqueue_ordered_crafting(
                 actions: request
                     .actions
                     .iter()
-                    .map(translate_inventory_action)
+                    .map(|action| {
+                        translate_inventory_action_for_profile(
+                            action,
+                            profile.as_deref(),
+                            canonical_items.as_deref(),
+                        )
+                    })
                     .collect(),
                 entity,
                 recipe_network_id: network_id,
@@ -256,8 +266,17 @@ pub(crate) fn enqueue_ordered_crafting(
     true
 }
 
+#[cfg(test)]
 fn translate_inventory_action(
     action: &ItemStackRequestAction,
+) -> sc_game::craft_inventory::InventoryAction {
+    translate_inventory_action_for_profile(action, None, None)
+}
+
+fn translate_inventory_action_for_profile(
+    action: &ItemStackRequestAction,
+    profile: Option<&crate::protocol_profile::ProtocolProfile>,
+    canonical_items: Option<&sc_item::ItemRegistry>,
 ) -> sc_game::craft_inventory::InventoryAction {
     use sc_game::craft_inventory::{CraftContainer as C, CraftSlotRef, InventoryAction as A};
     let slot = |reference: &crate::protocol::client::crafting_request::RequestSlotRef| {
@@ -343,9 +362,22 @@ fn translate_inventory_action(
         ItemStackRequestAction::Consume { .. } => A::Consume,
         ItemStackRequestAction::Create { .. } => A::Create,
         ItemStackRequestAction::CraftResults { .. } => A::Results,
-        ItemStackRequestAction::CraftCreative { creative_id } => A::Grant {
-            creative_id: *creative_id,
-        },
+        ItemStackRequestAction::CraftCreative { creative_id } => {
+            if let Some(profile) = profile {
+                match profile.creative_grants(canonical_items).get(*creative_id) {
+                    Some(template) => A::Grant {
+                        creative_id: *creative_id,
+                        template: Some(template),
+                    },
+                    None => A::Unsupported,
+                }
+            } else {
+                A::Grant {
+                    creative_id: *creative_id,
+                    template: None,
+                }
+            }
+        }
         ItemStackRequestAction::MineBlock {
             hotbar_slot,
             predicted_durability,
@@ -519,7 +551,75 @@ mod tests {
         // Unknown -> Unsupported, rejecting the whole request server-side).
         assert!(matches!(
             translate_inventory_action(&ItemStackRequestAction::CraftCreative { creative_id: 1 }),
-            A::Grant { creative_id: 1 }
+            A::Grant {
+                creative_id: 1,
+                template: None
+            }
         ));
+    }
+
+    #[test]
+    fn creative_action_for_aux_profile_resolves_canonical_template() {
+        use sc_game::craft_inventory::InventoryAction as A;
+        use sc_item::{ItemDefinition, ItemRegistry};
+        use sc_packloader::version_control::runtime::{MinecraftRuntimeJson, MinecraftRuntimeManager};
+        use crate::protocol_profile::{BlockIdTranslator, ItemIdTranslator, ProtocolProfile};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let canonical = ItemRegistry::new();
+        canonical.upsert(ItemDefinition::new(10, "minecraft:stone").block(111));
+
+        let mut aux_rt = MinecraftRuntimeManager::new(vec![
+            MinecraftRuntimeJson {
+                name: "minecraft:air".to_string(),
+                id: -158,
+                version: 1,
+                component_based: false,
+            },
+            MinecraftRuntimeJson {
+                name: "minecraft:stone".to_string(),
+                id: 301,
+                version: 1,
+                component_based: false,
+            },
+        ]);
+        let creative_json = br#"{
+            "groups": [{"creative_category": 1, "name": "build", "icon": {"id": "minecraft:stone"}}],
+            "items": [{"id": "minecraft:stone", "group_index": 0, "damage": 0}]
+        }"#;
+        assert!(aux_rt.load_creative_items(creative_json.to_vec()));
+
+        let mut aux_blocks = HashMap::new();
+        aux_blocks.insert(Box::from("minecraft:stone"), 777);
+        let item_tx = ItemIdTranslator::build(&canonical, &aux_rt, &aux_blocks, false, "aux");
+        let profile = ProtocolProfile::for_test(
+            2168,
+            false,
+            Arc::new(aux_rt),
+            aux_blocks,
+            item_tx,
+            BlockIdTranslator::identity(),
+        );
+
+        let translated = translate_inventory_action_for_profile(
+            &ItemStackRequestAction::CraftCreative { creative_id: 1 },
+            Some(&profile),
+            Some(&canonical),
+        );
+        assert!(matches!(
+            translated,
+            A::Grant {
+                creative_id: 1,
+                template: Some(stack)
+            } if stack.runtime_id == 10 && stack.block_runtime_id == 111
+        ));
+
+        let invalid = translate_inventory_action_for_profile(
+            &ItemStackRequestAction::CraftCreative { creative_id: 99 },
+            Some(&profile),
+            Some(&canonical),
+        );
+        assert!(matches!(invalid, A::Unsupported));
     }
 }

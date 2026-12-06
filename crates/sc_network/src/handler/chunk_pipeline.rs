@@ -568,7 +568,7 @@ pub(crate) fn order_chunks(
     if !cache_invalidations.is_empty() {
         if let Some(mut cache) = world.get_resource_mut::<LevelChunkCache>() {
             for key in cache_invalidations {
-                cache.invalidate(&key);
+                cache.invalidate_chunk(&key.world_id, key.chunk);
             }
         }
     }
@@ -830,12 +830,34 @@ const PREPARE_KEY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5
 /// One column that finished preparing and is ready for delivery.
 fn encode_chunk_direct(
     column: &Arc<ChunkColumn>,
+    profile: Option<&crate::protocol_profile::ProtocolProfile>,
     wire_profile: u32,
 ) -> Result<Arc<CachedChunk>, ()> {
     let chunk = column.read();
     let generation = column.generation();
     let incarnation = column.incarnation();
-    let packet = LevelChunk::from_chunk(&chunk).map_err(|_| ())?;
+    let packet = if let Some(profile) = profile {
+        crate::protocol::version::with_protocol_codec_context(
+            if profile.codec_protocol_version != profile.protocol_version {
+                profile.codec_protocol_version
+            } else {
+                wire_profile
+            },
+            (profile.shield_runtime_id != u16::MAX).then_some(profile.shield_runtime_id),
+            || {
+                LevelChunk::from_chunk_with_translators(
+                    &chunk,
+                    &|b| profile.block_translator.outbound(b),
+                    &|bio| profile.biome_translator.outbound(bio),
+                )
+            },
+        )
+    } else {
+        crate::protocol::version::with_protocol_version(wire_profile, || {
+            LevelChunk::from_chunk(&chunk)
+        })
+    }
+    .map_err(|_| ())?;
     Ok(Arc::new(CachedChunk {
         payload: Arc::new(packet.payload),
         subchunk_count: packet.sub_chunk_count,
@@ -942,11 +964,12 @@ async fn process_and_send_chunk(
     }
 
     // 2. Encode payload (check cache first, then encoder executor or direct encode fallback)
-    let cache_key = ChunkCacheKey::new(world_id.clone(), key);
+    let wire_profile = connection.get_protocol_version();
+    let cache_key = ChunkCacheKey::for_profile(world_id.clone(), key, wire_profile);
     let cached = world.get_resource::<LevelChunkCache>().and_then(|cache| {
         cache
             .get(&cache_key)
-            .filter(|entry| entry.matches_column(&column, connection.get_protocol_version()))
+            .filter(|entry| entry.matches_column(&column, wire_profile))
             .cloned()
     });
 
@@ -954,7 +977,9 @@ async fn process_and_send_chunk(
         (entry.payload, entry.subchunk_count, entry.generation, entry.wire_profile)
     } else {
         let encoded_candidate = if let Some(encoder) = &encoder {
-            if let Ok(mut ticket) = encoder.try_submit(cache_key.clone(), column.clone()) {
+            if let Ok(mut ticket) =
+                encoder.try_submit_for_profile(cache_key.clone(), column.clone(), wire_profile)
+            {
                 match ticket.wait().await {
                     Ok(shared) => match shared.as_ref() {
                         Ok(candidate) => Some(candidate.clone()),
@@ -971,7 +996,11 @@ async fn process_and_send_chunk(
 
         let candidate = match encoded_candidate {
             Some(cand) => cand,
-            None => match encode_chunk_direct(&column, connection.get_protocol_version()) {
+            None => match encode_chunk_direct(
+                &column,
+                connection.protocol_profile().as_deref(),
+                wire_profile,
+            ) {
                 Ok(cand) => cand,
                 Err(_) => {
                     release_key(&view, epoch, &key);

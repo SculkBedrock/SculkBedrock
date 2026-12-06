@@ -438,6 +438,32 @@ fn handle_respawn_packet(
     }
 }
 
+fn translate_client_item_id_for_profile(
+    profile: Option<&crate::protocol_profile::ProtocolProfile>,
+    client_runtime_id: u16,
+) -> Option<u16> {
+    if let Some(profile) = profile {
+        profile
+            .item_translator
+            .inbound_runtime_id(client_runtime_id)
+    } else {
+        Some(client_runtime_id)
+    }
+}
+
+fn translate_client_item_id(
+    world: &World,
+    entity: sc_ecs::entity::EntityId,
+    client_runtime_id: u16,
+) -> Option<u16> {
+    if let Some(connection) = world.get_component::<PlayerConnection>(&entity) {
+        let profile = connection.protocol_profile();
+        translate_client_item_id_for_profile(profile.as_deref(), client_runtime_id)
+    } else {
+        Some(client_runtime_id)
+    }
+}
+
 fn handle_inventory_transaction(
     world: World,
     mut reader: EventReader<MinecraftPacketReceiver<InventoryTransaction>>,
@@ -454,13 +480,31 @@ fn handle_inventory_transaction(
             match packet.action_type {
                 // 右键空气：手持物品的持续使用（首版=食物）由此开始。
                 ItemUseAction::CLICK_AIR => {
+                    let Some(item_runtime_id) =
+                        translate_client_item_id(&world, event.entity, packet.item.runtime_id)
+                    else {
+                        log::debug!(
+                            "[interaction] ignored CLICK_AIR with unknown client item_id={}",
+                            packet.item.runtime_id
+                        );
+                        continue;
+                    };
                     world.send_event(sc_game::item::StartItemUseRequest {
                         entity: event.entity,
                         slot: packet.slot.max(0) as u8,
-                        item_runtime_id: packet.item.runtime_id,
+                        item_runtime_id,
                     });
                 }
                 ItemUseAction::CLICK_BLOCK => {
+                    let Some(item_runtime_id) =
+                        translate_client_item_id(&world, event.entity, packet.item.runtime_id)
+                    else {
+                        log::debug!(
+                            "[interaction] ignored CLICK_BLOCK with unknown client item_id={}",
+                            packet.item.runtime_id
+                        );
+                        continue;
+                    };
                     world.send_event(sc_game::interaction::PlaceBlockRequest {
                         entity: event.entity,
                         position: BlockPosition::new(
@@ -470,7 +514,7 @@ fn handle_inventory_transaction(
                         ),
                         face: packet.face,
                         hotbar_slot: packet.slot,
-                        item_id: packet.item.runtime_id as i32,
+                        item_id: item_runtime_id as i32,
                         click_y: packet.click_y,
                     });
                 }
@@ -482,10 +526,19 @@ fn handle_inventory_transaction(
         // 当作停止信号）：判定权交给游戏层按服务端计时裁决，这里只透传动作类型。
         if packet.transaction_type == TransactionType::ITEM_RELEASE {
             log::debug!("[interaction] ITEM_RELEASE: releaseAction={}", packet.release_action_type);
+            let Some(item_runtime_id) =
+                translate_client_item_id(&world, event.entity, packet.item.runtime_id)
+            else {
+                log::debug!(
+                    "[interaction] ignored ITEM_RELEASE with unknown client item_id={}",
+                    packet.item.runtime_id
+                );
+                continue;
+            };
             world.send_event(sc_game::item::ReleaseItemUseRequest {
                 entity: event.entity,
                 slot: packet.slot.max(0) as u8,
-                item_runtime_id: packet.item.runtime_id,
+                item_runtime_id,
             });
         }
     }
@@ -520,7 +573,12 @@ fn handle_entity_event(
             );
             continue;
         }
-        let item_runtime_id = feed_item_id(packet.data);
+        let raw_item_id = feed_item_id(packet.data);
+        let Some(item_runtime_id) = translate_client_item_id(&world, event.entity, raw_item_id)
+        else {
+            log::debug!("[interaction] FEED 未知物品 client id={raw_item_id}");
+            continue;
+        };
         if item_runtime_id == 0 {
             log::debug!("[interaction] FEED 缺少物品 id: data={}", packet.data);
             continue;
@@ -624,5 +682,49 @@ mod tests {
             count < 2
         }));
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn inbound_item_translation_accepts_known_aux_item_and_rejects_forged() {
+        use crate::protocol_profile::{BlockIdTranslator, ItemIdTranslator, ProtocolProfile};
+        use sc_item::{ItemDefinition, ItemRegistry};
+        use sc_packloader::version_control::runtime::{
+            MinecraftRuntimeJson, MinecraftRuntimeManager,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let canonical = ItemRegistry::new();
+        canonical.upsert(ItemDefinition::new(10, "minecraft:apple"));
+
+        let aux_rt = MinecraftRuntimeManager::new(vec![
+            MinecraftRuntimeJson {
+                name: "minecraft:info_update".to_string(),
+                id: 248,
+                version: 1,
+                component_based: false,
+            },
+            MinecraftRuntimeJson {
+                name: "minecraft:apple".to_string(),
+                id: 260,
+                version: 1,
+                component_based: false,
+            },
+        ]);
+        let item_tx =
+            ItemIdTranslator::build(&canonical, &aux_rt, &HashMap::new(), false, "aux-interact");
+        let profile = ProtocolProfile::for_test(
+            2168,
+            false,
+            Arc::new(aux_rt),
+            HashMap::new(),
+            item_tx,
+            BlockIdTranslator::identity(),
+        );
+
+        assert_eq!(translate_client_item_id_for_profile(Some(&profile), 260), Some(10));
+        assert_eq!(translate_client_item_id_for_profile(Some(&profile), 0), Some(0));
+        assert_eq!(translate_client_item_id_for_profile(Some(&profile), 9999), None);
+        assert_eq!(translate_client_item_id_for_profile(None, 260), Some(260));
     }
 }

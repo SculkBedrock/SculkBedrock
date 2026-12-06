@@ -1660,10 +1660,13 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
     // One failed connection only terminates that connection (admit_prepared already spent
     // the encryption counter and scheduled the close); never `break` the whole batch, or one
     let mut failed_targets = 0usize;
-    for (target, packet) in sends {
+    for (target, mut packet) in sends {
         let Some(connection) = world.get_component::<PlayerConnection>(&target) else {
             continue;
         };
+        if let Some(profile) = connection.protocol_profile() {
+            translate_packet_for_profile(&mut packet, &profile);
+        }
         let result = match packet {
             OutPacket::ItemStackResponse(p) => connection.send_packet(p, true).await,
             OutPacket::MovePlayer(p) => connection.send_packet(p, true).await,
@@ -1739,6 +1742,45 @@ async fn process_outbox_batch(batch: OrderedOutboxBatch) {
     }
     drop(byte_permit);
 }
+/// 按连接所属协议视图翻译出站数据包内的跨版本方块 / 物品数字 ID。
+fn translate_packet_for_profile(
+    packet: &mut OutPacket,
+    profile: &crate::protocol_profile::ProtocolProfile,
+) {
+    if profile.is_primary {
+        return;
+    }
+    match packet {
+        OutPacket::AddItemEntity(p) => profile.translate_item_data_outbound(&mut p.item),
+        OutPacket::InventoryContent(p) => {
+            for item in &mut p.items {
+                profile.translate_item_data_outbound(item);
+            }
+        }
+        OutPacket::InventorySlot(p) => profile.translate_item_data_outbound(&mut p.item),
+        OutPacket::MobEquipment(p) => profile.translate_item_data_outbound(&mut p.item),
+        OutPacket::CompletedUsingItem(p) => {
+            if !profile.item_translator.is_identity() && p.item_id != 0 {
+                p.item_id = profile.item_translator.outbound_or_fallback(p.item_id).runtime_id;
+            }
+        }
+        OutPacket::UpdateBlock(p, _) => {
+            p.block_runtime_id = profile.block_translator.outbound(p.block_runtime_id);
+        }
+        OutPacket::LevelEvent(p) => {
+            if p.event_id == 2_001 {
+                p.data = profile.block_translator.outbound(p.data as u32) as i32;
+            }
+        }
+        OutPacket::LevelSoundEvent(p) => {
+            if (p.sound == "break" || p.sound == "place") && p.extra_data != -1 {
+                p.extra_data = profile.block_translator.outbound(p.extra_data as u32) as i32;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Maps an intent move mode to the protocol move mode.
 fn to_move_mode(mode: PlayerMoveMode) -> MovePlayerMode {
     match mode {
@@ -1959,25 +2001,7 @@ fn runtime_world(
 
 /// Server-side item stack -> network item descriptor.
 fn stack_to_item_data(stack: sc_item::ItemStack) -> ItemData {
-    let user_data = if let Some(tag) = stack.tag.as_ref() {
-        Some(crate::protocol::client::transaction::build_compound_user_data(tag, stack.damage))
-    } else if stack.damage > 0 {
-        Some(crate::protocol::client::transaction::build_damage_user_data(stack.damage))
-    } else {
-        None
-    };
-    ItemData {
-        runtime_id: stack.runtime_id,
-        count: stack.count,
-        damage: stack.damage,
-        // Empty slots normalize through the writer as `ItemData.AIR` (runtime 0 / no net id /
-        // block 0); non-empty items use to-network semantics (usingNetId always true, see writer).
-        // (`Item.toNetwork()` semantics: usingNetId always true, see writer).
-        has_net_id: false,
-        net_id: 0,
-        block_runtime_id: stack.block_runtime_id,
-        user_data,
-    }
+    crate::protocol_profile::raw_stack_to_item_data(stack)
 }
 
 /// The authoritative full backpack = **one** 36-slot `InventoryContent` (containerId 0,
@@ -2677,5 +2701,242 @@ mod tests {
         assert_eq!(runtime_route_id(&intent), Some(55));
         assert_eq!(runtime_entity(&routes, 55), Some(predictor));
         assert_ne!(runtime_entity(&routes, 55), Some(observer));
+    }
+
+    #[test]
+    fn outbound_packet_translation_remaps_items_blocks_events_for_aux_profile() {
+        use crate::protocol_profile::{BlockIdTranslator, ItemIdTranslator, ProtocolProfile};
+        use sc_block::block_json::BlockHashSummary;
+        use sc_item::{ItemDefinition, ItemRegistry, ItemStack};
+        use sc_packloader::version_control::runtime::{
+            MinecraftRuntimeJson, MinecraftRuntimeManager,
+        };
+        use sc_world::block_dictionary::BlockStateDictionary;
+
+        let canonical = ItemRegistry::new();
+        canonical.upsert(ItemDefinition::new(10, "minecraft:stone").block(88_200));
+        canonical.upsert(ItemDefinition::new(20, "minecraft:apple"));
+        canonical.upsert(ItemDefinition::new(30, "minecraft:primary_only"));
+
+        let aux_rt = MinecraftRuntimeManager::new(vec![
+            MinecraftRuntimeJson {
+                name: "minecraft:info_update".to_string(),
+                id: 248,
+                version: 1,
+                component_based: false,
+            },
+            MinecraftRuntimeJson {
+                name: "minecraft:stone".to_string(),
+                id: 105,
+                version: 1,
+                component_based: false,
+            },
+            MinecraftRuntimeJson {
+                name: "minecraft:apple".to_string(),
+                id: 260,
+                version: 1,
+                component_based: false,
+            },
+        ]);
+        let mut aux_block_defaults = HashMap::new();
+        aux_block_defaults.insert(Box::from("minecraft:stone"), 88_100);
+
+        let mut aux_block_summary = BlockHashSummary::default();
+        aux_block_summary.valid_hashes.insert(88_100);
+        aux_block_summary
+            .default_hashes
+            .insert(Box::from("minecraft:stone"), 88_100);
+        aux_block_summary
+            .default_hashes
+            .insert(Box::from("minecraft:info_update"), 88_999);
+
+        let dict = BlockStateDictionary::global();
+        dict.record_with(88_100, || sc_world::block_dictionary::BlockStateEntry {
+            name: "minecraft:stone".to_string(),
+            states: None,
+        });
+        dict.record_with(88_200, || sc_world::block_dictionary::BlockStateEntry {
+            name: "minecraft:stone".to_string(),
+            states: None,
+        });
+        dict.record_with(88_300, || sc_world::block_dictionary::BlockStateEntry {
+            name: "minecraft:new_primary_block".to_string(),
+            states: None,
+        });
+
+        let item_tx = ItemIdTranslator::build(
+            &canonical,
+            &aux_rt,
+            &aux_block_defaults,
+            false,
+            "aux-outbox",
+        );
+        let block_tx =
+            BlockIdTranslator::build(None, dict, Some(&aux_block_summary), false, "aux-outbox");
+        let aux_profile = ProtocolProfile::for_test(
+            2168,
+            false,
+            Arc::new(aux_rt),
+            aux_block_defaults,
+            item_tx,
+            block_tx,
+        );
+
+        let mut update = OutPacket::UpdateBlock(
+            UpdateBlock {
+                x: 1,
+                y: 64,
+                z: 2,
+                block_runtime_id: 88_200,
+                flags: 3,
+                layer: 0,
+            },
+            None,
+        );
+        translate_packet_for_profile(&mut update, &aux_profile);
+        assert!(matches!(
+            update,
+            OutPacket::UpdateBlock(p, None) if p.block_runtime_id == 88_100
+        ));
+
+        let mut slot = OutPacket::InventorySlot(InventorySlot {
+            full_container_name_id: None,
+            full_container_dynamic_id: None,
+            container_id: InventoryContent::SPECIAL_INVENTORY,
+            slot: 0,
+            item: stack_to_item_data(ItemStack::with_block(10, 88_200, 2)),
+        });
+        translate_packet_for_profile(&mut slot, &aux_profile);
+        assert!(matches!(
+            slot,
+            OutPacket::InventorySlot(p) if p.item.runtime_id == 105 && p.item.block_runtime_id == 88_100
+        ));
+
+        let mut content = OutPacket::InventoryContent(InventoryContent::new(
+            0,
+            vec![
+                stack_to_item_data(ItemStack::with_block(10, 88_200, 1)),
+                stack_to_item_data(ItemStack::new(30, 1)),
+            ],
+        ));
+        translate_packet_for_profile(&mut content, &aux_profile);
+        if let OutPacket::InventoryContent(p) = content {
+            assert_eq!(p.items[0].runtime_id, 105);
+            assert_eq!(p.items[1].runtime_id, 248);
+        } else {
+            panic!("expected InventoryContent");
+        }
+
+        let mut equip = OutPacket::MobEquipment(MobEquipment {
+            runtime_entity_id: 7,
+            item: stack_to_item_data(ItemStack::new(20, 1)),
+            hotbar_slot: 0,
+            inventory_slot: 0,
+            window_id: 0,
+        });
+        translate_packet_for_profile(&mut equip, &aux_profile);
+        assert!(matches!(
+            equip,
+            OutPacket::MobEquipment(p) if p.item.runtime_id == 260
+        ));
+
+        let mut item_entity = OutPacket::AddItemEntity(AddItemEntity {
+            entity_unique_id: 9,
+            entity_runtime_id: 9,
+            item: stack_to_item_data(ItemStack::new(20, 3)),
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            motion_x: 0.0,
+            motion_y: 0.0,
+            motion_z: 0.0,
+            metadata: Vec::new(),
+        });
+        translate_packet_for_profile(&mut item_entity, &aux_profile);
+        assert!(matches!(
+            item_entity,
+            OutPacket::AddItemEntity(p) if p.item.runtime_id == 260
+        ));
+
+        let mut finished = OutPacket::CompletedUsingItem(
+            crate::protocol::server::item::CompletedUsingItem {
+                item_id: 20,
+                item_use_method: 0,
+            },
+        );
+        translate_packet_for_profile(&mut finished, &aux_profile);
+        assert!(matches!(
+            finished,
+            OutPacket::CompletedUsingItem(p) if p.item_id == 260
+        ));
+
+        let mut break_particle = OutPacket::LevelEvent(LevelEvent {
+            event_id: 2_001,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            data: 88_300,
+        });
+        translate_packet_for_profile(&mut break_particle, &aux_profile);
+        assert!(matches!(
+            break_particle,
+            OutPacket::LevelEvent(p) if p.data == 88_999
+        ));
+
+        let mut fizz = OutPacket::LevelEvent(LevelEvent {
+            event_id: 2_029,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            data: 88_300,
+        });
+        translate_packet_for_profile(&mut fizz, &aux_profile);
+        assert!(matches!(
+            fizz,
+            OutPacket::LevelEvent(p) if p.data == 88_300
+        ));
+
+        let mut place_sound = OutPacket::LevelSoundEvent(LevelSoundEvent {
+            sound: "place".to_string(),
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            extra_data: 88_300,
+            entity_type: ":".to_string(),
+            is_baby_mob: false,
+            is_global: false,
+            entity_unique_id: -1,
+            fire_at_position: None,
+        });
+        translate_packet_for_profile(&mut place_sound, &aux_profile);
+        assert!(matches!(
+            place_sound,
+            OutPacket::LevelSoundEvent(p) if p.extra_data == 88_999
+        ));
+
+        let primary_profile = ProtocolProfile::for_test(
+            2225,
+            true,
+            Arc::new(MinecraftRuntimeManager::new(Vec::new())),
+            HashMap::new(),
+            ItemIdTranslator::identity(),
+            BlockIdTranslator::identity(),
+        );
+        let mut primary_update = OutPacket::UpdateBlock(
+            UpdateBlock {
+                x: 1,
+                y: 64,
+                z: 2,
+                block_runtime_id: 88_300,
+                flags: 3,
+                layer: 0,
+            },
+            None,
+        );
+        translate_packet_for_profile(&mut primary_update, &primary_profile);
+        assert!(matches!(
+            primary_update,
+            OutPacket::UpdateBlock(p, None) if p.block_runtime_id == 88_300
+        ));
     }
 }

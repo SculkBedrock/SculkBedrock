@@ -13,7 +13,8 @@ impl MinecraftProtocolVersions {
 
     pub fn from_vec(vec: Vec<u32>) -> Self {
         let mut vec = vec;
-        vec.sort();
+        vec.sort_unstable();
+        vec.dedup();
         Self { vec }
     }
 
@@ -26,14 +27,28 @@ impl MinecraftProtocolVersions {
     }
 
     pub fn push(&mut self, version: u32) {
-        self.vec.push(version);
-        self.vec.sort();
+        if !self.vec.contains(&version) {
+            self.vec.push(version);
+            self.vec.sort_unstable();
+        }
     }
 
     pub fn remove(&mut self, version: u32) {
         if let Some(i) = self.vec.iter().position(|x| *x == version) {
             self.vec.remove(i);
         }
+    }
+
+    pub fn contains(&self, version: u32) -> bool {
+        self.vec.contains(&version)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vec.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.vec
     }
 
     pub fn get_min_version(&self) -> Option<u32> {

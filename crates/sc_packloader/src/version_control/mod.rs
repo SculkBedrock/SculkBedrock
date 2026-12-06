@@ -59,6 +59,17 @@ pub struct SCVersionPackManifest {
     ///
     /// Protocol number.
     pub protocol_version: u32,
+    /// 可选：该版本包同时适配的额外协议号（缺省只服务 `protocol_version`）。
+    ///
+    /// Optional additional protocol numbers served by this pack
+    /// (defaults to `[protocol_version]` only).
+    #[serde(default)]
+    pub supported_protocols: Vec<u32>,
+    /// 可选：该版本包编码所使用的线协议版本号（缺省等于 `protocol_version`）。
+    ///
+    /// Optional override for the wire codec protocol version (defaults to `protocol_version`).
+    #[serde(default)]
+    pub codec_protocol_version: Option<u32>,
     /// 新版方块数据声明（`definitions/blocks/<ns>/<path>.block.json`）。
     /// 缺省时回退旧版 `block_palette.nbt` 路径；一旦声明，加载失败不得回退。
     ///
@@ -78,6 +89,29 @@ impl SCVersionPackManifest {
         self.minecraft_network_version
             .as_deref()
             .unwrap_or(&self.minecraft_version)
+    }
+
+    /// 返回该版本包声明覆盖的全部协议号（首项为 `protocol_version`，去重并保序）。
+    ///
+    /// Returns all protocol numbers covered by this pack (starting with `protocol_version`, deduplicated).
+    pub fn declared_protocols(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(1 + self.supported_protocols.len());
+        if self.protocol_version > 0 {
+            out.push(self.protocol_version);
+        }
+        for &pv in &self.supported_protocols {
+            if pv > 0 && !out.contains(&pv) {
+                out.push(pv);
+            }
+        }
+        out
+    }
+
+    /// 返回线协议编解码版本（优先 `codec_protocol_version`，缺省等于 `protocol_version`）。
+    ///
+    /// Returns the wire codec protocol version (uses `codec_protocol_version` or `protocol_version`).
+    pub fn codec_protocol(&self) -> u32 {
+        self.codec_protocol_version.unwrap_or(self.protocol_version)
     }
 }
 

@@ -71,6 +71,9 @@ pub enum InventoryAction {
     /// requests into later free takes).
     Grant {
         creative_id: u32,
+        /// 可选的已翻译权威物品模板（由网络层按连接协议专属的创造表解析）。
+        /// 为 `None` 时回退全局 `CreativeGrantTable` 资源以兼容单测。
+        template: Option<ItemStack>,
     },
     Consume,
     Create,
@@ -734,6 +737,7 @@ fn grant_creative(
     main: usize,
     request: &CraftRequestEvent,
     creative_id: u32,
+    pre_resolved: Option<&ItemStack>,
     op_id: u64,
 ) -> bool {
     let creative = world
@@ -748,13 +752,19 @@ fn grant_creative(
         log::debug!("[craft] op={op_id} Grant rejected: output occupied");
         return false;
     }
-    let Some(table) = world.get_resource::<sc_item::CreativeGrantTable>() else {
-        log::debug!("[craft] op={op_id} Grant rejected: no grant table");
-        return false;
-    };
-    let Some(template) = table.get(creative_id) else {
-        log::debug!("[craft] op={op_id} Grant rejected: unknown creative id {creative_id}");
-        return false;
+    let template = match pre_resolved {
+        Some(stack) => stack.clone(),
+        None => {
+            let Some(table) = world.get_resource::<sc_item::CreativeGrantTable>() else {
+                log::debug!("[craft] op={op_id} Grant rejected: no grant table");
+                return false;
+            };
+            let Some(template) = table.get(creative_id) else {
+                log::debug!("[craft] op={op_id} Grant rejected: unknown creative id {creative_id}");
+                return false;
+            };
+            template
+        }
     };
     let wanted: u16 = request
         .actions
@@ -1180,7 +1190,10 @@ pub fn execute(world: &World, request: &CraftRequestEvent) -> bool {
                         return false;
                     }
                 }
-                InventoryAction::Grant { creative_id } => {
+                InventoryAction::Grant {
+                    creative_id,
+                    template,
+                } => {
                     if crafted
                         || !grant_creative(
                             world,
@@ -1190,6 +1203,7 @@ pub fn execute(world: &World, request: &CraftRequestEvent) -> bool {
                             main,
                             request,
                             *creative_id,
+                            template.as_ref(),
                             op_id,
                         )
                     {
@@ -1779,6 +1793,7 @@ mod tests {
             actions: vec![
                 InventoryAction::Grant {
                     creative_id: grant_id,
+                    template: None,
                 },
                 InventoryAction::Results,
                 InventoryAction::Move {

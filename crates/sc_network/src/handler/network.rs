@@ -16,6 +16,7 @@ use crate::protocol::recv::MinecraftPacketReceiver;
 use crate::protocol::server::handshake::{NetworkSettings, ServerToClientHandshake};
 use crate::protocol::server::login::PlayStatus;
 use crate::protocol::ProtocolInfo;
+use crate::protocol_profile::ProtocolProfileRegistry;
 use crate::utils::encryption::MinecraftEncryption;
 use crate::utils::ConnectionThreadManager;
 use crate::SCNetworkSettings;
@@ -158,32 +159,61 @@ pub(crate) fn request_network_settings(
                 to_address_token(connection.address())
             );
 
-            // Compare protocol versions before negotiating compression,
-            // rejecting mismatches with PlayStatus LOGIN_FAILED_* and a disconnect (LoginHandler checks again).
-            let info = ProtocolInfo::global();
-            let (min_version, max_version) = (
-                info.as_ref()
-                    .and_then(|info| info.protocol_versions.get_min_version())
-                    .unwrap_or(0),
-                info.as_ref()
-                    .and_then(|info| info.protocol_versions.get_max_version())
-                    .unwrap_or(u32::MAX),
-            );
+            // 按实际加载的 ProtocolProfileRegistry 精确校验客户端协议是否存在对应版本包；
+            // 既拒绝范围外协议，也拒绝版本区间内缺少对应版本包的“协议空洞”。
             let version = packet.protocol_version;
-            let mut disconnect_reason = "";
-            let status = if version < min_version {
-                disconnect_reason = "disconnectionScreen.outdatedClient";
-                PlayStatus::LOGIN_FAILED_CLIENT
-            } else if version > max_version {
-                disconnect_reason = "disconnectionScreen.outdatedServer";
-                PlayStatus::LOGIN_FAILED_SERVER
+            if let Some(registry) = world.get_resource::<ProtocolProfileRegistry>() {
+                if let Some(profile) = registry.resolve(version) {
+                    connection.set_protocol_profile(profile);
+                } else {
+                    let min_version = registry.min_active_protocol().unwrap_or(0);
+                    let (status, disconnect_reason) = if version < min_version {
+                        (
+                            PlayStatus::LOGIN_FAILED_CLIENT,
+                            "disconnectionScreen.outdatedClient",
+                        )
+                    } else {
+                        (
+                            PlayStatus::LOGIN_FAILED_SERVER,
+                            "disconnectionScreen.outdatedServer",
+                        )
+                    };
+                    warn!(
+                        "[{}] VersionMismatch >> client protocol={} has no loaded version pack (active={:?})",
+                        to_address_token(connection.address()),
+                        version,
+                        registry.active_protocols(),
+                    );
+                    let _ = connection.send_packet(PlayStatus { status }, true).await;
+                    let _ = connection.disconnect(disconnect_reason, false).await;
+                    return;
+                }
             } else {
-                PlayStatus::LOGIN_SUCCESS
-            };
-            if status != PlayStatus::LOGIN_SUCCESS {
-                let _ = connection.send_packet(PlayStatus { status }, true).await;
-                let _ = connection.disconnect(disconnect_reason, false).await;
-                return;
+                // 仅当无 ProtocolProfileRegistry（极简网络单测）时回退 ProtocolInfo。
+                let info = ProtocolInfo::global();
+                let (min_version, max_version) = (
+                    info.as_ref()
+                        .and_then(|info| info.protocol_versions.get_min_version())
+                        .unwrap_or(0),
+                    info.as_ref()
+                        .and_then(|info| info.protocol_versions.get_max_version())
+                        .unwrap_or(u32::MAX),
+                );
+                let mut disconnect_reason = "";
+                let status = if version < min_version {
+                    disconnect_reason = "disconnectionScreen.outdatedClient";
+                    PlayStatus::LOGIN_FAILED_CLIENT
+                } else if version > max_version {
+                    disconnect_reason = "disconnectionScreen.outdatedServer";
+                    PlayStatus::LOGIN_FAILED_SERVER
+                } else {
+                    PlayStatus::LOGIN_SUCCESS
+                };
+                if status != PlayStatus::LOGIN_SUCCESS {
+                    let _ = connection.send_packet(PlayStatus { status }, true).await;
+                    let _ = connection.disconnect(disconnect_reason, false).await;
+                    return;
+                }
             }
 
             connection.set_status(PlayerConnectionStatus::Logging);
@@ -371,41 +401,80 @@ pub(crate) fn client_to_server_handshake(
                     to_address_token(connection.address())
                 );
 
-                let Some(protocol_info) = ProtocolInfo::global() else {
-                    log::error!(
-                        "{}",
-                        t_log!(
-                            "console.login.failed_missing",
-                            packet = "ClientToServerHandshake",
-                            what = "protocol info"
-                        )
-                    );
-                    let _ = connection
-                        .disconnect(&t!("console.login.invalid_data"), false)
-                        .await;
-                    return;
-                };
-                let (Some(min_version), Some(max_version)) = (
-                    protocol_info.protocol_versions.get_min_version(),
-                    protocol_info.protocol_versions.get_max_version(),
-                ) else {
-                    log::error!("{}", t_log!("console.login.handshake_empty"));
-                    let _ = connection
-                        .disconnect(&t!("console.login.invalid_data"), false)
-                        .await;
-                    return;
-                };
                 let protocol_version = connection.get_protocol_version();
-                let mut disconnect_reason = "";
-                let status = if protocol_version < min_version {
-                    disconnect_reason = "disconnectionScreen.outdatedClient";
-                    PlayStatus::LOGIN_FAILED_CLIENT
-                } else if protocol_version > max_version {
-                    disconnect_reason = "disconnectionScreen.outdatedServer";
-                    PlayStatus::LOGIN_FAILED_SERVER
-                } else {
-                    PlayStatus::LOGIN_SUCCESS
-                };
+                let (status, disconnect_reason, min_version, max_version) =
+                    if let Some(registry) = world.get_resource::<ProtocolProfileRegistry>() {
+                        if connection.protocol_profile().is_some()
+                            || registry.resolve(protocol_version).is_some()
+                        {
+                            (
+                                PlayStatus::LOGIN_SUCCESS,
+                                "",
+                                registry.min_active_protocol().unwrap_or(0),
+                                registry.max_active_protocol().unwrap_or(0),
+                            )
+                        } else {
+                            let min_v = registry.min_active_protocol().unwrap_or(0);
+                            let max_v = registry.max_active_protocol().unwrap_or(0);
+                            if protocol_version < min_v {
+                                (
+                                    PlayStatus::LOGIN_FAILED_CLIENT,
+                                    "disconnectionScreen.outdatedClient",
+                                    min_v,
+                                    max_v,
+                                )
+                            } else {
+                                (
+                                    PlayStatus::LOGIN_FAILED_SERVER,
+                                    "disconnectionScreen.outdatedServer",
+                                    min_v,
+                                    max_v,
+                                )
+                            }
+                        }
+                    } else {
+                        let Some(protocol_info) = ProtocolInfo::global() else {
+                            log::error!(
+                                "{}",
+                                t_log!(
+                                    "console.login.failed_missing",
+                                    packet = "ClientToServerHandshake",
+                                    what = "protocol info"
+                                )
+                            );
+                            let _ = connection
+                                .disconnect(&t!("console.login.invalid_data"), false)
+                                .await;
+                            return;
+                        };
+                        let (Some(min_version), Some(max_version)) = (
+                            protocol_info.protocol_versions.get_min_version(),
+                            protocol_info.protocol_versions.get_max_version(),
+                        ) else {
+                            log::error!("{}", t_log!("console.login.handshake_empty"));
+                            let _ = connection
+                                .disconnect(&t!("console.login.invalid_data"), false)
+                                .await;
+                            return;
+                        };
+                        if protocol_version < min_version {
+                            (
+                                PlayStatus::LOGIN_FAILED_CLIENT,
+                                "disconnectionScreen.outdatedClient",
+                                min_version,
+                                max_version,
+                            )
+                        } else if protocol_version > max_version {
+                            (
+                                PlayStatus::LOGIN_FAILED_SERVER,
+                                "disconnectionScreen.outdatedServer",
+                                min_version,
+                                max_version,
+                            )
+                        } else {
+                            (PlayStatus::LOGIN_SUCCESS, "", min_version, max_version)
+                        }
+                    };
 
                 let _ = connection.send_packet(PlayStatus { status }, true).await;
                 if status != PlayStatus::LOGIN_SUCCESS {

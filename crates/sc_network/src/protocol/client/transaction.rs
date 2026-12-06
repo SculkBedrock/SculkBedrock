@@ -34,7 +34,8 @@ pub fn configure_shield_item_runtime(runtime_id: u16) {
 }
 
 fn configured_shield_item_runtime() -> u16 {
-    SHIELD_ITEM_RUNTIME_ID.load(Ordering::Relaxed)
+    crate::protocol::version::scoped_shield_runtime_id()
+        .unwrap_or_else(|| SHIELD_ITEM_RUNTIME_ID.load(Ordering::Relaxed))
 }
 
 // Casing mirrors the wire-protocol names.

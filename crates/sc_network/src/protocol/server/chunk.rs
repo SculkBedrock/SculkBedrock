@@ -95,19 +95,18 @@ impl LevelChunk {
     /// # Errors
     /// 负载序列化失败时返回错误。
     pub fn from_chunk(chunk: &Chunk) -> Result<Self, Error> {
-        // Send the full vertical range: clients disconnect during chunk
-        // loading when subChunkCount is below the dimension height, so flat
-        // worlds still send all 24 overworld sections (-4..19).
-        //
-        // LevelChunk must carry the complete vertical range represented by the
-        // dimension. Empty sections are materialised before serialisation,
-        // so a flat world still sends all 24 overworld sections (-4..19),
-        // not only the highest section containing a non-air block.
-        //
-        // Using `network_subchunk_count()` here truncates the payload to one
-        // section for the flat generator (the bottom bedrock section), while
-        // the client expects the biome/section stream to match the dimension
-        // height used by StartGame.
+        Self::from_chunk_with_translators(chunk, &|b| b, &|bio| bio)
+    }
+
+    /// 从内存区块构造 LevelChunk 包，并仅在调色板条目层应用方块哈希与生物群系 ID 翻译。
+    ///
+    /// Builds a LevelChunk packet from an in-memory chunk, remapping block-state
+    /// hashes and biome ids at palette granularity without touching packed voxel words.
+    pub fn from_chunk_with_translators(
+        chunk: &Chunk,
+        block_remap: &dyn Fn(u32) -> u32,
+        biome_remap: &dyn Fn(i16) -> i16,
+    ) -> Result<Self, Error> {
         let count = chunk.subchunks.len();
         Ok(Self {
             chunk_x: chunk.position.x,
@@ -115,7 +114,7 @@ impl LevelChunk {
             dimension: chunk.dimension,
             sub_chunk_count: count as u32,
             cache_enabled: false,
-            payload: encode_subchunks(chunk, count)?,
+            payload: encode_subchunks_with(chunk, count, block_remap, biome_remap)?,
         })
     }
 }
@@ -311,25 +310,30 @@ impl Reader<LevelChunk> for LevelChunk {
 ///
 /// # Errors
 /// 调色板为空或写入失败时返回错误。
-fn encode_subchunks(chunk: &Chunk, count: usize) -> Result<Vec<u8>, Error> {
+fn encode_subchunks_with(
+    chunk: &Chunk,
+    count: usize,
+    block_remap: &dyn Fn(u32) -> u32,
+    biome_remap: &dyn Fn(i16) -> i16,
+) -> Result<Vec<u8>, Error> {
     let mut buf = ByteWriter::new();
-    let air = BlockRuntimeId(air_runtime_id());
+    let air = BlockRuntimeId(block_remap(air_runtime_id()));
 
     for subchunk in chunk.subchunks.iter().take(count) {
         buf.write_u8(9)?;
         // Layer count is fixed at two.
         buf.write_u8(2)?;
         buf.write_i8(subchunk.index.y)?;
-        encode_storage(subchunk.layers.first(), air, &mut buf)?;
-        encode_storage(subchunk.layers.get(1), air, &mut buf)?;
+        encode_storage_with(subchunk.layers.first(), air, &mut buf, block_remap)?;
+        encode_storage_with(subchunk.layers.get(1), air, &mut buf, block_remap)?;
     }
 
     // One biome palette per block section in this payload,
     // not for sections beyond subChunkCount.
     for section in 0..count {
         match chunk.biomes.get(section) {
-            Some(storage) => encode_biome_storage(storage, &mut buf)?,
-            None => encode_single_palette(1, &mut buf)?,
+            Some(storage) => encode_biome_storage_with(storage, &mut buf, biome_remap)?,
+            None => encode_single_palette(biome_remap(1) as i32, &mut buf)?,
         }
     }
 
@@ -412,15 +416,16 @@ fn encode_packed_indices(indices: &[u16], bits: u8, buf: &mut ByteWriter) -> Res
 ///
 /// # Errors
 /// 调色板为空或写入失败时返回错误。
-fn encode_storage(
+fn encode_storage_with(
     storage: Option<&PalettedBlockStorage>,
     air: BlockRuntimeId,
     buf: &mut ByteWriter,
+    block_remap: &dyn Fn(u32) -> u32,
 ) -> Result<(), Error> {
     match storage {
         None => encode_single_block_palette(air.0, buf),
         Some(PalettedBlockStorage::Single(runtime_id)) => {
-            encode_single_block_palette(runtime_id.0, buf)
+            encode_single_block_palette(block_remap(runtime_id.0), buf)
         }
         Some(PalettedBlockStorage::Paletted { palette, words }) => {
             if palette.is_empty() {
@@ -441,7 +446,7 @@ fn encode_storage(
                 // blockIdsAreHashed is enabled and serializes the
                 // FNV1a block-state hash directly, not the version-pack
                 // runtime-id table.
-                buf.write_var_i32(runtime_id.0 as i32)?;
+                buf.write_var_i32(block_remap(runtime_id.0) as i32)?;
             }
             Ok(())
         }
@@ -490,9 +495,15 @@ fn encode_single_block_palette(runtime_id: u32, buf: &mut ByteWriter) -> Result<
 ///
 /// # Errors
 /// 调色板为空或写入失败时返回错误。
-fn encode_biome_storage(storage: &PalettedBiomeStorage, buf: &mut ByteWriter) -> Result<(), Error> {
+fn encode_biome_storage_with(
+    storage: &PalettedBiomeStorage,
+    buf: &mut ByteWriter,
+    biome_remap: &dyn Fn(i16) -> i16,
+) -> Result<(), Error> {
     match storage {
-        PalettedBiomeStorage::Single(biome_id) => encode_single_palette(*biome_id as i32, buf)?,
+        PalettedBiomeStorage::Single(biome_id) => {
+            encode_single_palette(biome_remap(*biome_id as i16) as i32, buf)?
+        }
         PalettedBiomeStorage::Paletted { palette, words } => {
             if palette.is_empty() {
                 return Err(Error::new(
@@ -509,7 +520,7 @@ fn encode_biome_storage(storage: &PalettedBiomeStorage, buf: &mut ByteWriter) ->
             }
             buf.write_var_i32(palette.len() as i32)?;
             for biome_id in palette {
-                buf.write_var_i32(*biome_id as i32)?;
+                buf.write_var_i32(biome_remap(*biome_id as i16) as i32)?;
             }
         }
     }

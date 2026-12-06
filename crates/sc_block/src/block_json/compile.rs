@@ -141,6 +141,64 @@ fn compile_state_columns(
     Ok(())
 }
 
+/// 辅协议版本包方块的轻量哈希摘要（仅保留默认态哈希与全部状态哈希集合）。
+///
+/// Lightweight block hash summary for auxiliary protocol packs (default-state
+/// hashes and valid state-hash set only; no gameplay columns compiled).
+#[derive(Clone, Debug, Default)]
+pub struct BlockHashSummary {
+    pub default_hashes: HashMap<Box<str>, u32>,
+    pub valid_hashes: std::collections::HashSet<u32>,
+}
+
+/// 从 `BlockJsonBundle` 提取全量方块状态哈希与默认态哈希。
+///
+/// Extracts all valid block-state FNV1a hashes and default-state hashes from a `BlockJsonBundle`.
+pub fn extract_bundle_hash_summary(bundle: &BlockJsonBundle) -> BlockHashSummary {
+    let mut default_hashes = HashMap::with_capacity(bundle.files.len());
+    let total_states: usize = bundle.files.iter().map(|f| f.state_count()).sum();
+    let mut valid_hashes = std::collections::HashSet::with_capacity(total_states);
+    for file in &bundle.files {
+        for index in 0..file.state_count() {
+            let props = canonical_state_props(&file.properties, index);
+            let states_nbt = states_nbt_of(&props);
+            let hash = sc_world::leveldb::block_hash::block_state_hash(
+                &file.identifier,
+                Some(&states_nbt),
+            );
+            valid_hashes.insert(hash);
+            if index == 0 {
+                default_hashes.insert(Box::from(file.identifier.as_str()), hash);
+            }
+        }
+    }
+    BlockHashSummary {
+        default_hashes,
+        valid_hashes,
+    }
+}
+
+/// 从旧版 `block_palette.nbt` 字节提取全部方块状态哈希与首次出现的默认态哈希。
+///
+/// Extracts block-state hashes and first-seen default hashes from legacy `block_palette.nbt` bytes.
+pub fn extract_palette_hash_summary(bytes: &[u8]) -> Result<BlockHashSummary, String> {
+    let entries = sc_packloader::block::parse_legacy_palette_entries(bytes)?;
+    let mut default_hashes = HashMap::new();
+    let mut valid_hashes = std::collections::HashSet::with_capacity(entries.len());
+    for entry in entries {
+        let hash =
+            sc_world::leveldb::block_hash::block_state_hash(&entry.name, entry.states.as_ref());
+        valid_hashes.insert(hash);
+        default_hashes
+            .entry(Box::from(entry.name.as_str()))
+            .or_insert(hash);
+    }
+    Ok(BlockHashSummary {
+        default_hashes,
+        valid_hashes,
+    })
+}
+
 /// 编译整个 bundle。`preexisting` 是既有状态查询（生产传全局字典探测，
 /// 测试传隔离表）：`hash -> (标识符, 类型化键)`；规范状态不同即使整包失败。
 /// `item_exists` 是工具/掉落物品存在性查询（生产传版本包物品注册表探测，

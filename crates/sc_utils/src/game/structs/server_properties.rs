@@ -2,9 +2,62 @@ use crate::game::gamemode::Gamemode;
 use crate::game::structs::motd::Motd;
 use rand::random;
 use sc_ecs::resource::Resource;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use toml::{Table, Value};
+
+/// 版本包选择与多协议并存配置（`[version_packs]` 可选节）。
+///
+/// Version-pack selection and multi-protocol coexistence configuration
+/// (optional `[version_packs]` section).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionPacksConfig {
+    /// 版本包扫描目录（默认 `"version_packs"`）。
+    ///
+    /// Directory scanned for version packs (default `"version_packs"`).
+    pub directory: String,
+    /// 权威主版本包选择器（目录名、压缩包名、manifest 名称或 `name@version`）；
+    /// 为 `None` 时自动选择兼容包中协议号最高者。
+    ///
+    /// Authoritative primary pack selector (dir/archive name, manifest name, or `name@version`);
+    /// when `None`, picks the compatible pack with the highest protocol version.
+    pub primary: Option<String>,
+    /// 是否自动发现目录中其余兼容协议版本包以启用多协议并存（默认 `true`）。
+    ///
+    /// Whether to auto-discover remaining compatible packs for multi-protocol support (default `true`).
+    pub auto_discover: bool,
+    /// 显式启用的版本包选择器列表（除 `primary` 外按各自协议为对应玩家服务）。
+    ///
+    /// Explicitly enabled pack selectors serving their own protocol versions alongside `primary`.
+    pub protocol_packs: Vec<String>,
+    /// 对外 MOTD 展示的协议版本（缺省跟随 `primary` 的协议版本）。
+    ///
+    /// Protocol version advertised in MOTD (defaults to `primary`'s protocol version).
+    pub motd_protocol: Option<u32>,
+    /// 显式协议别名映射（`client_pv -> target_pack_pv`），必须显式声明、从不隐式猜测。
+    ///
+    /// Explicit protocol alias table (`client_pv -> target_pack_pv`), never silently guessed.
+    pub protocol_aliases: BTreeMap<u32, u32>,
+    /// 同时激活的版本包数量硬上限（防止无界内存增长，默认 `16`）。
+    ///
+    /// Hard cap on concurrently active protocol packs (default `16`).
+    pub max_active_packs: usize,
+}
+
+impl Default for VersionPacksConfig {
+    fn default() -> Self {
+        Self {
+            directory: "version_packs".to_string(),
+            primary: None,
+            auto_discover: true,
+            protocol_packs: Vec::new(),
+            motd_protocol: None,
+            protocol_aliases: BTreeMap::new(),
+            max_active_packs: 16,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Resource)]
 pub struct ServerProperties {
@@ -60,6 +113,9 @@ pub struct ServerProperties {
     pub view_distance: i32,
     pub chunks_per_tick: u32,
     pub spawn_threshold: u32,
+
+    // Version packs
+    pub version_packs: VersionPacksConfig,
 
     // Debug
     /// Outbound-blocked packet id list (decimal or TOML hex like 0x7a both accepted).
@@ -212,6 +268,137 @@ fn optional_i32_non_negative(
     }
 }
 
+fn parse_version_packs(toml: &Table) -> Result<VersionPacksConfig, String> {
+    let section = optional_section(toml, "version_packs")?;
+    let defaults = VersionPacksConfig::default();
+    let Some(section) = section else {
+        return Ok(defaults);
+    };
+
+    let directory = match section.get("directory") {
+        Some(value) => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| "config key `version_packs.directory` must be a string".to_string())?;
+            if s.trim().is_empty() {
+                return Err("config key `version_packs.directory` must not be empty".to_string());
+            }
+            s.to_string()
+        }
+        None => defaults.directory,
+    };
+
+    let primary = match section.get("primary") {
+        Some(value) => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| "config key `version_packs.primary` must be a string".to_string())?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let auto_discover = optional_bool(
+        Some(section),
+        "auto_discover",
+        "version_packs.auto_discover",
+        defaults.auto_discover,
+    )?;
+
+    let protocol_packs = match section.get("protocol_packs") {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| {
+                "config key `version_packs.protocol_packs` must be an array of pack selectors"
+                    .to_string()
+            })?
+            .iter()
+            .map(|entry| {
+                let s = entry.as_str().ok_or_else(|| {
+                    "config key `version_packs.protocol_packs` entries must be strings".to_string()
+                })?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(
+                        "config key `version_packs.protocol_packs` entries must not be empty"
+                            .to_string(),
+                    );
+                }
+                Ok(trimmed.to_string())
+            })
+            .collect::<Result<Vec<String>, String>>()?,
+        None => Vec::new(),
+    };
+
+    let motd_protocol = match section.get("motd_protocol") {
+        Some(value) => {
+            let v = int_value(value, "version_packs.motd_protocol")?;
+            let pv = u32::try_from(v)
+                .map_err(|_| range_error("version_packs.motd_protocol", u32::MAX))?;
+            if pv == 0 {
+                return Err(
+                    "config key `version_packs.motd_protocol` must be > 0".to_string(),
+                );
+            }
+            Some(pv)
+        }
+        None => None,
+    };
+
+    let mut protocol_aliases = BTreeMap::new();
+    if let Some(aliases_val) = section.get("protocol_aliases") {
+        let aliases_tbl = aliases_val.as_table().ok_or_else(|| {
+            "config key `version_packs.protocol_aliases` must be a table".to_string()
+        })?;
+        for (k, v) in aliases_tbl {
+            let from_pv = k.parse::<u32>().map_err(|_| {
+                format!(
+                    "config key `version_packs.protocol_aliases.{k}` must have a valid unsigned integer key"
+                )
+            })?;
+            let to_raw = int_value(v, &format!("version_packs.protocol_aliases.{k}"))?;
+            let to_pv = u32::try_from(to_raw).map_err(|_| {
+                range_error(&format!("version_packs.protocol_aliases.{k}"), u32::MAX)
+            })?;
+            if from_pv == 0 || to_pv == 0 {
+                return Err(
+                    "config key `version_packs.protocol_aliases` versions must be > 0".to_string(),
+                );
+            }
+            protocol_aliases.insert(from_pv, to_pv);
+        }
+    }
+
+    let max_active_packs = match section.get("max_active_packs") {
+        Some(value) => {
+            let raw = int_value(value, "version_packs.max_active_packs")?;
+            if !(1..=64).contains(&raw) {
+                return Err(
+                    "config key `version_packs.max_active_packs` must be in range 1..=64"
+                        .to_string(),
+                );
+            }
+            raw as usize
+        }
+        None => defaults.max_active_packs,
+    };
+
+    Ok(VersionPacksConfig {
+        directory,
+        primary,
+        auto_discover,
+        protocol_packs,
+        motd_protocol,
+        protocol_aliases,
+        max_active_packs,
+    })
+}
+
 impl ServerProperties {
     pub fn load<P: AsRef<Path>>(file_path: P) -> Result<Self, String> {
         let path = file_path.as_ref();
@@ -335,6 +522,8 @@ impl ServerProperties {
         let chunks_per_tick = optional_u32(chunk, "chunks_per_tick", "chunk.chunks_per_tick", 128)?;
         let spawn_threshold = optional_u32(chunk, "spawn_threshold", "chunk.spawn_threshold", 56)?;
 
+        let version_packs = parse_version_packs(&toml)?;
+
         let debug = optional_section(&toml, "debug")?;
         let debug_blocked_packets = match debug.and_then(|section| section.get("blocked_packets")) {
             Some(value) => value
@@ -390,6 +579,7 @@ impl ServerProperties {
             view_distance,
             chunks_per_tick,
             spawn_threshold,
+            version_packs,
             debug_blocked_packets,
         })
     }
@@ -405,5 +595,93 @@ impl ServerProperties {
             server_guid: self.guid,
             level_name: self.overworld_name.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_valid_toml(extra: &str) -> String {
+        format!(
+            r#"
+[server]
+enable_snappy = false
+xbox_auth = true
+validate_encryption = true
+force_gamemode = false
+
+[game]
+name = "Sculk"
+motd = "MOTD"
+max_player = 20
+gamemode = "survival"
+ipv4_port = 19132
+ipv6_port = 19132
+
+[experimental_gameplay]
+data_driven_items = true
+data_driven_biomes = true
+upcoming_creator_features = false
+gametest = false
+experimental_molang_features = false
+cameras = false
+
+[world]
+overworld_name = "OverWorld"
+the_nether_name = "TheNether"
+the_end_name = "TheEnd"
+seed = "random"
+generator = "default"
+achievements_disable = false
+hide_seed = true
+{extra}
+"#
+        )
+    }
+
+    #[test]
+    fn version_packs_section_is_optional_with_safe_defaults() {
+        let props = ServerProperties::parse(minimal_valid_toml("").parse().unwrap()).unwrap();
+        assert_eq!(props.version_packs.directory, "version_packs");
+        assert_eq!(props.version_packs.primary, None);
+        assert!(props.version_packs.auto_discover);
+        assert!(props.version_packs.protocol_packs.is_empty());
+        assert_eq!(props.version_packs.motd_protocol, None);
+        assert!(props.version_packs.protocol_aliases.is_empty());
+        assert_eq!(props.version_packs.max_active_packs, 16);
+    }
+
+    #[test]
+    fn version_packs_section_parses_selection_and_aliases() {
+        let extra = r#"
+[version_packs]
+directory = "custom_packs"
+primary = "Vanilla-1.26.40"
+auto_discover = false
+protocol_packs = ["Vanilla-1.26.50", "Vanilla-1.26.60"]
+motd_protocol = 2193
+max_active_packs = 8
+
+[version_packs.protocol_aliases]
+"2194" = 2193
+"#;
+        let props = ServerProperties::parse(minimal_valid_toml(extra).parse().unwrap()).unwrap();
+        assert_eq!(props.version_packs.directory, "custom_packs");
+        assert_eq!(
+            props.version_packs.primary.as_deref(),
+            Some("Vanilla-1.26.40")
+        );
+        assert!(!props.version_packs.auto_discover);
+        assert_eq!(
+            props.version_packs.protocol_packs,
+            vec!["Vanilla-1.26.50".to_string(), "Vanilla-1.26.60".to_string()]
+        );
+        assert_eq!(props.version_packs.motd_protocol, Some(2193));
+        assert_eq!(props.version_packs.max_active_packs, 8);
+        assert_eq!(
+            props.version_packs.protocol_aliases.get(&2194).copied(),
+            Some(2193)
+        );
     }
 }

@@ -18,7 +18,6 @@ use sc_item::PlayerInventory;
 use sc_log::{t, t_log};
 use sc_nbt::{NbtValue, SCNBTServer};
 use sc_packloader::definitions::attribute::DefaultEntityAttributes;
-use sc_packloader::version_control::runtime::MinecraftRuntimeManager;
 use sc_utils::components::DisplayName;
 use sc_utils::game::client::MinecraftClient;
 use sc_utils::game::structs::position::MinecraftPosition;
@@ -62,10 +61,6 @@ pub(crate) fn same_world_players(
     }
     out
 }
-use crate::protocol::client::transaction::{write_instance_item, ItemData};
-use crate::protocol::server::creative::{CreativeContent, CreativeItem, CreativeItemGroup};
-use crate::protocol::server::entity::AvailableEntityIdentifiers;
-use crate::protocol::server::item::{ItemComponent, ItemComponentEntry};
 use crate::protocol::server::login::StartGame;
 use crate::protocol::server::misc::{
     AvailableCommands, EntityMetadataEntry, GameRulesChanged, PlayerList, PlayerListEntry,
@@ -74,86 +69,10 @@ use crate::protocol::server::misc::{
 use crate::protocol::server::modern::{
     CameraAimAssistPresets, CameraPresets, PlayerFog, TrimData, VoxelShapes,
 };
-use crate::protocol::server::world::{BiomeDefinition, BiomeDefinitionList};
 use crate::utils::adventure_settings::SCNetworkAdventureSettings;
 use crate::utils::ConnectionThreadManager;
 
 pub struct SCPlayerHandlerPlugin;
-
-/// 登录期常量数据包缓存（预序列化字节，在玩家之间共享）。
-///
-/// ItemComponent / CreativeContent / BiomeDefinitionList /
-/// AvailableEntityIdentifiers 只依赖启动期数据，对所有玩家都相同：
-/// 首次登录时构造并序列化一次，之后通过
-/// [`PlayerConnection::send_raw_packet`] 以共享 `Arc` 字节复用。
-/// 这样避免每玩家重建（数千条 NBT 记录）以及并发登录时的多份 MB 级拷贝。
-///
-/// 若运行期系统改写了这些数据来源，需要调用
-/// [`LoginPacketCache::clear`]（目前不存在这类路径）。
-///
-/// Login-time constant packet cache (pre-serialized bytes shared across players).
-///
-/// ItemComponent / CreativeContent / BiomeDefinitionList /
-/// AvailableEntityIdentifiers depend only on startup data, so they are
-/// constant for all players: built and serialized once on the first login,
-/// then reused as shared `Arc` bytes via
-/// [`PlayerConnection::send_raw_packet`]. This avoids per-player rebuilds
-/// (thousands of NBT entries) and duplicate multi-MB copies during
-/// concurrent logins.
-///
-/// Call [`LoginPacketCache::clear`] if a runtime system ever rewrites these
-/// sources (no such path exists currently).
-#[derive(sc_ecs::resource::Resource, Default)]
-pub struct LoginPacketCache {
-    item_component: Option<std::sync::Arc<Vec<u8>>>,
-    creative_content: Option<std::sync::Arc<Vec<u8>>>,
-    biome_definition_list: Option<std::sync::Arc<Vec<u8>>>,
-    entity_identifiers: Option<std::sync::Arc<Vec<u8>>>,
-}
-
-impl LoginPacketCache {
-    fn get_or_build(
-        slot: &mut Option<std::sync::Arc<Vec<u8>>>,
-        build: impl FnOnce() -> Vec<u8>,
-    ) -> std::sync::Arc<Vec<u8>> {
-        if let Some(cached) = slot {
-            return cached.clone();
-        }
-        let bytes = std::sync::Arc::new(build());
-        *slot = Some(bytes.clone());
-        bytes
-    }
-
-    pub fn item_component(&mut self, build: impl FnOnce() -> Vec<u8>) -> std::sync::Arc<Vec<u8>> {
-        Self::get_or_build(&mut self.item_component, build)
-    }
-
-    pub fn creative_content(&mut self, build: impl FnOnce() -> Vec<u8>) -> std::sync::Arc<Vec<u8>> {
-        Self::get_or_build(&mut self.creative_content, build)
-    }
-
-    pub fn biome_definition_list(
-        &mut self,
-        build: impl FnOnce() -> Vec<u8>,
-    ) -> std::sync::Arc<Vec<u8>> {
-        Self::get_or_build(&mut self.biome_definition_list, build)
-    }
-
-    pub fn entity_identifiers(
-        &mut self,
-        build: impl FnOnce() -> Vec<u8>,
-    ) -> std::sync::Arc<Vec<u8>> {
-        Self::get_or_build(&mut self.entity_identifiers, build)
-    }
-
-    /// Clear all cached packets (call when runtime data changes; no callers).
-    pub fn clear(&mut self) {
-        self.item_component = None;
-        self.creative_content = None;
-        self.biome_definition_list = None;
-        self.entity_identifiers = None;
-    }
-}
 
 /// Debug: per-packet delay for the login sequence (SC_LOGIN_SEQ_DELAY_MS in ms; 0 = no delay).
 /// Independent from SC_SEND_DELAY_MS to avoid stacking two delays.
@@ -180,247 +99,9 @@ fn send_legacy_login_state_packets() -> bool {
 
 impl Plugin for SCPlayerHandlerPlugin {
     fn build(&self, app: &App) {
-        app.insert_resource(LoginPacketCache::default())
-            .add_systems(SCConnectionUpdate, create_player)
+        app.add_systems(SCConnectionUpdate, create_player)
             .add_systems(SCEventUpdate, (player_spawn, player_login));
     }
-}
-
-/// Build CreativeContent (0x91) from the version-pack creative_items.json:
-/// groups keep category/name/icon, each item group_id is the data file
-/// group_index; items resolve names via the runtime table and unresolvable
-/// items are skipped (creative_net_id stays dense). Returns an empty table
-/// when data is missing.
-///
-/// The grant table mirrors the listing 1:1 (same loop, same skip rules, same
-/// dense ids): the game layer resolves client `CraftCreative` takes through
-/// it. Templates carry count 1 with the listed damage; NBT extras do not
-/// round-trip (see [`sc_item::CreativeGrantTable`]).
-fn build_creative_content(
-    world: &World,
-    runtime_manager: &MinecraftRuntimeManager,
-) -> (CreativeContent, sc_item::CreativeGrantTable) {
-    use base64::Engine;
-    let empty = || (CreativeContent::empty(), sc_item::CreativeGrantTable::default());
-    let Some(registry) = world.get_resource::<sc_item::ItemRegistry>() else {
-        return empty();
-    };
-    let Some(data) = runtime_manager.creative_items() else {
-        return empty();
-    };
-
-    // Resolve a name to an item definition (runtime id via the runtime table).
-    let resolve = |name: &str| -> Option<sc_item::ItemDefinition> {
-        let runtime_id = runtime_manager.get_runtime_id(name)?;
-        registry.get(runtime_id as u16)
-    };
-    // Item definition to network slot bytes (count=1, may carry damage/nbt_b64).
-    let slot_bytes =
-        |def: &sc_item::ItemDefinition, damage: u32, nbt_b64: Option<&str>| -> Option<Vec<u8>> {
-            // nbt_b64 is bare network NBT (0x0a root...); wrap it as full ItemExtraData:
-            // [lu16 0xFFFF has_nbt][u8 nbt_version=1][NBT][li32 can_place_on=0][li32 can_destroy=0],
-            // then the instance/descriptor writer adds the varint length prefix.
-            let user_data = nbt_b64
-                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-                .map(|nbt_bytes| {
-                    let mut ud: Vec<u8> = Vec::with_capacity(nbt_bytes.len() + 11);
-                    ud.extend_from_slice(&0xFFFFu16.to_le_bytes()); // has_nbt = true
-                    ud.push(1); // nbt version
-                    ud.extend_from_slice(&nbt_bytes); // Bare network NBT (no length prefix)
-                    ud.extend_from_slice(&0i32.to_le_bytes()); // can_place_on
-                    ud.extend_from_slice(&0i32.to_le_bytes()); // can_destroy
-                    ud
-                });
-            let item_data = ItemData {
-                runtime_id: def.runtime_id,
-                count: 1,
-                damage,
-                has_net_id: false,
-                net_id: 0,
-                block_runtime_id: def.default_block_runtime_id.unwrap_or(0),
-                user_data,
-            };
-            let mut writer = sc_binary::ByteWriter::new();
-            write_instance_item(&mut writer, &item_data).ok()?;
-            Some(writer.into())
-        };
-
-    // 1. Groups: keep all (item.group_index indexes the groups array directly).
-    //    Fall back to the first resolvable item in the group for icons, then to an air slot.
-    let air_slot = resolve("minecraft:air")
-        .and_then(|def| slot_bytes(&def, 0, None))
-        .unwrap_or_default();
-    let mut groups: Vec<CreativeItemGroup> = Vec::with_capacity(data.groups.len());
-    for group in &data.groups {
-        let icon_slot = group
-            .icon
-            .as_ref()
-            .and_then(|icon| resolve(&icon.id))
-            .and_then(|def| slot_bytes(&def, 0, None))
-            .or_else(|| {
-                data.items
-                    .iter()
-                    .find(|entry| entry.group_index as usize == groups.len())
-                    .and_then(|entry| resolve(&entry.id))
-                    .and_then(|def| slot_bytes(&def, 0, None))
-            })
-            .unwrap_or_else(|| air_slot.clone());
-        groups.push(CreativeItemGroup {
-            category: group.creative_category,
-            name: group.name.clone(),
-            icon_data: icon_slot,
-        });
-    }
-
-    // 2. Items: skip out-of-range group_index (bad data).
-    let mut items: Vec<CreativeItem> = Vec::with_capacity(data.items.len());
-    let mut grants = sc_item::CreativeGrantTable::default();
-    for entry in &data.items {
-        let group_id = entry.group_index;
-        if group_id < 0 || group_id as usize >= groups.len() {
-            continue;
-        }
-        let Some(def) = resolve(&entry.id) else {
-            continue;
-        };
-        let Some(slot) = slot_bytes(&def, entry.damage as u32, entry.nbt_b64.as_deref()) else {
-            continue;
-        };
-        items.push(CreativeItem {
-            creative_net_id: (items.len() + 1) as u32,
-            slot_data: slot,
-            group_id: group_id as u32,
-        });
-        // Same skip rules, same dense id: the grant template for this entry.
-        let grant_id = grants.push(sc_item::ItemStack {
-            runtime_id: def.runtime_id,
-            count: 1,
-            damage: entry.damage as u32,
-            block_runtime_id: def.default_block_runtime_id.unwrap_or(0),
-            tag: None,
-        });
-        debug_assert_eq!(
-            grant_id,
-            items.last().map(|item| item.creative_net_id).unwrap_or(0),
-            "grant table must mirror CreativeContent ids",
-        );
-    }
-    (CreativeContent { groups, items }, grants)
-}
-
-/// Build Bedrock ItemRegistry/ItemComponent from version-pack semantic data.
-///
-/// One item definition per runtime entry; the component-based flag derives
-/// from the actual component NBT payload. This keeps the packet data-driven
-/// with no hardcoded packet bytes.
-fn build_item_component(runtime_manager: &MinecraftRuntimeManager) -> ItemComponent {
-    let entries = runtime_manager
-        .runtime_entries()
-        .into_iter()
-        .map(|(name, runtime_id)| {
-            let data = runtime_manager
-                .get_item_spawner_by_ident(&name)
-                .map(|item| item.to_network_component_tag())
-                .unwrap_or_else(|| sc_nbt::compound::CompoundNbt::new(None));
-            let is_component_based = !data.is_empty();
-
-            ItemComponentEntry {
-                version: runtime_manager.get_item_version(&name).unwrap_or(0),
-                name,
-                runtime_id: runtime_id as u16,
-                is_component_based,
-                data,
-            }
-        })
-        .collect();
-
-    let mut packet = ItemComponent::new();
-    packet.set_entries(entries);
-    packet
-}
-
-fn build_biome_definition_list(world: &World) -> BiomeDefinitionList {
-    let Some(manager) =
-        world.get_resource::<sc_packloader::definitions::biome::manager::MinecraftBiomeManager>()
-    else {
-        return BiomeDefinitionList::from_definitions(Vec::new());
-    };
-    let biome_nbt = manager.get_nbt().and_then(NbtValue::as_compound);
-
-    use sc_packloader::definitions::biome::component::{Climate, Tags};
-
-    let mut biomes = manager.iter().collect::<Vec<_>>();
-    biomes.sort_by(|a, b| {
-        let a_id = manager
-            .biome_id(&a.description.identifier)
-            .unwrap_or(i16::MAX);
-        let b_id = manager
-            .biome_id(&b.description.identifier)
-            .unwrap_or(i16::MAX);
-        a_id.cmp(&b_id)
-            .then_with(|| a.description.identifier.cmp(&b.description.identifier))
-    });
-
-    let mut definitions = Vec::with_capacity(biomes.len());
-    let mut unmapped = 0usize;
-    for biome in biomes {
-        let mut temperature = 0.5f32;
-        let mut downfall = 0.5f32;
-        let mut foliage_snow = 0.0f32;
-        let mut tags = Vec::new();
-
-        if let Some(components) = biome.components.as_ref() {
-            if let Some(climate) = components.get::<Climate>() {
-                temperature = climate.temperature.unwrap_or(0.5);
-                downfall = climate.downfall.unwrap_or(0.5);
-                foliage_snow = climate
-                    .snow_accumulation
-                    .as_ref()
-                    .and_then(|values| values.iter().copied().reduce(f32::max))
-                    .unwrap_or(0.0);
-            }
-            if let Some(component_tags) = components.get::<Tags>() {
-                tags.extend(component_tags.tags.iter().cloned());
-            }
-        }
-
-        let biome_id = manager
-            .biome_id(&biome.description.identifier)
-            .unwrap_or(-1);
-        if biome_id < 0 {
-            unmapped += 1;
-        }
-        definitions.push(BiomeDefinition {
-            name: biome.description.identifier.clone(),
-            name_index: None,
-            id: biome_id,
-            temperature,
-            downfall,
-            foliage_snow,
-            depth: 0.0,
-            scale: 0.0,
-            map_water_color: 0xff3f76e4u32 as i32,
-            is_rain: downfall > 0.0,
-            tag_indices: Vec::new(),
-            tags,
-            chunk_gen_data: biome_nbt
-                .and_then(|all| all.get(&biome.description.identifier))
-                .and_then(NbtValue::as_compound)
-                .cloned(),
-        });
-    }
-    if unmapped > 0 {
-        log::warn!(
-            "{}",
-            t_log!(
-                "console.world.biome_unmapped",
-                count = unmapped,
-                total = definitions.len()
-            )
-        );
-    }
-
-    BiomeDefinitionList::from_definitions(definitions)
 }
 
 fn create_player(world: World, mut event_reader: EventReader<CreatePlayer>) {
@@ -865,17 +546,14 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                     .await;
                 return;
             };
-            let Some(runtime_manager) = world
-                .get_resource::<MinecraftRuntimeManager>()
-                .map(|manager| (*manager).clone())
-            else {
+            let Some(profile) = connection.protocol_profile() else {
                 log::error!(
                     "{}",
                     t_log!(
                         "console.player.skipped",
                         entity = entity,
                         phase = "login",
-                        missing = "MinecraftRuntimeManager is missing"
+                        missing = "ProtocolProfile is missing"
                     )
                 );
                 let _ = client
@@ -907,22 +585,8 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                     .await;
                 return;
             };
-            let Some(item_palette) = runtime_manager.get_palette() else {
-                log::error!(
-                    "{}",
-                    t_log!(
-                        "console.player.skipped",
-                        entity = entity,
-                        phase = "login",
-                        missing = "item palette"
-                    )
-                );
-                let _ = client
-                    .disconnect(&t!("console.login.invalid_data"), false)
-                    .await;
-                return;
-            };
-            let Some(entity_nbt) = runtime_manager.get_entity_network_nbt() else {
+            let item_palette = profile.item_palette.clone();
+            let Some(entity_identifiers_bytes) = profile.entity_identifiers_bytes() else {
                 log::error!(
                     "{}",
                     t_log!(
@@ -959,6 +623,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 world_data: world_data.clone(),
                 server_properties: Some(server_properties.clone()),
                 item_palette,
+                vanilla_version: Some(profile.minecraft_network_version.clone()),
                 gamerules: world_data.gamerules.clone(),
                 world_editor: world_data.editor_world_type != 0,
                 is_hardcore: world_data.is_hardcore,
@@ -973,7 +638,13 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 is_sounds_server_authoritative: true, // Server-authoritative sounds
                 ..Default::default()
             };
-            debug!("Player({}) >> Start Game", client_data.display_name);
+            debug!(
+                "Player({}) >> Start Game (pack={}, pv={}, mc={})",
+                client_data.display_name,
+                profile.pack_label,
+                connection.get_protocol_version(),
+                profile.minecraft_network_version
+            );
             login_seq_delay().await;
             let _ = connection.send_packet(packet, true).await;
 
@@ -982,18 +653,8 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             // radius requests are dropped and login stalls.
             connection.set_status(crate::player_connection::PlayerConnectionStatus::Initializing);
 
-            // 2. ItemRegistry / ItemComponent (constant packet: shared bytes on cache hit).
-            let item_component_bytes = world
-                .get_resource_mut::<LoginPacketCache>()
-                .map(|mut cache| {
-                    cache.item_component(|| {
-                        crate::packet::raw_batch::packet_to_bytes(build_item_component(
-                            &runtime_manager,
-                        ))
-                        .unwrap_or_default()
-                    })
-                })
-                .unwrap_or_default();
+            // 2. ItemRegistry / ItemComponent (per-protocol cached bytes).
+            let item_component_bytes = profile.item_component_bytes();
             debug!(
                 "Player({}) >> Item Component bytes={}",
                 client_data.display_name,
@@ -1002,18 +663,7 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             login_seq_delay().await;
             let _ = connection.send_raw_packet(item_component_bytes, true).await;
 
-            // 3. AvailableEntityIdentifiers (constant packet: shared bytes).
-            let entity_identifiers_bytes = world
-                .get_resource_mut::<LoginPacketCache>()
-                .map(|mut cache| {
-                    cache.entity_identifiers(|| {
-                        crate::packet::raw_batch::packet_to_bytes(AvailableEntityIdentifiers {
-                            nbt: entity_nbt.clone(),
-                        })
-                        .unwrap_or_default()
-                    })
-                })
-                .unwrap_or_default();
+            // 3. AvailableEntityIdentifiers (per-protocol cached bytes).
             debug!(
                 "Player({}) >> Available Entity Identifiers bytes={}",
                 client_data.display_name,
@@ -1025,28 +675,15 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
                 .await;
 
             // SyncActorProperty is only sent when data-driven entity properties
-            // exist. An empty compound crashes real 1.26.40 clients, and no
-            // property registry exists here, so skip it.
+            // exist. An empty compound crashes real clients, and no property
+            // registry exists here, so skip it.
 
-            // 4. BiomeDefinitionList (constant packet: shared bytes). Built from
-            // the version-pack biomes (climate temperature/downfall); an empty
-            // table leaves clients unable to resolve chunk biome ids, so terrain
-            // renders incorrectly.
+            // 4. BiomeDefinitionList (per-protocol cached bytes).
             debug!(
                 "Player({}) >> Biome Definition List",
                 client_data.display_name
             );
-            let biome_definition_bytes = world
-                .get_resource_mut::<LoginPacketCache>()
-                .map(|mut cache| {
-                    cache.biome_definition_list(|| {
-                        crate::packet::raw_batch::packet_to_bytes(build_biome_definition_list(
-                            &world,
-                        ))
-                        .unwrap_or_default()
-                    })
-                })
-                .unwrap_or_default();
+            let biome_definition_bytes = profile.biome_definition_bytes();
             login_seq_delay().await;
             let _ = connection
                 .send_raw_packet(biome_definition_bytes, true)
@@ -1227,28 +864,18 @@ fn player_login(world: World, mut receiver: SCEventReader<PlayerLogin>) {
             login_seq_delay().await;
             let _ = crate::handler::first_spawn::send_full_player_inventory(&world, entity).await;
 
-            // 13. CreativeContent (constant packet: shared bytes) listing block
-            // items from the item registry (empty when the registry is empty).
+            // 13. CreativeContent (per-protocol cached bytes, grants owned per ProtocolProfile).
             debug!("Player({}) >> Creative Content", client_data.display_name);
-            let creative_bytes = world
-                .get_resource_mut::<LoginPacketCache>()
-                .map(|mut cache| {
-                    cache.creative_content(|| {
-                        let (content, grants) = build_creative_content(&world, &runtime_manager);
-                        // Publish the grant table for the game layer (creative
-                        // takes resolve through it); deterministic pack data,
-                        // so re-publishing on each login is idempotent.
-                        world.insert_resource(grants);
-                        crate::packet::raw_batch::packet_to_bytes(content).unwrap_or_default()
-                    })
-                })
-                .unwrap_or_default();
+            let canonical_items = world.get_resource::<sc_item::ItemRegistry>().map(|r| (*r).clone());
+            let (creative_bytes, _grants) =
+                profile.creative_content_and_grants(canonical_items.as_ref());
             let creative_bytes_len = creative_bytes.len();
             login_seq_delay().await;
             let _ = connection.send_raw_packet(creative_bytes, true).await;
             debug!(
-                "Player({}) >> Creative Content sent ({creative_bytes_len} bytes, cached)",
-                client_data.display_name
+                "Player({}) >> Creative Content sent ({creative_bytes_len} bytes, pv={})",
+                client_data.display_name,
+                connection.get_protocol_version()
             );
 
             // 16. SetEntityData (send entity metadata). Must carry default

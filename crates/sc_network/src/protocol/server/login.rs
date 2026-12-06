@@ -154,6 +154,11 @@ pub struct StartGame {
     ///
     /// Item palette (serialized ItemComponent bytes).
     pub item_palette: Arc<Vec<u8>>,
+    /// 连接所属版本包的在线网络版本字符串（可选，缺省回退全局 `ProtocolInfo`）。
+    ///
+    /// Online Minecraft network version string from this player's version pack
+    /// (falls back to `ProtocolInfo::global` only when omitted in legacy tests).
+    pub vanilla_version: Option<String>,
     /// 是否禁用 Persona。
     ///
     /// Whether personas are disabled.
@@ -320,20 +325,19 @@ impl Writer for StartGame {
     /// # Errors
     /// 协议信息未初始化、缺少服务端属性或写入失败时返回错误。
     fn write(&self, buf: &mut ByteWriter) -> Result<(), Error> {
-        let protocol_info = ProtocolInfo::global().ok_or_else(|| {
-            Error::new(
-                std::io::ErrorKind::InvalidData,
-                "protocol info is not initialized",
-            )
-        })?;
         let server_properties = self.server_properties.as_ref().ok_or_else(|| {
             Error::new(
                 std::io::ErrorKind::InvalidData,
                 "StartGame is missing server properties",
             )
         })?;
-        // vanillaVersion comes from the manifest network version declaration.
-        let network_version = &protocol_info.minecraft_network_version;
+        // Prefer connection-scoped vanilla_version from the player's ProtocolProfile;
+        // fall back to ProtocolInfo only for unit/legacy callers.
+        let network_version = self
+            .vanilla_version
+            .clone()
+            .or_else(|| ProtocolInfo::global().map(|info| info.minecraft_network_version.clone()))
+            .unwrap_or_else(|| "unknown".to_string());
 
         debug!(
             "StartGame >> BEGIN write | entity_id={} runtime_id={} gamemode={} network_version={}",
@@ -525,6 +529,7 @@ impl Default for StartGame {
             client_data: Default::default(),
             world_data: Default::default(),
             item_palette: Arc::new(Vec::new()),
+            vanilla_version: None,
             disabling_personas: false,
             disabling_custom_skins: false,
             emote_chat_muted: false,
@@ -599,6 +604,7 @@ mod tests {
             view_distance: 10,
             chunks_per_tick: 128,
             spawn_threshold: 56,
+            version_packs: Default::default(),
             debug_blocked_packets: Vec::new(),
         };
         let packet = StartGame {

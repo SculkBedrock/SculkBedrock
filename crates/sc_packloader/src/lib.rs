@@ -9,8 +9,10 @@ use crate::item::MinecraftItemSpawner;
 use crate::pack::pack_manager::ResourcePackManager;
 use crate::pack_loader::zipped_loader::ResourcePackZippedLoader;
 use crate::pack_loader::PackLoaderTrait;
-use crate::version_control::loader::VersionPackLoader;
+use crate::version_control::loader::{VersionPackLoadMode, VersionPackLoader};
+use crate::version_control::manager::{resolve_pack_plan, ProtocolPackView, VersionPackCatalog};
 use crate::version_control::runtime::MinecraftRuntimeManager;
+use crate::version_control::SCVersionPack;
 use chrono::Local;
 use definitions::attribute::DefaultEntityAttributes;
 use log::{error, info, trace, warn};
@@ -20,6 +22,7 @@ use sc_ecs::params::resource::ResMut;
 use sc_ecs::world::World;
 use sc_error::{ScError, ScSite, capture_site};
 use sc_log::{t, t_log};
+use sc_utils::game::structs::server_properties::{ServerProperties, VersionPacksConfig};
 use sc_utils::schedule::SCPreLoad;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -121,44 +124,132 @@ impl Plugin for SCPackLoaderPlugin {
     }
 }
 
-/// 加载版本包：读取目录、选择协议版本最高的包，并装载生物群系、属性、行为包等数据。
+/// 将单个 [`SCVersionPack`] 的生物群系与运行时注册表提取出来；`collect_recipes` 为 true
+/// 时同时收集 `recipes/` 文件供配方编译器消费（主包消费、辅包跳过）。
+fn extract_biomes_and_runtime(
+    pack: &mut SCVersionPack,
+    collect_recipes: bool,
+) -> Result<
+    (
+        MinecraftBiomeManager,
+        usize,
+        MinecraftRuntimeManager,
+        Vec<crate::recipe_source::RecipeSourceFile>,
+        Vec<crate::recipe_source::RecipeSourceError>,
+    ),
+    String,
+> {
+    let biomes = pack.take_biomes();
+    let biomes_len = biomes.len();
+    let mut biome_manager = MinecraftBiomeManager::from_vec(biomes);
+    biome_manager.set_biome_ids(pack.take_biome_ids());
+    biome_manager.build_nbt();
+
+    let mut behavior_packs = pack.take_behavior_packs();
+    behavior_packs.sort_by_key(|(version_a, _)| *version_a);
+
+    let mut recipe_files = Vec::new();
+    let mut recipe_errors = Vec::new();
+    if collect_recipes {
+        let recipe_budgets = crate::recipe_source::RecipeSourceBudgets::default();
+        for (order, (_, bp)) in behavior_packs.iter().enumerate() {
+            let (mut files, mut errors) =
+                crate::recipe_source::read_recipes_from_resource_pack(bp, order, &recipe_budgets);
+            recipe_files.append(&mut files);
+            recipe_errors.append(&mut errors);
+        }
+    }
+
+    let mut runtime_manager = MinecraftRuntimeManager::new(pack.take_runtime_id());
+    for (version, bp) in behavior_packs {
+        trace!("PackLoader >> Version Pack >> Game Version: {}", version);
+        runtime_manager.push_item_map(bp.items);
+        runtime_manager.push_entity_map(bp.entities);
+    }
+
+    let entity_identifiers_dat = pack.take_entity_identifiers();
+    runtime_manager
+        .load_entity_identifiers(entity_identifiers_dat)
+        .map_err(|e| format!("entity_identifiers decode failed: {e}"))?;
+
+    if let Some(creative_items_json) = pack.take_creative_items() {
+        runtime_manager.load_creative_items(creative_items_json);
+    }
+
+    Ok((
+        biome_manager,
+        biomes_len,
+        runtime_manager,
+        recipe_files,
+        recipe_errors,
+    ))
+}
+
+/// 加载版本包：扫描目录并按 `[version_packs]` 选定主包与多协议辅包。
 ///
-/// Loads version packs: scans the directory, picks the pack with the highest
-/// protocol version, and loads biomes, attributes, behavior packs, and more.
+/// Loads version packs: scans manifests, resolves primary and optional auxiliary
+/// protocol packs from `[version_packs]` config, and builds `VersionPackCatalog`.
 fn load_version(world: World) {
     let start = Local::now().timestamp_millis();
-    let Ok(mut current_dir) = env::current_dir() else {
-        error!("{}", t_log!("console.pack.cwd_fail"));
-        return;
+    let vp_config = world
+        .get_resource::<ServerProperties>()
+        .map(|props| props.version_packs.clone())
+        .unwrap_or_else(VersionPacksConfig::default);
+
+    let pack_root = {
+        let configured = std::path::PathBuf::from(&vp_config.directory);
+        if configured.is_absolute() {
+            configured
+        } else {
+            let Ok(mut current_dir) = env::current_dir() else {
+                error!("{}", t_log!("console.pack.cwd_fail"));
+                return;
+            };
+            current_dir.push(configured);
+            current_dir
+        }
     };
-    current_dir.push("version_packs");
-    let packs = {
-        let loader = VersionPackLoader::new(current_dir);
-        loader.get_versions()
-    };
+
+    let loader = VersionPackLoader::new(pack_root);
+    let discovered = loader.scan_manifests();
     let end = Local::now().timestamp_millis();
     info!(
         "{}",
         t_log!(
             "console.version_pack",
-            count = packs.len(),
+            count = discovered.len(),
             ms = end - start
         )
     );
 
-    let Some(mut select_version) = packs.into_iter().max_by(|left, right| {
-        left.manifest
-            .protocol_version
-            .cmp(&right.manifest.protocol_version)
-            .then_with(|| {
-                left.manifest
-                    .minecraft_version
-                    .cmp(&right.manifest.minecraft_version)
-            })
-    }) else {
+    if discovered.is_empty() {
         error!("{}", t!("console.version_pack.not_found"));
         return;
+    }
+
+    let plan = match resolve_pack_plan(&discovered, &vp_config) {
+        Ok(plan) => plan,
+        Err(err) => {
+            error!("VersionPack selection error: {err}");
+            return;
+        }
     };
+    for warning in &plan.warnings {
+        warn!("VersionPack >> {warning}");
+    }
+
+    let primary_entry = plan.primary;
+    let mut select_version = match loader.load_entry(primary_entry, VersionPackLoadMode::AuthoritativeFull) {
+        Ok(pack) => pack,
+        Err(err) => {
+            error!(
+                "VersionPack >> failed to load primary pack `{}`: {err}",
+                primary_entry.label
+            );
+            return;
+        }
+    };
+
     info!(
         "{}",
         t_log!(
@@ -168,86 +259,109 @@ fn load_version(world: World) {
         )
     );
 
-    // Load biomes
-    let start = Local::now().timestamp_millis();
-    let biomes = select_version.take_biomes();
-    let biomes_len = biomes.len();
-    let mut biome_manager = MinecraftBiomeManager::from_vec(biomes);
-    biome_manager.set_biome_ids(select_version.take_biome_ids());
-    biome_manager.build_nbt();
-    let end = Local::now().timestamp_millis();
+    // Load biomes & behavior packs & runtime tables for primary pack
+    let biome_start = Local::now().timestamp_millis();
+    let attributes = select_version.take_attributes();
+    let default_attributes = DefaultEntityAttributes::new(attributes);
+    let plugin_count = select_version.plugins_len();
+
+    let (biome_manager, biomes_len, runtime_manager, recipe_files, recipe_errors) =
+        match extract_biomes_and_runtime(&mut select_version, true) {
+            Ok(data) => data,
+            Err(error) => {
+                error!("{}", t_log!("console.pack.entity_ids_fail", error = error));
+                return;
+            }
+        };
+    let biome_end = Local::now().timestamp_millis();
     info!(
         "{}",
         t_log!(
             "console.version_pack.load_biomes",
             count = biomes_len,
-            ms = end - start
+            ms = biome_end - biome_start
         )
     );
 
-    // Load attributes
-    let attributes = select_version.take_attributes();
-    let default_attributes = DefaultEntityAttributes::new(attributes);
-
-    // Load behavior packs
-    let start = Local::now().timestamp_millis();
-    let mut packs = select_version.take_behavior_packs();
-    packs.sort_by_key(|(version_a, _)| *version_a); // Sort ascending so higher versions overwrite lower ones
-
-    // Recipe sources: read `recipes/**/*.json` from nested behavior-pack zips (excluding `__brarchive/`),
-    // keeping pack identity/path/fingerprint; kind is read from the JSON root key at compile time.
-    let recipe_budgets = crate::recipe_source::RecipeSourceBudgets::default();
-    let mut recipe_files = Vec::new();
-    let mut recipe_errors = Vec::new();
-    for (order, (_, pack)) in packs.iter().enumerate() {
-        let (mut files, mut errors) =
-            crate::recipe_source::read_recipes_from_resource_pack(pack, order, &recipe_budgets);
-        recipe_files.append(&mut files);
-        recipe_errors.append(&mut errors);
-    }
     let recipe_file_count = recipe_files.len();
     let recipe_error_count = recipe_errors.len();
-
-    // Load plugins
-    let plugin_count = select_version.plugins_len();
-    let end = Local::now().timestamp_millis();
     info!(
         "{}",
         t_log!(
             "console.version_pack.load_plugins",
             count = plugin_count,
-            ms = end - start
+            ms = Local::now().timestamp_millis() - biome_end
         )
     );
 
-    let mut runtime_manager = MinecraftRuntimeManager::new(select_version.take_runtime_id());
-    for (version, pack) in packs {
-        trace!("PackLoader >> Version Pack >> Game Version: {}", version);
-        runtime_manager.push_item_map(pack.items);
-        runtime_manager.push_entity_map(pack.entities);
+    // Load auxiliary protocol packs (ProtocolViewOnly: no worldgen/dimensions/plugins/recipes)
+    let mut auxiliary_views = Vec::with_capacity(plan.auxiliary.len());
+    for aux_entry in &plan.auxiliary {
+        match loader.load_entry(aux_entry, VersionPackLoadMode::ProtocolViewOnly) {
+            Ok(mut aux_pack) => match extract_biomes_and_runtime(&mut aux_pack, false) {
+                Ok((aux_biomes, _, mut aux_runtime, _, _)) => {
+                    if let Err(err) = aux_runtime.generate_palette() {
+                        warn!(
+                            "VersionPack >> failed to build palette for `{}` (pv={}): {err}",
+                            aux_entry.label, aux_pack.manifest.protocol_version
+                        );
+                    }
+                    let block_json_bundle = aux_pack.take_block_json_bundle();
+                    let block_palette = aux_pack.take_block_palette();
+                    let block_json_declared = aux_pack.has_declared_block_json();
+                    info!(
+                        "VersionPack >> mounted protocol view `{}` (mc={}, pv={})",
+                        aux_entry.label,
+                        aux_pack.manifest.network_version(),
+                        aux_pack.manifest.protocol_version
+                    );
+                    auxiliary_views.push(ProtocolPackView {
+                        pack_label: aux_entry.label.clone(),
+                        manifest: aux_pack.manifest,
+                        runtime_manager: std::sync::Arc::new(aux_runtime),
+                        biome_manager: std::sync::Arc::new(aux_biomes),
+                        block_json_bundle,
+                        block_palette,
+                        block_json_declared,
+                    });
+                }
+                Err(err) => {
+                    error!(
+                        "VersionPack >> failed to initialize protocol view `{}`: {err}",
+                        aux_entry.label
+                    );
+                    return;
+                }
+            },
+            Err(err) => {
+                error!(
+                    "VersionPack >> failed to load auxiliary pack `{}`: {err}",
+                    aux_entry.label
+                );
+                return;
+            }
+        }
     }
 
-    // Load vanilla entity-identifier NBT (from the entity_identifiers.dat file)
-    // Load the full vanilla entity identifier set from the resource file
-    let entity_identifiers_dat = select_version.take_entity_identifiers();
-    if let Err(error) = runtime_manager.load_entity_identifiers(entity_identifiers_dat) {
-        error!("{}", t_log!("console.pack.entity_ids_fail", error = error));
-        return;
-    }
+    let catalog = VersionPackCatalog {
+        primary_protocol: select_version.manifest.protocol_version,
+        primary_declared_protocols: select_version.manifest.declared_protocols(),
+        primary_pack_label: primary_entry.label.clone(),
+        primary_manifest: Some(select_version.manifest.clone()),
+        motd_protocol: plan.motd_protocol,
+        auxiliary_packs: auxiliary_views,
+        protocol_aliases: plan.protocol_aliases,
+    };
 
-    // Load the vanilla creative-item table (from creative_items.json, Kaooot format, optional)
-    if let Some(creative_items_json) = select_version.take_creative_items() {
-        runtime_manager.load_creative_items(creative_items_json);
-    }
-
-    let end = Local::now().timestamp_millis();
+    let total_end = Local::now().timestamp_millis();
     info!(
         "{}",
-        t_log!("console.version_pack.load_pack", ms = end - start)
+        t_log!("console.version_pack.load_pack", ms = total_end - start)
     );
 
     world
         .insert_resource(select_version)
+        .insert_resource(catalog)
         .insert_resource(runtime_manager)
         .insert_resource(biome_manager)
         .insert_resource(default_attributes)
@@ -309,6 +423,19 @@ fn load_pack(world: World, mut runtime_manager: ResMut<MinecraftRuntimeManager>)
 
     runtime_manager.push_entity_map(manager.get_entities());
     runtime_manager.push_item_map(manager.get_items());
+    if let Some(mut catalog) = world.get_resource_mut::<VersionPackCatalog>() {
+        for aux in &mut catalog.auxiliary_packs {
+            let aux_rm = std::sync::Arc::make_mut(&mut aux.runtime_manager);
+            aux_rm.push_entity_map(manager.get_entities());
+            aux_rm.push_item_map(manager.get_items());
+            if let Err(error) = aux_rm.generate_palette() {
+                warn!(
+                    "VersionPack >> auxiliary palette build failed ({}): {error}",
+                    aux.pack_label
+                );
+            }
+        }
+    }
     // Parsed tables are merged into the runtime registry: the manager keeps only manifest + zip bytes
     // (for client download), releasing the duplicate entities/items copies.
     manager.clear_parsed_content();

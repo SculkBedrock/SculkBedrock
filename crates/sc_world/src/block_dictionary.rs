@@ -471,6 +471,17 @@ impl BlockStateDictionary {
             .is_some_and(|e| fallback_waterloggable_name(&e.name))
     }
 
+    /// 导出字典中所有已记录的 `(哈希, 条目)` 对（供跨协议方块状态对比用）。
+    pub fn all_state_entries(&self) -> Vec<(u32, Arc<BlockStateEntry>)> {
+        let Ok(entries) = self.entries.read() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .map(|(hash, entry)| (*hash, entry.clone()))
+            .collect()
+    }
+
     /// 已注册条目数。
     ///
     /// Number of registered entries.

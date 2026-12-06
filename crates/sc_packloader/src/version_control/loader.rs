@@ -266,6 +266,92 @@ impl Error for VersionPackLoaderError {
 }
 
 
+/// 版本包加载模式：主包全量加载 vs 辅协议包仅加载网络协议视图。
+///
+/// Version pack loading mode: full authoritative load for the primary pack vs
+/// lightweight protocol-view load for auxiliary protocol packs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionPackLoadMode {
+    /// 主版本包：全量加载世界生成、维度、标签、属性、插件与方块/物品表。
+    ///
+    /// Authoritative full load: worldgen, dimensions, tags, attributes, plugins, blocks, items.
+    AuthoritativeFull,
+    /// 辅协议版本包：仅加载网络协议下发与 ID 对齐所需数据（跳过地形/维度/插件）。
+    ///
+    /// Protocol-only load: skips worldgen, dimensions, plugins, attributes, and gameplay tags.
+    ProtocolViewOnly,
+}
+
+/// 扫描 `version_packs/` 时发现的候选版本包元数据（仅读取 manifest.json）。
+///
+/// Candidate version pack metadata discovered by scanning `version_packs/`
+/// (reads only `manifest.json`).
+#[derive(Clone, Debug)]
+pub struct DiscoveredVersionPack {
+    /// 版本包磁盘路径（目录或 `.zip`/`.scver` 文件）。
+    pub path: PathBuf,
+    /// 是否为目录形式。
+    pub is_dir: bool,
+    /// 展示用标签（目录/文件名）。
+    pub label: String,
+    /// 用于配置匹配的别名列表（目录名、去扩展名、manifest 名称、`name@version` 等）。
+    pub aliases: Vec<String>,
+    /// 解析后的清单元数据。
+    pub manifest: SCVersionPackManifest,
+}
+
+impl DiscoveredVersionPack {
+    fn from_path_and_manifest(
+        path: PathBuf,
+        is_dir: bool,
+        manifest: SCVersionPackManifest,
+    ) -> Self {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&file_name)
+            .to_string();
+        let mut aliases = Vec::new();
+        let mut push_alias = |value: String| {
+            if !value.is_empty() && !aliases.contains(&value) {
+                aliases.push(value);
+            }
+        };
+        push_alias(file_name.clone());
+        push_alias(stem);
+        push_alias(manifest.name.clone());
+        push_alias(format!("{}@{}", manifest.name, manifest.minecraft_version));
+        push_alias(format!("{}-{}", manifest.name, manifest.minecraft_version));
+        push_alias(format!("pv:{}", manifest.protocol_version));
+        Self {
+            path,
+            is_dir,
+            label: if file_name.is_empty() {
+                manifest.name.clone()
+            } else {
+                file_name
+            },
+            aliases,
+            manifest,
+        }
+    }
+
+    /// 检查给定配置选择器是否命中该版本包（优先精确匹配，其次大小写不敏感）。
+    pub fn matches_selector(&self, selector: &str) -> bool {
+        let trimmed = selector.trim();
+        !trimmed.is_empty()
+            && self
+                .aliases
+                .iter()
+                .any(|alias| alias == trimmed || alias.eq_ignore_ascii_case(trimmed))
+    }
+}
+
 /// 版本包加载器：扫描版本包目录。
 ///
 /// Version pack loader: scans the version pack directory.
@@ -288,15 +374,52 @@ impl VersionPackLoader {
         }
     }
 
-    /// 扫描目录中的全部版本包并解析。
-    ///
-    /// Scans the directory for all version packs and parses them.
-    ///
-    /// 无效或损坏的版本包会被跳过并记录告警，不会中断整体扫描。
-    pub fn get_versions(&self) -> Vec<SCVersionPack> {
-        let mut versions = Vec::new();
-        let cache_dir = self.dir_path.join(".scdb");
-        scdb::clear_stale_cache(&cache_dir);
+    fn open_pack_source(path: &Path, is_dir: bool, cache_dir: &Path) -> Option<PackSource> {
+        if is_dir {
+            return Some(PackSource::from_dir(path.to_path_buf()));
+        }
+        let compiled_path = match scdb::load_or_compile_path(path, cache_dir) {
+            Ok(compiled_path) => compiled_path,
+            Err(error) => {
+                log::warn!(
+                    "{}",
+                    t_log!(
+                        "console.pack.unreadable",
+                        path = path.display(),
+                        error = error
+                    )
+                );
+                return None;
+            }
+        };
+        let bytes = match fs::read(&compiled_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::warn!(
+                    "{}",
+                    t_log!(
+                        "console.pack.compiled_open_fail",
+                        path = compiled_path.display(),
+                        error = error
+                    )
+                );
+                return None;
+            }
+        };
+        match PackSource::from_bytes(bytes) {
+            Ok(pack) => Some(pack),
+            Err(error) => {
+                log::warn!(
+                    "{}",
+                    t_log!("console.pack.invalid", path = path.display(), error = error)
+                );
+                None
+            }
+        }
+    }
+
+    fn scan_candidate_paths(&self) -> Vec<(PathBuf, bool)> {
+        let mut out = Vec::new();
         let read_dir = match fs::read_dir(&self.dir_path) {
             Ok(read_dir) => read_dir,
             Err(error) => {
@@ -308,7 +431,7 @@ impl VersionPackLoader {
                         error = error
                     )
                 );
-                return versions;
+                return out;
             }
         };
         for entry in read_dir {
@@ -341,9 +464,6 @@ impl VersionPackLoader {
                     continue;
                 }
             };
-            let extension = get_extension(&path);
-            // Directory packs (extracted layout, must hold manifest.json);
-            // dot-dirs (`.scdb` cache) are never packs.
             if metadata.is_dir() {
                 if path
                     .file_name()
@@ -352,60 +472,83 @@ impl VersionPackLoader {
                 {
                     continue;
                 }
-                if !path.join("manifest.json").is_file() {
-                    continue;
-                }
-                let mut pack = PackSource::from_dir(path.clone());
-                match ZippedVersionPack::get_version(&mut pack) {
-                    Ok(version) => versions.push(version),
-                    Err(error) => {
-                        log::warn!("skipping invalid version pack {}: {error}", path.display())
-                    }
+                if path.join("manifest.json").is_file() {
+                    out.push((path, true));
                 }
                 continue;
             }
-            if !metadata.is_file() || (extension != "zip" && extension != "scver") {
-                continue;
+            let extension = get_extension(&path);
+            if metadata.is_file() && (extension == "zip" || extension == "scver") {
+                out.push((path, false));
             }
-            let compiled_path = match scdb::load_or_compile_path(&path, &cache_dir) {
-                Ok(compiled_path) => compiled_path,
-                Err(error) => {
-                    log::warn!(
-                        "{}",
-                        t_log!(
-                            "console.pack.unreadable",
-                            path = path.display(),
-                            error = error
-                        )
-                    );
-                    continue;
-                }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// 轻量扫描目录中全部版本包的 `manifest.json`，不解析数据段（确定性排序）。
+    ///
+    /// Scans all valid version packs in the directory by reading only `manifest.json`
+    /// in deterministic path order.
+    pub fn scan_manifests(&self) -> Vec<DiscoveredVersionPack> {
+        let cache_dir = self.dir_path.join(".scdb");
+        scdb::clear_stale_cache(&cache_dir);
+        let mut discovered = Vec::new();
+        for (path, is_dir) in self.scan_candidate_paths() {
+            let Some(mut pack) = Self::open_pack_source(&path, is_dir, &cache_dir) else {
+                continue;
             };
-            let bytes = match fs::read(&compiled_path) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    log::warn!(
-                        "{}",
-                        t_log!(
-                            "console.pack.compiled_open_fail",
-                            path = compiled_path.display(),
-                            error = error
-                        )
-                    );
-                    continue;
+            match ZippedVersionPack::get_manifest(&mut pack) {
+                Ok(manifest) => {
+                    discovered.push(DiscoveredVersionPack::from_path_and_manifest(
+                        path, is_dir, manifest,
+                    ));
                 }
-            };
-            let mut pack = match PackSource::from_bytes(bytes) {
-                Ok(pack) => pack,
                 Err(error) => {
-                    log::warn!(
-                        "{}",
-                        t_log!("console.pack.invalid", path = path.display(), error = error)
-                    );
-                    continue;
+                    log::warn!("skipping invalid version pack {}: {error}", path.display());
                 }
+            }
+        }
+        discovered
+    }
+
+    /// 按指定加载模式装载单个已发现的版本包。
+    ///
+    /// Loads a single discovered version pack using the specified [`VersionPackLoadMode`].
+    pub fn load_entry(
+        &self,
+        entry: &DiscoveredVersionPack,
+        mode: VersionPackLoadMode,
+    ) -> Result<SCVersionPack, VersionPackLoaderError> {
+        let cache_dir = self.dir_path.join(".scdb");
+        let mut pack = Self::open_pack_source(&entry.path, entry.is_dir, &cache_dir).ok_or_else(
+            || {
+                VersionPackLoaderError::deserialization_error(format!(
+                    "failed to open version pack {}",
+                    entry.path.display()
+                ))
+            },
+        )?;
+        ZippedVersionPack::get_version_with_mode(&mut pack, mode)
+    }
+
+    /// 扫描目录中的全部版本包并完整解析。
+    ///
+    /// Scans the directory for all version packs and parses them.
+    ///
+    /// 无效或损坏的版本包会被跳过并记录告警，不会中断整体扫描。
+    pub fn get_versions(&self) -> Vec<SCVersionPack> {
+        let mut versions = Vec::new();
+        let cache_dir = self.dir_path.join(".scdb");
+        scdb::clear_stale_cache(&cache_dir);
+        for (path, is_dir) in self.scan_candidate_paths() {
+            let Some(mut pack) = Self::open_pack_source(&path, is_dir, &cache_dir) else {
+                continue;
             };
-            match ZippedVersionPack::get_version(&mut pack) {
+            match ZippedVersionPack::get_version_with_mode(
+                &mut pack,
+                VersionPackLoadMode::AuthoritativeFull,
+            ) {
                 Ok(version) => versions.push(version),
                 Err(error) => {
                     log::warn!("skipping invalid version pack {}: {error}", path.display())
@@ -1147,25 +1290,61 @@ impl ZippedVersionPack {
     /// # Errors
     /// 必需段缺失、解析失败或清单声明的 `block_data` 加载失败时返回错误。
     pub fn get_version(pack: &mut PackSource) -> Result<SCVersionPack, VersionPackLoaderError> {
+        Self::get_version_with_mode(pack, VersionPackLoadMode::AuthoritativeFull)
+    }
+
+    /// 按加载模式解析版本包：`ProtocolViewOnly` 跳过地形生成、维度、属性与插件。
+    ///
+    /// Parses a version pack in the requested [`VersionPackLoadMode`].
+    pub fn get_version_with_mode(
+        pack: &mut PackSource,
+        mode: VersionPackLoadMode,
+    ) -> Result<SCVersionPack, VersionPackLoaderError> {
         let manifest = Self::get_manifest(pack)?;
         let mut behavior_packs = Self::get_behavior_packs(pack);
         let runtime_id = Self::get_runtime_id(pack)?;
         let biomes = Self::get_biomes(pack)?;
         let biome_ids = Self::get_biome_ids(pack);
-        let block_tags = Self::get_block_tags(pack);
-        let recipe_groups = Self::get_recipe_groups(pack);
-        let biome_features = Self::get_biome_features(pack);
-        let attributes = Self::get_attributes(pack)?;
-        let plugins = Self::get_plugins(pack);
         let entity_identifiers = Self::get_entity_identifiers(pack)?;
-        let block_palette = Self::get_block_palette(pack);
         let creative_items = Self::get_creative_items(pack);
-        let worldgen = Self::get_worldgen_with_behavior_packs(pack, &mut behavior_packs);
-        let dimensions = Self::get_dimensions_with_behavior_packs(
-            pack,
-            &manifest.name,
-            &mut behavior_packs,
-        );
+        let block_palette = Self::get_block_palette(pack);
+
+        let full = mode == VersionPackLoadMode::AuthoritativeFull;
+        let block_tags = if full {
+            Self::get_block_tags(pack)
+        } else {
+            HashMap::new()
+        };
+        let recipe_groups = if full {
+            Self::get_recipe_groups(pack)
+        } else {
+            HashMap::new()
+        };
+        let biome_features = if full {
+            Self::get_biome_features(pack)
+        } else {
+            Default::default()
+        };
+        let attributes = if full {
+            Self::get_attributes(pack)?
+        } else {
+            HashMap::new()
+        };
+        let plugins = if full {
+            Self::get_plugins(pack)
+        } else {
+            Vec::new()
+        };
+        let worldgen = if full {
+            Self::get_worldgen_with_behavior_packs(pack, &mut behavior_packs)
+        } else {
+            WorldgenDataBundle::default()
+        };
+        let dimensions = if full {
+            Self::get_dimensions_with_behavior_packs(pack, &manifest.name, &mut behavior_packs)
+        } else {
+            Default::default()
+        };
         // New block bundle: only loaded when the manifest declares `block_data`; any failure after declaration
         // returns Err directly (the whole pack is skipped; no fallback to the legacy format).
         let pack_id = manifest.name.clone();

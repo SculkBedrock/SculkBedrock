@@ -1224,24 +1224,36 @@ fn bind_worldgen(
 /// After release `SCVersionPack` keeps only the manifest and taken-empty
 /// tables, cutting resident memory by several MB (worldgen JSON bundle plus
 /// 17k-state palette bytes).
-fn release_version_pack_bulk_data(mut version_pack: ResMut<SCVersionPack>) {
-    let block_tags = version_pack.take_block_tags();
-    let biome_features = version_pack.take_biome_features();
-    let block_palette = version_pack.take_block_palette();
+fn release_version_pack_bulk_data(world: World) {
+    let (tag_count, tag_members, mut bytes, biome_features, block_palette) = {
+        let Some(mut version_pack) = world.get_resource_mut::<SCVersionPack>() else {
+            return;
+        };
+        let block_tags = version_pack.take_block_tags();
+        let biome_features = version_pack.take_biome_features();
+        let block_palette = version_pack.take_block_palette();
 
-    let mut bytes = 0usize;
-    let tag_count = block_tags.len();
-    let mut tag_members = 0usize;
-    for members in block_tags.values() {
-        tag_members += members.len();
-        bytes += members.iter().map(String::len).sum::<usize>();
-    }
-    if let Some(palette) = block_palette.as_deref() {
-        bytes += palette.len();
-    }
-    drop(block_tags);
+        let tag_count = block_tags.len();
+        let mut tag_members = 0usize;
+        let mut bytes = 0usize;
+        for members in block_tags.values() {
+            tag_members += members.len();
+            bytes += members.iter().map(String::len).sum::<usize>();
+        }
+        if let Some(palette) = block_palette.as_deref() {
+            bytes += palette.len();
+        }
+        drop(block_tags);
+        (tag_count, tag_members, bytes, biome_features, block_palette)
+    };
     drop(biome_features);
     drop(block_palette);
+
+    if let Some(mut catalog) =
+        world.get_resource_mut::<sc_packloader::version_control::manager::VersionPackCatalog>()
+    {
+        bytes = bytes.saturating_add(catalog.release_bulk_data());
+    }
 
     log::debug!(
         "version pack load-time data released: block_tags {tag_count} tags ({tag_members} members) / biome_features cleared / block_palette freed (~{}KB)",

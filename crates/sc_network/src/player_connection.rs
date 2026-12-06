@@ -445,6 +445,7 @@ pub struct PlayerConnection {
     encoder: Arc<RwLock<PackerEncoder>>,
     decoder: Arc<RwLock<PackerDecoder>>,
     protocol_version: Arc<AtomicU32>,
+    protocol_profile: Arc<RwLock<Option<Arc<crate::protocol_profile::ProtocolProfile>>>>,
     chunk_radius: Arc<AtomicU32>,
     status: Arc<RwLock<PlayerConnectionStatus>>,
     data: Arc<RwLock<PlayerConnectionData>>,
@@ -657,6 +658,7 @@ impl PlayerConnection {
             encoder: Arc::new(RwLock::new(PackerEncoder::new())),
             decoder: Arc::new(RwLock::new(PackerDecoder::new())),
             protocol_version: Arc::new(AtomicU32::new(0)),
+            protocol_profile: Arc::new(RwLock::new(None)),
             chunk_radius: Arc::new(AtomicU32::new(0)),
             status: Arc::new(RwLock::new(PlayerConnectionStatus::None)),
             data: Arc::new(RwLock::new(PlayerConnectionData::new())),
@@ -784,7 +786,7 @@ impl PlayerConnection {
         // the lock is released at the end of the block and never held across await.
         let batch = {
             let mut cipher = self.recv_cipher.write();
-            crate::protocol::version::with_protocol_version(self.get_protocol_version(), || {
+            self.with_codec_context(|| {
                 self.decoder
                     .read()
                     .decode(packet_data, cipher.as_mut())
@@ -1039,7 +1041,7 @@ impl PlayerConnection {
         }
         crate::packet::dump::record_batch("out", Some(self.entity), "minecraft", &batch);
         let plain =
-            crate::protocol::version::with_protocol_version(self.get_protocol_version(), || {
+            self.with_codec_context(|| {
                 self.encoder
                     .read()
                     .prepare(batch)
@@ -1165,7 +1167,7 @@ impl PlayerConnection {
         // Compression + encryption is a synchronous CPU critical section: the
         // lock is released at the end of the block and never held across await.
         let plain =
-            crate::protocol::version::with_protocol_version(self.get_protocol_version(), || {
+            self.with_codec_context(|| {
                 self.encoder
                     .read()
                     .prepare(packet)
@@ -1288,6 +1290,50 @@ impl PlayerConnection {
         self.protocol_version.load(Ordering::Relaxed)
     }
 
+    pub fn set_protocol_profile(&self, profile: Arc<crate::protocol_profile::ProtocolProfile>) {
+        *self.protocol_profile.write() = Some(profile);
+    }
+
+    pub fn protocol_profile(&self) -> Option<Arc<crate::protocol_profile::ProtocolProfile>> {
+        self.protocol_profile.read().clone()
+    }
+
+    /// 获取线格式编解码所用的协议版本（若版本包清单覆盖了 `codec_protocol_version` 则用其值，否则用连接协议号）。
+    pub fn wire_codec_version(&self) -> u32 {
+        if let Some(profile) = self.protocol_profile() {
+            if profile.codec_protocol_version != profile.protocol_version {
+                return profile.codec_protocol_version;
+            }
+        }
+        self.get_protocol_version()
+    }
+
+    /// 获取本连接对应版本包的盾牌物品运行时 ID。
+    pub fn shield_runtime_id(&self) -> Option<u16> {
+        self.protocol_profile()
+            .and_then(|profile| (profile.shield_runtime_id != u16::MAX).then_some(profile.shield_runtime_id))
+    }
+
+    /// 在本连接的编解码上下文中执行同步闭包包（绑定线协议版本与连接专属盾牌 ID）。
+    pub fn with_codec_context<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::protocol::version::with_protocol_codec_context(
+            self.wire_codec_version(),
+            self.shield_runtime_id(),
+            f,
+        )
+    }
+
+    /// 将客户端入站物品运行时 ID 翻译为主包权威物品 ID（未绑定档案的测试直通；已知档案中未知物品返回 `None`）。
+    pub fn translate_item_inbound(&self, client_runtime_id: u16) -> Option<u16> {
+        if let Some(profile) = self.protocol_profile() {
+            profile
+                .item_translator
+                .inbound_runtime_id(client_runtime_id)
+        } else {
+            Some(client_runtime_id)
+        }
+    }
+
     pub fn set_chunk_radius(&self, radius: i32) {
         self.chunk_radius
             .store(radius.max(0) as u32, Ordering::Relaxed);
@@ -1356,9 +1402,10 @@ impl PlayerConnection {
         // Clear player data (skin, username, etc.)
         *self.data.write() = PlayerConnectionData::new();
 
-        // Clear encryption state
+        // Clear encryption & profile references
         *self.send_cipher.write() = None;
         *self.recv_cipher.write() = None;
+        *self.protocol_profile.write() = None;
     }
 }
 

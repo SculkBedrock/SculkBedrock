@@ -94,6 +94,11 @@ impl MinecraftBiomeManager {
         })
     }
 
+    /// 返回全部 `(生物群系标识名, 网络 id)` 对，用于跨版本群系 ID 翻译表构建。
+    pub fn id_entries(&self) -> Vec<(&str, i16)> {
+        self.ids.iter().map(|(k, v)| (k.as_str(), *v)).collect()
+    }
+
     /// 遍历全部已加载生物群系（按注册表顺序，用于构建 BiomeDefinitionList）。
     ///
     /// Iterate all loaded biomes (used to build BiomeDefinitionList, in biome registry order).

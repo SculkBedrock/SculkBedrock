@@ -760,9 +760,9 @@ impl ChunkView {
     }
 }
 
-/// 载荷缓存的世界隔离键。
+/// 载荷缓存的世界+协议隔离键。
 ///
-/// World isolation key for the payload cache.
+/// World and wire-profile isolation key for the payload cache.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ChunkCacheKey {
     /// 所属世界 id。
@@ -773,17 +773,40 @@ pub struct ChunkCacheKey {
     ///
     /// Chunk coordinate key.
     pub chunk: ChunkKey,
+    /// 线路编码协议档案（同区块多协议并存时不互相驱逐）。
+    ///
+    /// Wire protocol profile id (keeps multi-protocol entries isolated).
+    pub wire_profile: u32,
 }
 
 impl ChunkCacheKey {
-    /// 由世界 id + 区块键构造隔离键。
+    /// 由世界 id + 区块键构造默认隔离键（`wire_profile = 0`）。
     ///
-    /// Builds an isolation key from a world id and a chunk key.
+    /// Builds an isolation key from a world id and a chunk key (`wire_profile = 0`).
     ///
     /// - `world_id`: 所属世界 id
     /// - `chunk`: 区块坐标键
     pub fn new(world_id: MinecraftWorldId, chunk: ChunkKey) -> Self {
-        Self { world_id, chunk }
+        Self {
+            world_id,
+            chunk,
+            wire_profile: 0,
+        }
+    }
+
+    /// 由世界 id + 区块键 + 协议档案构造隔离键。
+    ///
+    /// Builds an isolation key for a specific wire protocol profile.
+    pub fn for_profile(
+        world_id: MinecraftWorldId,
+        chunk: ChunkKey,
+        wire_profile: u32,
+    ) -> Self {
+        Self {
+            world_id,
+            chunk,
+            wire_profile,
+        }
     }
 }
 
@@ -1006,6 +1029,25 @@ impl LevelChunkCache {
         self.compact_order_if_needed();
     }
 
+    /// 使指定世界+区块在所有协议档案下的缓存条目全部失效。
+    ///
+    /// Invalidates cached entries for a `(world_id, chunk)` across all wire profiles.
+    pub fn invalidate_chunk(&mut self, world_id: &MinecraftWorldId, chunk: ChunkKey) {
+        let keys: Vec<ChunkCacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| &k.world_id == world_id && k.chunk == chunk)
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            self.remove_entry(&key);
+        }
+        self.compact_order_if_needed();
+    }
+
     /// 清空整个缓存。
     ///
     /// Clears the whole cache.
@@ -1129,8 +1171,28 @@ mod tests {
                 wire_profile: 2168,
             },
         );
-        assert!(cache.get(&ChunkCacheKey::new(world_a, chunk)).is_some());
+        assert!(cache.get(&ChunkCacheKey::new(world_a.clone(), chunk)).is_some());
         assert!(cache.get(&ChunkCacheKey::new(world_b, chunk)).is_none());
+
+        cache.insert(
+            ChunkCacheKey::for_profile(world_a.clone(), chunk, 2193),
+            CachedChunk {
+                payload: Arc::new(vec![4, 5]),
+                subchunk_count: 24,
+                generation: 7,
+                incarnation: 1,
+                wire_profile: 2193,
+            },
+        );
+        assert!(cache.get(&ChunkCacheKey::new(world_a.clone(), chunk)).is_some());
+        assert!(cache
+            .get(&ChunkCacheKey::for_profile(world_a.clone(), chunk, 2193))
+            .is_some());
+        cache.invalidate_chunk(&world_a, chunk);
+        assert!(cache.get(&ChunkCacheKey::new(world_a.clone(), chunk)).is_none());
+        assert!(cache
+            .get(&ChunkCacheKey::for_profile(world_a, chunk, 2193))
+            .is_none());
     }
 
     #[test]

@@ -61,7 +61,9 @@ pub use columns::{
     BlockColumnSpec, BlockJsonSnapshot, IndependentColumns, StateCompileCtx, StateCompiledRow,
     compile_independent_columns,
 };
-pub use compile::compile_bundle;
+pub use compile::{
+    compile_bundle, extract_bundle_hash_summary, extract_palette_hash_summary, BlockHashSummary,
+};
 pub use hazard::{
     HazardCompiled, HazardDamageCompiled, HazardFreezeCompiled, HazardIgniteCompiled,
 };

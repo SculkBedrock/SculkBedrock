@@ -6,6 +6,7 @@ pub mod packet;
 pub mod packet_hooks;
 pub mod player_connection;
 pub mod protocol;
+pub mod protocol_profile;
 pub mod utils;
 
 use crate::chunk_encoder::ChunkEncodeExecutor;
@@ -60,25 +61,52 @@ impl Plugin for SCNetworkPlugin {
             .add_plugins(SCPlayerHandlerPlugin)
             .add_plugins(SCInteractionHandlerPlugin)
             .add_plugins(SCCraftingHandlerPlugin)
-            // init_network needs SCVersionPack, inserted in SCPreLoad,
-            // so this must run in SCLoad or later.
-            .add_systems(SCLoad, (init_network, init_protocol))
+            // 需读取 `SCPreLoad` / `SCLoad` 构建好的主版本包与多协议目录，
+            // 先初始化多协议视图再初始化编码器与 MOTD，保证顺序确定。
+            .add_systems(SCLoad, init_protocol_and_network)
             .add_systems(SCPostLoad, init_listener)
             .add_systems(Last, shutdown_chunk_encoder);
     }
 }
 
-fn init_network(
-    world: World,
-    server_properties: Res<ServerProperties>,
-    version_pack: Res<SCVersionPack>,
-) {
-    let protocol_version = version_pack.manifest.protocol_version;
-    let minecraft_version = version_pack.manifest.network_version().to_string();
-    let encoder = match ChunkEncodeExecutor::new(
-        ChunkEncodeExecutor::default_worker_count(),
-        protocol_version,
-    ) {
+fn init_protocol_and_network(world: World) {
+    init_protocol(&world);
+    init_network(&world);
+}
+
+fn init_network(world: &World) {
+    let Some(server_properties) = world.get_resource::<ServerProperties>() else {
+        return;
+    };
+    let registry = world
+        .get_resource::<protocol_profile::ProtocolProfileRegistry>()
+        .map(|r| (*r).clone());
+    let (protocol_version, minecraft_version) = registry
+        .as_ref()
+        .and_then(|reg| {
+            reg.motd_profile()
+                .map(|p| (reg.motd_protocol(), p.minecraft_network_version.clone()))
+        })
+        .or_else(|| {
+            world.get_resource::<SCVersionPack>().map(|vp| {
+                (
+                    vp.manifest.protocol_version,
+                    vp.manifest.network_version().to_string(),
+                )
+            })
+        })
+        .unwrap_or((0, "unknown".to_string()));
+
+    let encoder = if let Some(reg) = registry {
+        ChunkEncodeExecutor::new_with_registry(
+            ChunkEncodeExecutor::default_worker_count(),
+            Arc::new(reg),
+            protocol_version,
+        )
+    } else {
+        ChunkEncodeExecutor::new(ChunkEncodeExecutor::default_worker_count(), protocol_version)
+    };
+    let encoder = match encoder {
         Ok(encoder) => encoder,
         Err(error) => {
             log::error!(
@@ -125,8 +153,19 @@ fn shutdown_chunk_encoder(world: World, mut reader: EventReader<SCExit>) {
     }
 }
 
-pub(crate) fn init_protocol(version_pack: Res<SCVersionPack>) {
-    let minecraft_network_version = version_pack.manifest.network_version().to_string();
+pub(crate) fn init_protocol(world: &World) {
+    let Some(version_pack) = world.get_resource::<SCVersionPack>() else {
+        return;
+    };
+    let Some(registry) = protocol_profile::ProtocolProfileRegistry::build_from_world(world) else {
+        return;
+    };
+
+    let active_protocols = registry.active_protocols().to_vec();
+    let minecraft_network_version = registry
+        .motd_profile()
+        .map(|p| p.minecraft_network_version.clone())
+        .unwrap_or_else(|| version_pack.manifest.network_version().to_string());
     let minecraft_version = match MinecraftVersion::from_str(&minecraft_network_version) {
         Ok(version) => version,
         Err(error) => {
@@ -141,10 +180,18 @@ pub(crate) fn init_protocol(version_pack: Res<SCVersionPack>) {
             return;
         }
     };
+
+    info!(
+        "ProtocolProfileRegistry >> active protocols={:?}, primary={} ({}), motd={}",
+        active_protocols,
+        registry.primary_protocol(),
+        version_pack.manifest.name,
+        registry.motd_protocol()
+    );
+    world.insert_resource(registry);
+
     if let Err(existing) = ProtocolInfo::new_global(
-        MinecraftProtocolVersions::from_vec(
-            crate::protocol::version::SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
-        ),
+        MinecraftProtocolVersions::from_vec(active_protocols),
         MinecraftVersions::single(minecraft_version),
         minecraft_network_version,
     ) {

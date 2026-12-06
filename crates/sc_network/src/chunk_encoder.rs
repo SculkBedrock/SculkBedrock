@@ -26,6 +26,7 @@ use sc_world::storage::ChunkColumn;
 use tokio::sync::watch;
 
 use crate::protocol::server::chunk::LevelChunk;
+use crate::protocol_profile::ProtocolProfileRegistry;
 
 const JOB_QUEUE_CAPACITY: usize = 1024;
 const MAX_WAITERS_PER_KEY: usize = 64;
@@ -366,11 +367,28 @@ impl Drop for ChunkEncodeTicket {
 #[derive(Resource, Clone)]
 pub struct ChunkEncodeExecutor {
     inner: Arc<ExecutorInner>,
-    wire_profile: u32,
+    #[allow(dead_code)]
+    default_wire_profile: u32,
 }
 
 impl ChunkEncodeExecutor {
     pub fn new(worker_count: usize, wire_profile: u32) -> io::Result<Self> {
+        Self::spawn_workers(worker_count, None, wire_profile)
+    }
+
+    pub fn new_with_registry(
+        worker_count: usize,
+        registry: Arc<ProtocolProfileRegistry>,
+        default_wire_profile: u32,
+    ) -> io::Result<Self> {
+        Self::spawn_workers(worker_count, Some(registry), default_wire_profile)
+    }
+
+    fn spawn_workers(
+        worker_count: usize,
+        registry: Option<Arc<ProtocolProfileRegistry>>,
+        default_wire_profile: u32,
+    ) -> io::Result<Self> {
         let worker_count = worker_count.clamp(2, 8);
         let (tx, rx) = mpsc::sync_channel::<EncodeJob>(JOB_QUEUE_CAPACITY);
         let receiver = Arc::new(Mutex::new(rx));
@@ -379,9 +397,10 @@ impl ChunkEncodeExecutor {
         for index in 0..worker_count {
             let receiver = receiver.clone();
             let inflight = inflight.clone();
+            let registry = registry.clone();
             let worker = match thread::Builder::new()
                 .name(format!("sc-chunk-encoder-{index}"))
-                .spawn(move || worker_loop(receiver, inflight))
+                .spawn(move || worker_loop(receiver, inflight, registry))
             {
                 Ok(worker) => worker,
                 Err(error) => {
@@ -400,7 +419,7 @@ impl ChunkEncodeExecutor {
                 inflight,
                 workers: Mutex::new(Some(workers)),
             }),
-            wire_profile,
+            default_wire_profile,
         })
     }
 
@@ -411,16 +430,26 @@ impl ChunkEncodeExecutor {
         (parallelism / 2).clamp(2, 8)
     }
 
+    #[cfg(test)]
     pub fn try_submit(
         &self,
         cache_key: ChunkCacheKey,
         column: Arc<ChunkColumn>,
     ) -> Result<ChunkEncodeTicket, ChunkEncodeSubmitError> {
+        self.try_submit_for_profile(cache_key, column, self.default_wire_profile)
+    }
+
+    pub fn try_submit_for_profile(
+        &self,
+        cache_key: ChunkCacheKey,
+        column: Arc<ChunkColumn>,
+        wire_profile: u32,
+    ) -> Result<ChunkEncodeTicket, ChunkEncodeSubmitError> {
         let key = EncodeKey {
             cache_key,
             generation: column.generation(),
             incarnation: column.incarnation(),
-            wire_profile: self.wire_profile,
+            wire_profile,
             generator_fingerprint: column.generator_fingerprint(),
         };
         let mut inflight = self.inner.inflight.lock();
@@ -487,7 +516,11 @@ impl ChunkEncodeExecutor {
     }
 }
 
-fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<EncodeJob>>>, inflight: Arc<Mutex<InflightMap>>) {
+fn worker_loop(
+    receiver: Arc<Mutex<mpsc::Receiver<EncodeJob>>>,
+    inflight: Arc<Mutex<InflightMap>>,
+    registry: Option<Arc<ProtocolProfileRegistry>>,
+) {
     loop {
         let job = {
             let guard = receiver.lock();
@@ -517,7 +550,7 @@ fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<EncodeJob>>>, inflight: Arc<Mu
             continue;
         }
 
-        let result = match catch_unwind(AssertUnwindSafe(|| encode(&job))) {
+        let result = match catch_unwind(AssertUnwindSafe(|| encode(&job, registry.as_deref()))) {
             Ok(result) => result,
             Err(payload) => Err(ChunkEncodeError::worker_panicked(panic_message(
                 payload.as_ref(),
@@ -527,7 +560,10 @@ fn worker_loop(receiver: Arc<Mutex<mpsc::Receiver<EncodeJob>>>, inflight: Arc<Mu
     }
 }
 
-fn encode(job: &EncodeJob) -> Result<Arc<CachedChunk>, ChunkEncodeError> {
+fn encode(
+    job: &EncodeJob,
+    registry: Option<&ProtocolProfileRegistry>,
+) -> Result<Arc<CachedChunk>, ChunkEncodeError> {
     if !job.column.is_ready() || job.column.generator_fingerprint() != job.key.generator_fingerprint {
         return Err(ChunkEncodeError::stale_generation(
             "column is not ready or generator fingerprint mismatch during encoding".into(),
@@ -540,8 +576,28 @@ fn encode(job: &EncodeJob) -> Result<Arc<CachedChunk>, ChunkEncodeError> {
             "chunk changed during encoding".into(),
         ));
     }
-    let packet = LevelChunk::from_chunk(&chunk)
-        .map_err(|error| ChunkEncodeError::invalid_block_mapping(error.to_string()))?;
+    let packet = if let Some(profile) = registry.and_then(|reg| reg.resolve(job.key.wire_profile)) {
+        crate::protocol::version::with_protocol_codec_context(
+            if profile.codec_protocol_version != profile.protocol_version {
+                profile.codec_protocol_version
+            } else {
+                job.key.wire_profile
+            },
+            (profile.shield_runtime_id != u16::MAX).then_some(profile.shield_runtime_id),
+            || {
+                LevelChunk::from_chunk_with_translators(
+                    &chunk,
+                    &|b| profile.block_translator.outbound(b),
+                    &|bio| profile.biome_translator.outbound(bio),
+                )
+            },
+        )
+    } else {
+        crate::protocol::version::with_protocol_version(job.key.wire_profile, || {
+            LevelChunk::from_chunk(&chunk)
+        })
+    }
+    .map_err(|error| ChunkEncodeError::invalid_block_mapping(error.to_string()))?;
     if job.column.generation() != generation || !job.column.is_ready() {
         return Err(ChunkEncodeError::stale_generation(
             "chunk changed during encoding".into(),
@@ -690,7 +746,7 @@ mod tests {
             cache_key,
             generation: column.generation().wrapping_sub(1),
             incarnation: column.incarnation(),
-            wire_profile: executor.wire_profile,
+            wire_profile: executor.default_wire_profile,
             generator_fingerprint: column.generator_fingerprint(),
         };
         let (result, _) = watch::channel(None);
@@ -704,7 +760,7 @@ mod tests {
         };
 
         assert!(matches!(
-            encode(&job),
+            encode(&job, None),
             Err(ChunkEncodeError::StaleGeneration { .. })
         ));
         executor.shutdown();

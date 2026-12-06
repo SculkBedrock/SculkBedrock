@@ -175,6 +175,17 @@ impl ItemRegistry {
         self.len() == 0
     }
 
+    /// 全部已注册物品定义（按 runtime_id 升序）。
+    ///
+    /// All registered item definitions in ascending runtime_id order.
+    pub fn all_definitions(&self) -> Vec<ItemDefinition> {
+        self.entries
+            .read()
+            .iter()
+            .filter_map(Clone::clone)
+            .collect()
+    }
+
     /// 全部"方块物品"定义（带 default_block_runtime_id 的物品），按 runtime_id 升序。
     ///
     /// All "block item" definitions (items with a default_block_runtime_id), in ascending runtime_id.
