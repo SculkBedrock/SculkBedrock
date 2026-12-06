@@ -123,6 +123,7 @@ steps in advance to help fix the bug as fast as possible:
   - Stack trace or backtrace.
   - OS, platform, and version (Windows, Linux, macOS; x86 or ARM).
   - Rust toolchain version, build type (debug/release), and CPU core count.
+  - Exact commit hashes (or release tags) for SculkBedrock, the version pack (`VersionPacks`), and any plugins in use.
   - Version-pack identity and protocol version (for example `Vanilla-1.26.40` / `bedrock:2168`).
   - Input and output, if relevant.
   - Whether you can reproduce it reliably, and whether older versions behave differently.

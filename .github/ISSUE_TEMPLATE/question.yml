@@ -22,5 +22,5 @@ body:
   - type: textarea
     id: context
     attributes:
-      label: Environment or Relevant Code / 运行环境或相关代码
-      description: Mention your OS, version pack, or relevant crate/file paths if applicable. / 如涉及特定环境或代码模块，请附上说明（注意脱敏隐私数据）。
+      label: Environment, Commits or Relevant Code / 运行环境、Commit 编号或相关代码
+      description: Mention your OS, SculkBedrock & Version Pack commit hashes, or relevant crate/file paths if applicable. / 如涉及特定环境或代码模块，请标注 OS、SC 本体与版本包的 Commit 编号或相关路径（注意脱敏隐私数据）。

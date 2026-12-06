@@ -104,6 +104,7 @@
   - 堆栈跟踪（Stack trace / backtrace）。
   - 操作系统、平台及版本（Windows、Linux、macOS；x86 或 ARM）。
   - Rust 工具链版本、构建类型（debug/release）与 CPU 核心数。
+  - SculkBedrock 本体、版本包（`VersionPacks`）以及所用插件的精确 Commit 编号（或 Release 标签）。
   - 版本包身份与协议版本（例如 `Vanilla-1.26.40` / `bedrock:2168`）。
   - 相关的输入与输出数据。
   - 是否可以稳定复现，以及旧版本是否存在不同表现。

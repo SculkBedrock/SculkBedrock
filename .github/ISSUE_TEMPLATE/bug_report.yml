@@ -61,11 +61,20 @@ body:
       required: true
 
   - type: input
+    id: sc_commit
+    attributes:
+      label: SculkBedrock Commit & Plugin Version / SC 本体与插件 Commit 编号
+      description: Run `git rev-parse --short HEAD` (or note the Release tag / CI run); if using custom or `sc_vanilla` plugins, include their commit/version too. / 请填写 `git rev-parse --short HEAD`（或 Release 标签 / CI 构建编号）；若使用 `sc_vanilla` 或其他插件，请一并标注版本或 Commit。
+      placeholder: e.g. 49f4035 (or release tag v0.1.0), vanilla_command@49f4035
+    validations:
+      required: true
+
+  - type: input
     id: version_pack
     attributes:
-      label: Version Pack & Protocol Version / 版本包与协议版本
-      description: e.g. `Vanilla-1.26.40` / `bedrock:2168`
-      placeholder: Vanilla-1.26.40
+      label: Version Pack, Protocol & Commit / 版本包、协议版本与 Commit 编号
+      description: Include the pack name, protocol version, and the `VersionPacks` repository commit hash (or whether auto-downloaded). / 请标注版本包名称、协议版本以及对应的 `VersionPacks` 仓库 Commit 编号（或注明自动拉取的日期/提交）。
+      placeholder: e.g. Vanilla-1.26.40 / bedrock:2168 / VersionPacks@abc1234
     validations:
       required: true
 
